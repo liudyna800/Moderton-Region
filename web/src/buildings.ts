@@ -134,7 +134,8 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
                 bowedPlate(m,(u,h,d)=>[px+dx*(o-d)-dz*u,lo+FLOOR/2+h,pz+dz*(o-d)+dx*u],
                   w,FLOOR,.2,.5,hash(b.seed+y*layer+z*nx+x+side),
                   {color:wall,mat:Mat.Fracture,normal:[dx,0,dz],lamp:null},
-                  {color:rgb(0xa49b8e),mat:12,normal:[-dx,0,-dz],lamp});
+                  {color:rgb(0xa49b8e),mat:12,normal:[-dx,0,-dz],lamp},
+                  inside.opening(z*nx+x,y,side));
               } else tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
                 { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal }, (at(x, y, z) >> 3) & 15);
             } else if (v === 32) doorway(m, inside!, wall, y0);

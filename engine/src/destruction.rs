@@ -11,8 +11,6 @@ pub const FLOOR: f32 = 3.0;
 // Disabled until player-directed repairs are available.
 pub const AUTO_REPAIR: bool = false;
 const MAX_DEBRIS: usize = 900;
-/// How many modules a floor can overhang without a wall below.
-const SPAN: u8 = 1;
 
 /// Whether the building has a module here by design. Yards, cooling towers and courtyards
 /// are the gaps. The renderer receives the result, so both sides always agree.
@@ -285,7 +283,7 @@ impl World {
                 }
             }
         }
-        if d.hp.iter().any(|&h| h == 1) || lost > 0 {
+        if touched {
             self.unstable.insert(i as u32);
         }
         self.buildings[i].damage = Some(d);
@@ -576,61 +574,34 @@ impl World {
         if (d.hp.iter().map(|&h| h as u32).sum::<u32>() as f32) < d.whole as f32 * 0.14 {
             crushed = Some(0);
         }
-        let mut support = vec![0u8; n];
+        // Only an unbroken column of sound bays down to the ground carries weight. Hanging floors carry nothing.
+        let mut bearing = vec![false; n];
+        let mut held = vec![false; n];
         for y in 0..g.floors {
-            let mut queue = vec![];
-            for k in y * layer..(y + 1) * layer {
-                if d.hp[k] > 1 {
-                    let s = if y == 0 { SPAN + 1 } else { support[k - layer] };
-                    let s = if s > 0 { SPAN + 1 } else { 0 };
-                    support[k] = s;
-                    if s > 0 {
-                        queue.push(k);
-                    }
-                }
-            }
             if crushed == Some(y) {
-                support[y * layer..(y + 1) * layer].fill(0);
-                queue.clear();
+                break;
             }
-            let mut head = 0;
-            while head < queue.len() {
-                let k = queue[head];
-                head += 1;
-                let s = support[k];
-                if s <= 1 {
-                    continue;
-                }
+            for k in y * layer..(y + 1) * layer {
+                let above = (y + 1..g.floors).filter(|yy| d.hp[k + (yy - y) * layer] > 0).count();
+                bearing[k] = d.hp[k] as usize >= (24 + 10 * above).min(90) && (y == 0 || bearing[k - layer]);
+            }
+            // A bay without a column stays only as a bridge between two columns, an overhang breaks off.
+            for k in y * layer..(y + 1) * layer {
                 let (x, z) = (k % g.nx, k / g.nx % g.nz);
-                let mut spread = |j: usize| {
-                    if d.hp[j] > 0 && support[j] + 1 < s {
-                        support[j] = s - 1;
-                        queue.push(j);
-                    }
-                };
-                if x > 0 {
-                    spread(k - 1);
-                }
-                if x + 1 < g.nx {
-                    spread(k + 1);
-                }
-                if z > 0 {
-                    spread(k - g.nx);
-                }
-                if z + 1 < g.nz {
-                    spread(k + g.nx);
-                }
+                held[k] = bearing[k]
+                    || x > 0 && x + 1 < g.nx && bearing[k - 1] && bearing[k + 1]
+                    || z > 0 && z + 1 < g.nz && bearing[k - g.nx] && bearing[k + g.nx];
             }
         }
         let mut lost = 0;
         let before = d.hp.clone();
         for k in 0..n {
-            if d.hp[k] == 0 || support[k] > 0 {
+            if d.hp[k] == 0 || held[k] {
                 continue;
             }
             // Falls storey by storey so that a collapse is visible, not instant.
             let (x, y, z) = (k % g.nx, k / layer, k / g.nx % g.nz);
-            if y > 0 && before[k - layer] > 0 && support[k - layer] == 0 {
+            if y > 0 && before[k - layer] > 0 && !held[k - layer] {
                 continue;
             }
             d.hp[k] = 0;

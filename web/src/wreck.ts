@@ -6,6 +6,9 @@ type P3 = [number, number, number];
 export type Surface = (u: number, h: number, v: number) => P3;
 export interface Skin { color: number; mat: number; normal: P3; uv?: [number, number, number, number]; lamp: [number, number] | null }
 
+/** Window in a plate: half-width and vertical limits as parts of its half-size. */
+export interface Hole { x: number; y0: number; y1: number }
+
 /** Row-major 3 x 4 matrix that moves whatever a `MeshWriter` is given. */
 export type Move = number[];
 
@@ -106,7 +109,7 @@ export function deflection(x: number, y: number): number {
 /** Continuous reinforced panel with a patch of spalled cover. The two
  * directions of reinforcement follow the curvature of the remaining core. */
 export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thick: number,
-  depth: number, seed: number, front: Skin, back: Skin): void {
+  depth: number, seed: number, front: Skin, back: Skin, hole?: Hole | null): void {
   const prev = m.lamp, uv: [number,number,number,number] = [0,0,1,1];
   const p = (x: number, y: number, d: number) => at(w*x/2, h*y/2, d + depth*deflection(x,y));
   const normal = (a: P3, b: P3, c: P3, ref: P3): P3 => {
@@ -116,9 +119,25 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
     return [x*scale,y*scale,z*scale];
   };
   const offset = rand(seed+44) > .5 ? 0 : -1;
-  for (let i=-3;i<3;i++) for (let j=-3;j<3;j++) {
-    const x=i/3, y=j/3, X=(i+1)/3, Y=(j+1)/3;
-    const chipped = i>=offset && i<=offset+1 && (j===0 || j===-1 && rand(seed+i+10)>.38);
+  // The grid follows the edges of the window, so the opening stays an opening.
+  const cuts = (lo: number, hi: number): number[] => [-1, (lo-1)/2, lo, lo+(hi-lo)/3, hi-(hi-lo)/3, hi, (hi+1)/2, 1];
+  const even = [-1, -2/3, -1/3, 0, 1/3, 2/3, 1];
+  const xs = hole ? cuts(-hole.x, hole.x) : even, ys = hole ? cuts(hole.y0, hole.y1) : even;
+  if (hole) {
+    m.lamp = front.lamp;
+    const o = at(0,0,0), sub = (q: P3): P3 => [q[0]-o[0], q[1]-o[1], q[2]-o[2]], U = sub(at(1,0,0)), H = sub(at(0,1,0));
+    const edge = (x: number, y: number, X: number, Y: number, n: P3): void => m.quad(p(x,y,0), p(X,Y,0), p(X,Y,thick), p(x,y,thick), n, 0x8b857b, back.mat, uv);
+    for (let k=2;k<5;k++) {
+      edge(xs[k], hole.y0, xs[k+1], hole.y0, H);
+      edge(xs[k], hole.y1, xs[k+1], hole.y1, H.map((q)=>-q) as P3);
+      edge(-hole.x, ys[k], -hole.x, ys[k+1], U);
+      edge(hole.x, ys[k], hole.x, ys[k+1], U.map((q)=>-q) as P3);
+    }
+  }
+  for (let s=0;s<xs.length-1;s++) for (let t=0;t<ys.length-1;t++) {
+    if (hole && s>1 && s<5 && t>1 && t<5) continue;
+    const i=s-3, j=t-3, x=xs[s], y=ys[t], X=xs[s+1], Y=ys[t+1];
+    const chipped = hole===undefined && i>=offset && i<=offset+1 && (j===0 || j===-1 && rand(seed+i+10)>.38);
     for (const skin of [front,back]) {
       m.lamp=skin.lamp;
       const d=skin===front ? 0 : thick;

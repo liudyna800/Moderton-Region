@@ -451,6 +451,7 @@ impl World {
         let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
+        w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some()).collect();
         Ok(w)
     }
 

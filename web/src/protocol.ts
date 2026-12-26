@@ -53,3 +53,6 @@ export type FromWorker =
   | { type: 'error'; message: string };
 
 export const FRAME_MS = 100;
+
+/** Speed of sound and of blast waves, m/s. */
+export const SOUND = 340;

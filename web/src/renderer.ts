@@ -1,3 +1,4 @@
+import { SOUND } from './protocol';
 import { SpriteAtlas } from './atlas';
 import { smokeSources, writeBuilding, type Building } from './buildings';
 import type { Camera } from './camera';
@@ -38,6 +39,10 @@ export class Renderer {
   /** Lets the renderer lower `quality` when a smaller resolution is not enough. */
   adaptive = true;
   politics = 0;
+  /** Pressure fronts on screen: centre and radius, zero when idle. */
+  private readonly waves = new Float32Array(16);
+  private readonly waveReach = new Float32Array(4);
+  private nextWave = 0;
   private lastFrame = -1e9;
   private frameMs = 0;
   hud: Hud = { fps: 0, draws: 0, triangles: 0, scale: 1 };
@@ -287,8 +292,9 @@ export class Renderer {
           slot, kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9],
           seed: d[at + 10], y: f[at + 11], progress: f[at + 12], handle: d[at + 14], integrity: f[at + 15],
           modules: new Uint8Array(d.buffer, (at + 16) * 4, total).slice(),
+          glass: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4)) * 4, total).slice(),
         };
-        at += 16 + Math.ceil(total / 4);
+        at += 16 + Math.ceil(total / 4) * 2;
         this.buildings.set(slot, b);
         const c = this.chunkOf(b);
         c.slots.add(slot);
@@ -307,6 +313,9 @@ export class Renderer {
     if (e.kind === EventKind.Explosion) {
       p.explosion(t, e.x, e.y, e.z, e.a);
       this.flash(e.x, e.y + 2, e.z, e.a * 2.2);
+      this.waveReach[this.nextWave] = e.a * (4 + Math.min(4, e.b / 150));
+      this.waves.set([e.x, e.y, e.z, 1], this.nextWave * 4);
+      this.nextWave = (this.nextWave + 1) % 4;
     } else if (e.kind === EventKind.Glass) {
       for (let k = 0; k < Math.min(60, e.a * 2); k++) p.emit(P.Glass, t, e.x + r() * 6, e.y + Math.random() * 8, e.z + r() * 6, r() * 5, r() * 2, r() * 5, 2 + Math.random(), 0.12, e.y - 2.9);
     } else if (e.kind === EventKind.Collapse) {
@@ -358,6 +367,11 @@ export class Renderer {
     cam.width = w; cam.height = h;
     cam.update(this.ground);
     for (let k = 0; k < 6; k++) { this.flashLife[k] = Math.max(0, this.flashLife[k] - dt * 3); this.flashes[k * 4 + 3] *= Math.exp(-dt * 6); if (!this.flashLife[k]) this.flashes[k * 4 + 3] = 0; }
+    for (let k = 0; k < 4; k++) {
+      const at = k * 4 + 3;
+      if (this.waves[at] > 0) this.waves[at] += dt * SOUND;
+      if (this.waves[at] > this.waveReach[k]) this.waves[at] = 0;
+    }
     this.smoke();
     this.particles.flush();
     if (!this.size) { gl.clearColor(0.05, 0.08, 0.12, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
@@ -641,7 +655,7 @@ export class Renderer {
     const common = (p: Program): Program => {
       p.use().f('u_sunDir', ...sun.dir).f('u_sunCol', ...sun.col).f('u_skyCol', ...sun.sky).f('u_groundCol', ...sun.ground).f('u_fogCol', ...sun.fog)
         .f('u_eye', ...cam.eye).f('u_fog', iso ? 0.35 / (cam.zoom + 900) : 1 / 3400).f('u_night', this.night).f('u_time', this.clock)
-        .m('u_shadowVP', shadowVP).i('u_shadow', 4).f('u_shadowOn', profile.shadows ? 1 : 0).v4('u_flash', this.flashes);
+        .m('u_shadowVP', shadowVP).i('u_shadow', 4).f('u_shadowOn', profile.shadows ? 1 : 0).v4('u_flash', this.flashes).v4('u_wave', this.waves);
       return p;
     };
     const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);

@@ -9,8 +9,10 @@ export interface Building {
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
   y: number; progress: number; integrity: number;
-  /** One byte per module: 1 present, 2-3 wear, 4-7 broken panes, 8 destroyed. */
+  /** One byte per module: bit 0 present, bits 1-2 wear, bit 7 destroyed. */
   modules: Uint8Array;
+  /** Two bits per side N, E, S, W: whole, cracked, broken, boarded. */
+  glass: Uint8Array;
 }
 
 export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow }
@@ -86,14 +88,14 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const v = at(x, y, z);
               if (!(v & 1) || has(x + dx, y, z + dz)) return -1;
               const open = at(x + dx, y, z + dz) & 128;
-              return ((v >> 1) & 3) << 1 | ((v >> (3 + side)) & 1) | (open ? 8 : 0);
+              return ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
             };
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
             if (v >= 0) {
-              m.flags = v & 7;
-              const mat = v & 8 ? Mat.Interior : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+              m.flags = v & 15;
+              const mat = v & 16 ? Mat.Interior : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
               const n: [number, number, number] = [dx, 0, dz];
               const uv: [number, number, number, number] = [k, y, e, y + 1];
               if (side === 2) { const z = z0 + (line + 1) * sz; m.quad([x0 + k * sx, lo, z], [x0 + e * sx, lo, z], [x0 + e * sx, hi, z], [x0 + k * sx, hi, z], n, wall, mat, uv); }

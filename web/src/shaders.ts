@@ -27,7 +27,8 @@ vec3 lit(vec3 alb,vec3 p,vec3 n,float ao){
  vec3 l=u_sunCol*d*(d>0.?shadow(p,n):0.)+mix(u_groundCol,u_skyCol,n.y*.5+.5)*ao;
  for(int k=0;k<6;k++){vec3 v=u_flash[k].xyz-p;float r=u_flash[k].w;if(r>0.){float q=dot(v,v);l+=vec3(1.,.55,.22)*max(dot(n,normalize(v))*.6+.4,0.)*r*r/(q+r*2.);}}
  return alb*l;}
-vec3 finish(vec3 c,vec3 p){
+uniform vec4 u_wave[4];
+vec3 finish(vec3 c,vec3 p){for(int i=0;i<4;i++)if(u_wave[i].w>0.){float r=u_wave[i].w,g=(r-length(p-u_wave[i].xyz))/(3.+r*.06);if(g>0.&&g<1.)c=mix(c,vec3(.75,.72,.66)*(u_skyCol+u_sunCol*.4),.6*(1.-g)*exp(-r*.007));}
  float d=length(p-u_eye);float f=1.-exp(-pow(d*u_fog,1.6));
  c=mix(c,u_fogCol,f);
  c=c*(1.+c*.12)/(1.+c*.55);return pow(c*1.32,vec3(1./2.2));}
@@ -135,7 +136,7 @@ void main(){
  vec3 n=normalize(v_n);vec3 alb=pow(v_c,vec3(2.2));float ao=1.,rough=1.;vec3 glow=vec3(0);
  float dist=length(v_p-u_eye);
  vec2 q=abs(n.y)>.5?v_p.xz:vec2(abs(n.x)>.5?v_p.z:v_p.x,v_p.y);
- int wear=(v_dmg>>1)&3;bool broken=(v_dmg&1)!=0;
+ int wear=(v_dmg>>2)&3,pane=v_dmg&3;bool broken=pane==2;
  vec3 v=normalize(v_p-u_eye);
  if(v_mat==0||v_mat==7||v_mat==8){
   vec2 id=floor(v_uv),f=fract(v_uv);
@@ -167,8 +168,15 @@ void main(){
   if(broken){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.;float a=atan(s.y,s.x);float shard=max(abs(s.x),abs(s.y))-(.45+.5*h21(vec2(floor(a*4.),seed*99.)));
    if(shard<0.)glass=room*.35*u_skyCol;else glass=mix(glass,sky,.35);}
   else glass=mix(glass,sky,clamp(fr*1.5+.08,0.,.85));
+  if(pane==1){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.-(vec2(h21(id+seed),h21(id+seed+4.))-.5);float a=atan(s.y,s.x)*1.6+ns(s*3.+seed*40.)*.7,l=length(s);
+   float ray=abs(fract(a+seed)-.5)*l,ring=abs(fract(l*2.4+floor(a+seed)*.37)-.5);
+   float w=max(fwidth(l)*1.2,.02);float c=max(1.-smoothstep(w*.6,w*1.6,ray),(1.-smoothstep(w,w*3.,ring))*.6*step(l,1.1));glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),c*.75);}
+  if(pane==3){vec2 s=(f-lo)/(hi-lo);vec3 cover;
+   if(seed>.4){vec2 g=vec2(s.x*3.,s.y);float grain=ns(vec2(s.x*3.,s.y*26.)+seed*50.);cover=vec3(.46,.31,.16)*(.72+.45*grain)*(.85+.3*h21(vec2(floor(g.x),seed)));cover*=smoothstep(0.,.05,min(fract(g.x),1.-fract(g.x)));}
+   else{float fold=ns(s*vec2(5.,3.)+seed*30.);cover=mix(vec3(.42,.47,.5),vec3(.68,.72,.74),fold);float tape=step(min(min(s.x,1.-s.x),min(s.y,1.-s.y)),.05);cover=mix(cover,vec3(.5,.42,.2),tape);}
+   glass=lit(cover,v_p,n,1.);if(on&&seed<=.4)glass+=lamp*.12*u_night;}
   vec3 mull=v_mat==0&&dist<90.?vec3(step(abs(f.x-.5),.012)):vec3(0);
-  if(mull.x>0.&&!broken){win*=.0;alb=vec3(.7);}
+  if(mull.x>0.&&pane<2){win*=.0;alb=vec3(.7);}
   vec3 base=lit(alb,v_p,n,1.);
   if(wear>0){float s=ns(q*.9+float(v_slot))*.6+ns(q*2.7)*.4;float w=smoothstep(1.-float(wear)*.24,1.02-float(wear)*.2,s+.25);base*=mix(1.,.28,w);}
   base=mix(base,glass,win);

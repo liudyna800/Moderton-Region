@@ -1,3 +1,4 @@
+import { SOUND } from './protocol';
 import type { Camera } from './camera';
 import { clamp } from './math';
 import { EventKind, type GameEvent } from './protocol';
@@ -23,12 +24,15 @@ export class Sound {
     for (let k = 0; k < d.length; k++) d[k] = Math.random() * 2 - 1;
   }
 
+  /** Sound takes its time; everything started now is heard after this delay, seconds. */
+  private lag = 0;
   private place(cam: Camera, x: number, y: number, z: number, reach: number): GainNode | null {
     const c = this.ctx!;
     const flat = cam.mode === 'pixel';
     const e = flat ? [cam.x, cam.zoom * 0.6, cam.z] : cam.eye;
     const dx = x - e[0], dz = z - e[2], dist = Math.hypot(dx, y - e[1], dz);
     const v = clamp(1 / (1 + (dist / reach) ** 2), 0, 1);
+    this.lag = Math.min(3, dist / SOUND);
     if (v < 0.01 || this.voices > 24) return null;
     const g = c.createGain(), p = c.createStereoPanner();
     g.gain.value = v;
@@ -38,7 +42,7 @@ export class Sound {
   }
 
   private burst(to: AudioNode, freq: number, end: number, time: number, gain: number, type: BiquadFilterType = 'lowpass'): void {
-    const c = this.ctx!, t = c.currentTime, s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+    const c = this.ctx!, t = c.currentTime + this.lag, s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
     s.buffer = this.noise;
     f.type = type;
     f.frequency.setValueAtTime(freq, t);

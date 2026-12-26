@@ -69,6 +69,20 @@ export class MeshWriter {
     }
   }
 
+  /** Cushion: a box whose upper edges are rounded off. */
+  soft(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, color: number, mat: number): void {
+    const r = Math.min(0.06, (x1 - x0) * 0.3, (z1 - z0) * 0.3, (y1 - y0) * 0.45);
+    const ring = (inset: number, y: number): Vec3[] => [[x0 + inset, y, z1 - inset], [x1 - inset, y, z1 - inset], [x1 - inset, y, z0 + inset], [x0 + inset, y, z0 + inset]];
+    const levels: [Vec3[], number][] = [[ring(0, y0), 0], [ring(0, y1 - r), 0.38], [ring(r * 0.3, y1 - r * 0.3), 0.92], [ring(r, y1), 0]];
+    const side: Vec3[] = [[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]];
+    for (let k = 0; k < 3; k++) for (let s = 0; s < 4; s++) {
+      const [a, up] = levels[k], b = levels[k + 1][0], t = k === 0 ? 0 : up, q = Math.sqrt(1 - t * t), n = side[s];
+      this.quad(a[s], a[(s + 1) % 4], b[(s + 1) % 4], b[s], [n[0] * q, t, n[2] * q], color, mat, [0, 0, 1, 1]);
+    }
+    const [a, b, c, d] = levels[3][0];
+    this.quad(a, b, c, d, [0, 1, 0], color, mat, [0, 0, 1, 1]);
+  }
+
   gable(x0: number, y: number, z0: number, x1: number, z1: number, rise: number, color: number, wall: number, mat: number): void {
     const o = 0.35;
     const alongX = x1 - x0 >= z1 - z0;

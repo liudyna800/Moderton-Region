@@ -88,3 +88,35 @@ test('walls stop people and a destroyed floor cannot be stood on', () => {
   assert.equal(Interior.step([j], x, z, b.y + 3, () => b.y), null);
   assert.equal(j.entry, i.entry);
 });
+
+test('furniture never cuts into walls, doors, windows or other furniture', () => {
+  const bad = new Map(), kinds = new Set();
+  let items = 0;
+  for (const b of buildings) {
+    const i = Interior.of(b);
+    if (!i || kinds.has(`${b.kind}/${b.side}/${b.seed % 5}`)) continue;
+    kinds.add(`${b.kind}/${b.side}/${b.seed % 5}`);
+    for (let y = 0; y < Math.min(3, b.floors); y++) {
+      const f = i.floor(y), cells = new Map();
+      for (const p of f.pieces) if (p.y1 > b.y + y * 3 + 0.05) (cells.get(p.cell) ?? cells.set(p.cell, []).get(p.cell)).push(p);
+      for (const [c, list] of cells) {
+        const own = list.filter((p) => p.item);
+        items += new Set(own.map((p) => p.item)).size;
+        for (const p of own) for (const q of list) {
+          if (q.item === p.item) continue;
+          const o = Math.min(Math.min(p.x1, q.x1) - Math.max(p.x0, q.x0), Math.min(p.y1, q.y1) - Math.max(p.y0, q.y0), Math.min(p.z1, q.z1) - Math.max(p.z0, q.z0));
+          if (o > 0.015) bad.set(`${b.kind} ${f.rooms[f.room[c]].kind}`, o);
+        }
+        for (const w of f.panes) if (w.cell === c && w.type === 0) {
+          const [cx, cz] = i.centre(c), [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][w.side];
+          for (const p of own) {
+            const u = dx ? p.z1 - p.z0 : p.x1 - p.x0, near = dx ? i.sx / 2 - Math.max(dx * (p.x0 - cx), dx * (p.x1 - cx)) : i.sz / 2 - Math.max(dz * (p.z0 - cz), dz * (p.z1 - cz));
+            if (near < 0.45 && u > 0.6 && p.y1 > b.y + y * 3 + 1.35) bad.set(`${b.kind} ${f.rooms[f.room[c]].kind} window`, p.y1 - b.y - y * 3);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual([...bad], []);
+  assert.ok(items > 500, `${items} pieces of furniture`);
+});

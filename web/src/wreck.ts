@@ -10,7 +10,7 @@ export interface Skin { color: number; mat: number; normal: P3; uv?: [number, nu
 export type Move = number[];
 
 /** Outline of a hole: torn, never a neat rectangle, inside a w x h plate. */
-function outline(seed: number, w: number, h: number, slab: boolean): { u: number; h: number; bu: number; bh: number }[] {
+function outline(seed: number, w: number, h: number, slab: boolean, width: number): { u: number; h: number; bu: number; bh: number }[] {
   // Follow the boundary counterclockwise. Keeping each chip on its own
   // ray from an offset centre prevents overlapping triangles at corners.
   const cx = slab ? 0 : (rand(seed) - .5) * .48, cy = slab ? 0 : (rand(seed + 1) - .5) * .38;
@@ -24,8 +24,11 @@ function outline(seed: number, w: number, h: number, slab: boolean): { u: number
       const x = [t, 1, -t, -1][side], y = [-1, t, 1, -t][side];
       const angle = Math.atan2(y - cy, x - cx);
       const lobes = .16 * Math.cos(2 * angle + tilt) + .1 * Math.sin(3 * angle - tilt);
-      const r = Math.max(slab ? .58 : .31, Math.min(.984, size + lobes + .38 * (rand(key + 1) - .5)
+      const raw = Math.max(slab ? .58 : .31, Math.min(.984, size + lobes + .38 * (rand(key + 1) - .5)
         - .19 * Math.abs(x * y)));
+      // Preserve the old outline for legacy saves. Larger openings approach
+      // the boundaries without erasing the supporting edge of the panel.
+      const r = width ? raw + (.984 - raw) * (width / 15) ** 1.55 * .86 : raw;
       points.push({ u: (cx + (x - cx) * r) * w / 2, h: (cy + (y - cy) * r) * h / 2,
         bu: x * w / 2, bh: y * h / 2 });
     }
@@ -34,8 +37,8 @@ function outline(seed: number, w: number, h: number, slab: boolean): { u: number
 }
 
 /** A plate with a torn hole, seen from both sides, with its broken edge and bent reinforcement. */
-export function tornPlate(m: MeshWriter, at: Surface, w: number, h: number, thick: number, seed: number, front: Skin | null, back: Skin | null, core: { color: number; mat: number; iron: number; ironMat: number }): void {
-  const p = outline(seed, w, h, front?.normal[1] === 1), n = p.length;
+export function tornPlate(m: MeshWriter, at: Surface, w: number, h: number, thick: number, seed: number, front: Skin | null, back: Skin | null, core: { color: number; mat: number; iron: number; ironMat: number }, width = 0): void {
+  const p = outline(seed, w, h, front?.normal[1] === 1, width), n = p.length;
   const sub = (a: P3, b: P3): P3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
   const lamp = m.lamp;
   for (let k = 0; k < n; k++) {

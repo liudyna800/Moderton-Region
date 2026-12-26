@@ -283,7 +283,7 @@ fn commands_reject_nonsense() {
 }
 
 #[test]
-fn blast_wave_arrives_late_and_crews_board_then_glaze() {
+fn blast_wave_arrives_late_and_broken_windows_persist() {
     let mut w = world(1, 1, 1200);
     run(&mut w, 1500);
     let count = |w: &World, state: u8| -> usize {
@@ -299,20 +299,18 @@ fn blast_wave_arrives_late_and_crews_board_then_glaze() {
     assert!(count(&w, 1) + count(&w, 2) > first && count(&w, 1) > 0 && count(&w, 2) > 0);
     assert!(w.waves.is_empty());
     let broken = count(&w, 2);
-    let mut boarded = 0;
-    for _ in 0..30 {
-        run(&mut w, 14_400 / 4);
-        boarded = boarded.max(count(&w, 3));
-    }
-    assert!(boarded > broken / 2, "boarded {boarded} of {broken}");
     run(&mut w, 14_400 * 12);
-    assert_eq!(count(&w, 1) + count(&w, 2) + count(&w, 3), 0, "all glass is new");
+    assert_eq!(count(&w, 3), 0, "no automatic boarding");
+    assert_eq!(count(&w, 2), broken, "broken panes stay broken");
 }
 
 #[test]
 fn a_near_miss_wrecks_rooms_and_a_direct_hit_tears_walls() {
     let mut w = world(1, 1, 700);
     let mut old = w.save();
+    assert_eq!(old.pop(), Some(0), "no widths yet");
+    old[4] = 4;
+    assert_eq!(World::load(&old).unwrap().checksum(), w.checksum());
     assert_eq!(old.pop(), Some(0), "no scars yet");
     old[4] = 3;
     assert_eq!(World::load(&old).expect("saves of 0.0.3 still load").checksum(), w.checksum());
@@ -331,9 +329,13 @@ fn a_near_miss_wrecks_rooms_and_a_direct_hit_tears_walls() {
     let b = w.b(h).expect("the block stands");
     assert!(b.integrity() > 0.6, "{}", b.integrity());
     assert!((2..40).contains(&scars(&w, 0b11_1100)), "{} walls torn", scars(&w, 0b11_1100));
-    assert!(scars(&w, 128) <= scars(&w, 0b11_1100), "floors rarely give way");
+    assert_eq!(scars(&w, 128), 0);
+    let widths = w.openings[&(slot(h) as u32)].clone();
+    assert!(widths.iter().any(|&v| v > 0));
+    assert_eq!(World::load(&w.save()).unwrap().openings, w.openings);
+    let damage = scars(&w, 60);
     run(&mut w, 14_400 * 14);
-    assert_eq!(scars(&w, 255), 0, "everything is repaired");
+    assert_eq!(scars(&w, 60), damage, "residential damage persists");
 }
 
 #[test]
@@ -359,4 +361,23 @@ fn residential_modules_survive_repeated_hits_and_fire() {
         assert_eq!(mask(&w), before);
     }
     assert_eq!(mask(&World::load(&w.save()).unwrap()), before);
+}
+
+#[test]
+fn impact_affects_occupants_and_drops_debris_outside() {
+    let mut w = world(1, 1, 1200);
+    let i = w.buildings.iter().enumerate()
+        .filter(|(_, b)| b.alive && b.kind == APARTMENT)
+        .max_by_key(|(_, b)| b.occupants).unwrap().0;
+    let h = w.bh(i);
+    let inside: Vec<_> = w.people.iter().enumerate()
+        .filter(|(_, c)| c.alive && c.state == State::Inside && c.place == h)
+        .map(|(id, c)| (id, c.health)).collect();
+    assert!(!inside.is_empty());
+    let g = w.buildings[i].grid();
+    w.explode(g.x0 - 1.0, w.buildings[i].y + 4.0, g.z0 + 3.0, 13.0, 480.0);
+    let injured = inside.iter().filter(|&&(id, old)| w.people[id].health < old).count();
+    assert!(injured * 2 >= inside.len());
+    run(&mut w, 70);
+    assert!(w.debris.iter().filter(|d| d.rest && d.pos[0] < g.x0).count() >= 8);
 }

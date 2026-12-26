@@ -53,8 +53,9 @@ pub struct World {
     #[serde(skip)]
     pub frame: u32,
     /// Torn walls and wrecked rooms, a byte per module: bits 0-1 disorder, 2-5 outer walls N, E, S, W, 6 partitions, 7 floor.
-    /// Stays the last field: older saves end right before it.
     pub scars: BTreeMap<u32, Vec<u8>>,
+    /// Largest opening per module, quantized to four bits for the renderer.
+    pub openings: BTreeMap<u32, Vec<u8>>,
 }
 
 impl World {
@@ -91,6 +92,7 @@ impl World {
             waves: vec![],
             glazing: BTreeMap::new(),
             scars: BTreeMap::new(),
+            openings: BTreeMap::new(),
             lanes: vec![0; n * n * 4],
             minted: 0.0,
             births: 0,
@@ -393,6 +395,7 @@ impl World {
         self.unstable.remove(&(i as u32));
         self.glazing.remove(&(i as u32));
         self.scars.remove(&(i as u32));
+        self.openings.remove(&(i as u32));
         self.burning.remove(&(i as u32));
         for cz in b.z as i32..b.z as i32 + b.d as i32 {
             for cx in b.x as i32..b.x as i32 + b.w as i32 {
@@ -437,13 +440,14 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = b"MDRE\x04".to_vec();
+        let mut out = b"MDRE\x05".to_vec();
         out.extend(postcard::to_allocvec(self).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
-        let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0]].concat());
-        let body = old.as_deref().or(bytes.strip_prefix(b"MDRE\x04")).ok_or("not a Moderton Region save or unsupported version")?;
+        let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
+            .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
+        let body = old.as_deref().or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();

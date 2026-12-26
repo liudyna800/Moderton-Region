@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 /// Gap between the wall and the edge of the lot, metres.
 pub const INSET: f32 = 2.5;
 pub const FLOOR: f32 = 3.0;
+// Disabled until player-directed repairs are available.
+pub const AUTO_REPAIR: bool = false;
 const MAX_DEBRIS: usize = 1500;
 /// How many modules a floor can overhang without a wall below.
 const SPAN: u8 = 3;
@@ -213,6 +215,12 @@ impl World {
                             let limit = if facing > 0.12 { 156.0 } else { 320.0 };
                             if !inner && scar[k] & 4 << side == 0 && loss * self.rng.range(0.75, 1.25) > limit {
                                 scar[k] |= 4 << side;
+                                // Start outside the actual wall, including at recessed corners.
+                                let face = [c[0] + n.0 * (g.sx * 0.5 + 0.45), c[1], c[2] + n.1 * (g.sz * 0.5 + 0.45)];
+                                for batch in 0..3 {
+                                    let speed = 2.4 + batch as f32 * 1.1;
+                                    self.throw_module(face, [n.0 * speed, 0.6, n.1 * speed], def.style, &g);
+                                }
                                 torn += 1;
                             }
                         }
@@ -220,9 +228,11 @@ impl World {
                             scar[k] |= 64;
                             torn += 1;
                         }
-                        if fy > 0 && scar[k] & 128 == 0 && loss > 215.0 && self.rng.chance(0.25) {
-                            scar[k] |= 128;
-                            torn += 1;
+                        // Keep floor slabs intact. Larger hits can widen an existing breach.
+                        if scar[k] & 60 != 0 && loss > 100.0 {
+                            let widths = self.openings.entry(i as u32).or_insert_with(|| vec![0; d.hp.len()]);
+                            let width = ((radius - dist) * 0.95).round().clamp(1.0, 15.0) as u8;
+                            widths[k] = widths[k].max(width);
                         }
                         lost += torn;
                         // Zero removes a whole module from the world. Homes retain
@@ -357,7 +367,7 @@ impl World {
             self.emit(Event::Glass, x, y + 3.0, z, broken as f32, i as f32, 0.0);
         }
         if any {
-            self.glazing.entry(i as u32).or_insert(0);
+            if AUTO_REPAIR { self.glazing.entry(i as u32).or_insert(0); }
             self.changed.insert(i as u32);
         }
     }
@@ -400,6 +410,7 @@ impl World {
     /// One hour of a glazier: first everything open is covered, days later new glass goes in.
     pub fn mend_glass(&mut self, h: Handle) {
         let Some(b) = self.b(h) else { return };
+        if !AUTO_REPAIR { return; }
         let (i, k) = (slot(h), b.city.wrapping_sub(1) as usize);
         let Some(mut d) = self.buildings[i].damage.take() else { return };
         let mut left = 24;
@@ -450,11 +461,11 @@ impl World {
         }
         let h = self.bh(i);
         let total = self.buildings[i].damage.as_ref().map_or(1, |d| d.whole / 255).max(1);
-        let p = (lost as f32 / total as f32 * 0.8).min(0.9);
+        let p = (0.65 + lost as f32 / total as f32).min(0.9);
         for k in 0..self.people.len() {
             let c = &self.people[k];
             if c.alive && c.state == State::Inside && c.place == h && self.rng.chance(p) {
-                self.people[k].health -= self.rng.range(0.3, 1.3);
+                self.people[k].health -= self.rng.range(0.18, 0.55);
                 if self.people[k].health <= 0.0 {
                     self.kill(k);
                 }
@@ -643,7 +654,7 @@ impl World {
             d.hp[k] = d.hp[k].saturating_sub(if focus.is_some() { 9 } else { 60 }).max(keep_frame as u8);
             lost = d.hp[k] == 0;
         }
-        self.glazing.entry(i as u32).or_insert(0);
+        if AUTO_REPAIR { self.glazing.entry(i as u32).or_insert(0); }
         self.changed.insert(i as u32);
         if lost {
             self.unstable.insert(i as u32);
@@ -692,6 +703,7 @@ impl World {
             }
             if scar.iter().all(|&s| s == 0) {
                 self.scars.remove(&(i as u32));
+                self.openings.remove(&(i as u32));
             }
         }
         self.changed.insert(i as u32);

@@ -9,7 +9,7 @@ export interface Building {
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
   y: number; progress: number; integrity: number;
-  /** One byte per module: bit 0 present, bits 1-2 wear, bit 7 destroyed. */
+  /** One byte per module: bit 0 present, bits 1-2 wear, bits 3-6 opening width, bit 7 destroyed. */
   modules: Uint8Array;
   /** Two bits per side N, E, S, W: whole, cracked, broken, boarded. */
   glass: Uint8Array;
@@ -110,7 +110,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               // Broken masonry instead of a flat cut; the paint of the room shows on its inner side.
               const x = alongX ? k : line, z = alongX ? line : k, w = alongX ? sx : sz, [px, pz] = inside.centre(z * nx + x), o = (alongX ? sz : sx) / 2, lamp: [number, number] = [px, pz];
               tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
-                { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal });
+                { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal }, (at(x, y, z) >> 3) & 15);
             } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
               m.flags = (v & 15) | ((v >>> 20) & 48); m.info = (v >>> 8) & 65535;

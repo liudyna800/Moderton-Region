@@ -6,7 +6,7 @@ const bundle = await rolldown({ input: new URL('../web/src/wreck.ts', import.met
 const { output } = await bundle.generate({ format: 'esm' });
 const { tornPlate } = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'));
 
-function plate(seed, slab) {
+function plate(seed, slab, width = 0) {
   const faces = [], rods = [];
   const writer = { lamp: null, quad(a,b,c,d,n,color,mat) {
     assert.ok([...a,...b,...c,...d,...n].every(Number.isFinite));
@@ -14,7 +14,7 @@ function plate(seed, slab) {
     if (mat === 6) rods.push([a,b,c,d]);
   }};
   const skin = { color: 0, mat: 21, normal: slab ? [0,1,0] : [0,0,-1], lamp: null };
-  tornPlate(writer, (u,h,v) => [u,h,v], 4,3,.24,seed,skin,null,{color:0,mat:4,iron:0,ironMat:6});
+  tornPlate(writer, (u,h,v) => [u,h,v], 4,3,.24,seed,skin,null,{color:0,mat:4,iron:0,ironMat:6},width);
   return { faces, rods };
 }
 
@@ -36,4 +36,10 @@ test('breaches repeat by seed, close at seams and leave the fall zone open', () 
     }
   }
   assert.ok(sizes.size > 6 && counts.size > 6);
+});
+
+test('larger facade openings approach the edge without losing the rim', () => {
+  const area = width => plate(42, false, width).faces.reduce((sum,[,,a,b]) => sum + (a[0]*b[1]-b[0]*a[1])/2,0);
+  assert.ok(area(2) < area(9) && area(9) < area(15));
+  assert.ok(area(15) > 9.6 && area(15) < 12);
 });

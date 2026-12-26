@@ -212,6 +212,7 @@ impl World {
                 continue;
             }
             let g = b.grid();
+            let openings = self.openings.get(&slot);
             let mut word = 0u32;
             let total = g.nx * g.nz * g.floors;
             for k in 0..total {
@@ -219,7 +220,7 @@ impl World {
                 let planned = shape(style, b.seed, g.nx, g.nz, g.floors, x, y, z);
                 let byte = match &b.damage {
                     None => planned as u8,
-                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 ,
+                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 | openings.map_or(0, |sizes| (sizes[k] & 15) << 3),
                     Some(_) => (planned as u8) << 7,
                 };
                 word |= (byte as u32) << (k % 4 * 8);

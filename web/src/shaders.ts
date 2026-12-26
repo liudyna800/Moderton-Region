@@ -172,7 +172,18 @@ float crack(vec2 f,vec2 lo,vec2 hi,vec2 id,float seed){vec2 s=(f-(lo+hi)*.5)/(hi
 vec3 cover(vec2 f,vec2 lo,vec2 hi,float seed){vec2 s=(f-lo)/(hi-lo);
  if(seed>.4){float gx=s.x*3.,grain=ns(vec2(gx,s.y*26.)+seed*50.);return vec3(.46,.31,.16)*(.72+.45*grain)*(.85+.3*h21(vec2(floor(gx),seed)))*smoothstep(0.,.05,min(fract(gx),1.-fract(gx)));}
  float fold=ns(s*vec2(5.,3.)+seed*30.),tape=step(min(min(s.x,1.-s.x),min(s.y,1.-s.y)),.05);return mix(mix(vec3(.42,.47,.5),vec3(.68,.72,.74),fold),vec3(.5,.42,.2),tape);}
-bool shard(vec2 f,vec2 lo,vec2 hi,float seed){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.;float a=atan(s.y,s.x);return max(abs(s.x),abs(s.y))>.45+.5*h21(vec2(floor(a*4.),seed*99.));}
+// Faceted remnants fixed to the pane, shared by real and distant windows.
+float shardEdge(vec2 f,vec2 lo,vec2 hi,float seed){
+ vec2 uv=(f-lo)/(hi-lo),edge=min(uv,1.-uv);
+ bool vertical=edge.x<edge.y;
+ float side=vertical?step(.5,uv.x):2.+step(.5,uv.y);
+ float t=(vertical?uv.y:uv.x)*9.+seed;
+ vec2 key=vec2(floor(t),side+seed*79.);
+ float peak=.18+.64*h21(key);
+ float triangle=min(fract(t)/peak,(1.-fract(t))/(1.-peak));
+ float reach=.008+triangle*.18*pow(h21(key+3.),1.6);
+ return min(edge.x,edge.y)-reach;
+}
 const vec3 PAINT[8]=vec3[8](vec3(.847,.796,.69),vec3(.765,.804,.749),vec3(.812,.827,.847),vec3(.863,.776,.714),vec3(.788,.761,.812),vec3(.878,.863,.812),vec3(.604,.596,.565),vec3(.91,.902,.878));
 const vec3 CLOTH[7]=vec3[7](vec3(0),vec3(.49,.294,.263),vec3(.247,.373,.451),vec3(.369,.42,.306),vec3(.541,.451,.314),vec3(.357,.29,.42),vec3(.604,.58,.533));
 /** Brick, panels or plaster, a stone plinth and dirt near the ground; h is the height over the ground. */
@@ -200,7 +211,8 @@ void main(){
   if(any(lessThan(f,lo))||any(greaterThan(f,hi)))discard;
   float seed=h21(id+float(v_slot)*1.37+n.xz*9.);vec3 c=(u_skyCol+u_sunCol*.2)*.55;
   if(pane==1){if(crack(f,lo,hi,id,seed)<.4)discard;}
-  else if(pane==2){if(!shard(f,lo,hi,seed)||h21(floor(gl_FragCoord.xy))>.35)discard;}
+  else if(pane==2){float edge=shardEdge(f,lo,hi,seed);if(edge>0.)discard;
+   c*=mix(vec3(.35,.53,.65),vec3(.86,.95,1.),smoothstep(-.009,0.,edge));}
   else c=cover(f,lo,hi,seed)*(u_skyCol*.4+(power?vec3(.5,.43,.32):vec3(.02)));
   o=vec4(finish(c,v_p),1.);return;}
  if(v_mat>=12&&v_mat<19){
@@ -261,7 +273,7 @@ void main(){
   vec3 r=reflect(v,n);
   vec3 sky=mix(u_fogCol,u_skyCol*1.3,clamp(r.y*1.4+.1,0.,1.));sky+=u_sunCol*pow(max(dot(r,u_sunDir),0.),90.)*2.;
   if(v_mat==7)glass=mix(glass,alb*(u_skyCol+u_sunCol*.3)*.6,.45);
-  if(broken){if(!shard(f,lo,hi,seed))glass=room*.35*u_skyCol;else glass=mix(glass,sky,.35);}
+  if(broken){if(shardEdge(f,lo,hi,seed)>0.)glass=room*.35*u_skyCol;else glass=mix(glass,sky,.35);}
   else glass=mix(glass,sky,clamp(fr*1.5+.08,0.,.85));
   if(pane==1)glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),crack(f,lo,hi,id,seed)*.55);
   if(pane==3){glass=lit(cover(f,lo,hi,seed),v_p,n,1.);if(on&&seed<=.4)glass+=lamp*.12*u_night;}

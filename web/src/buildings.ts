@@ -1,0 +1,424 @@
+import { CELL } from './protocol';
+import { clamp, hash, rand } from './math';
+import type { MeshWriter } from './mesh';
+
+const INSET = 0.9;
+const FLOOR = 3;
+
+export interface Building {
+  slot: number; handle: number; kind: number; style: number;
+  x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
+  y: number; progress: number; integrity: number;
+  /** One byte per module: 1 present, 2-3 wear, 4-7 broken panes, 8 destroyed. */
+  modules: Uint8Array;
+}
+
+export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow }
+
+const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
+const HOUSE = [0xe8d8bd, 0xd9b99b, 0xc9d6d2, 0xe6e2da, 0xd6c3a5, 0xb9c4b2, 0xdcb7a6, 0xc4cbd6].map(rgb);
+const TILE = [0x8f3f32, 0x6b4a3c, 0x54606b, 0xa1583c, 0x4b5548].map(rgb);
+const PANEL = [0xcfc8ba, 0xbfc7cc, 0xd8c6a8, 0xc8b7a6, 0xb7c0b0, 0xd5cfc6].map(rgb);
+const TOWER = [0xb8c0c8, 0xd2cdc4, 0x9fa9b3, 0xc8bca9].map(rgb);
+const AWNING = [0xb8433a, 0x2f7d6b, 0x2d5f9a, 0xd08a2e, 0x7a4a8c].map(rgb);
+const DARK = rgb(0x3b4046), CONCRETE = rgb(0xa8a59d), STEEL = rgb(0x8b949c), WHITE = rgb(0xe9e9e4), RED = rgb(0xc23b32);
+const BASE: Record<number, number> = {
+  3: rgb(0xd9d2c3), 4: rgb(0xcfae8c), 5: rgb(0x7f99ad), 6: rgb(0x9a9f9a), 7: rgb(0x9c4236), 8: rgb(0x7d776d), 9: rgb(0xb5aa98),
+  10: rgb(0xd4d7d6), 11: rgb(0xeceeec), 12: rgb(0xd7b36c), 13: rgb(0xb5483d), 14: rgb(0x8fa3ba), 15: rgb(0xe3d7bd), 16: rgb(0xf0ebdf),
+  17: rgb(0x7c8464), 18: rgb(0x6c7556), 19: rgb(0x6f785a), 20: rgb(0x6d7276), 22: rgb(0xc9a14e),
+};
+
+export function wallColor(style: number, seed: number): number {
+  const h = hash(seed);
+  if (style === 0) return HOUSE[h % HOUSE.length];
+  if (style === 1) return PANEL[h % PANEL.length];
+  if (style === 2) return TOWER[h % TOWER.length];
+  return BASE[style] ?? CONCRETE;
+}
+
+/** Writes one building. `far` keeps only the silhouette for distant chunks. */
+export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
+  m.slot = b.slot;
+  m.flags = 0;
+  const nx = b.w * 2, nz = b.d * 2;
+  const sx = (b.w * CELL - 2 * INSET) / nx, sz = (b.d * CELL - 2 * INSET) / nz;
+  const x0 = b.x * CELL + INSET, z0 = b.z * CELL + INSET, x1 = x0 + sx * nx, z1 = z0 + sz * nz;
+  const y0 = b.y, h = hash(b.seed), wall = wallColor(b.style, b.seed);
+  const built = b.progress >= 1;
+  const floors = built ? b.floors : Math.min(b.floors, Math.ceil(b.progress * b.floors));
+  const layer = nx * nz;
+  const at = (x: number, y: number, z: number): number =>
+    x < 0 || z < 0 || y < 0 || x >= nx || z >= nz || y >= floors ? 0 : b.modules[y * layer + z * nx + x];
+  const has = (x: number, y: number, z: number): boolean => (at(x, y, z) & 1) === 1;
+  const solid = b.integrity > 0.55 && built;
+
+  const wallMat = !built ? Mat.Concrete : b.style === 5 ? Mat.Curtain : Mat.Wall;
+  const front = b.style === 3 || b.style === 4;
+
+  if (far) {
+    const top = y0 + floors * FLOOR;
+    let ax = nx, az = nz, bx = 0, bz = 0;
+    for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) if (has(x, 0, z)) {
+      ax = Math.min(ax, x); az = Math.min(az, z); bx = Math.max(bx, x + 1); bz = Math.max(bz, z + 1);
+    }
+    if (bx > ax && floors > 0) {
+      const [p, q, r, s] = [x0 + ax * sx, z0 + az * sz, x0 + bx * sx, z0 + bz * sz];
+      const w = bx - ax, d = bz - az;
+      m.quad([p, y0, s], [r, y0, s], [r, top, s], [p, top, s], [0, 0, 1], wall, wallMat, [0, 0, w, floors]);
+      m.quad([r, y0, q], [p, y0, q], [p, top, q], [r, top, q], [0, 0, -1], wall, wallMat, [0, 0, w, floors]);
+      m.quad([r, y0, s], [r, y0, q], [r, top, q], [r, top, s], [1, 0, 0], wall, wallMat, [0, 0, d, floors]);
+      m.quad([p, y0, q], [p, y0, s], [p, top, s], [p, top, q], [-1, 0, 0], wall, wallMat, [0, 0, d, floors]);
+      if (b.style === 0 && solid) m.gable(p, top, q, r, s, 2.1, TILE[h % TILE.length], wall, Mat.Tiles);
+      else m.quad([p, top, s], [r, top, s], [r, top, q], [p, top, q], [0, 1, 0], wall, Mat.Roof, [0, 0, r - p, s - q]);
+    }
+  } else {
+    for (let y = 0; y < floors; y++) {
+      const lo = y0 + y * FLOOR, hi = lo + FLOOR;
+      for (let side = 0; side < 4; side++) {
+        const alongX = side % 2 === 0;
+        const lines = alongX ? nz : nx, len = alongX ? nx : nz;
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
+        for (let line = 0; line < lines; line++) {
+          let k = 0;
+          while (k < len) {
+            const key = (j: number): number => {
+              const x = alongX ? j : line, z = alongX ? line : j;
+              const v = at(x, y, z);
+              if (!(v & 1) || has(x + dx, y, z + dz)) return -1;
+              const open = at(x + dx, y, z + dz) & 128;
+              return ((v >> 1) & 3) << 1 | ((v >> (3 + side)) & 1) | (open ? 8 : 0);
+            };
+            const v = key(k);
+            let e = k + 1;
+            while (e < len && key(e) === v) e++;
+            if (v >= 0) {
+              m.flags = v & 7;
+              const mat = v & 8 ? Mat.Interior : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+              const n: [number, number, number] = [dx, 0, dz];
+              const uv: [number, number, number, number] = [k, y, e, y + 1];
+              if (side === 2) { const z = z0 + (line + 1) * sz; m.quad([x0 + k * sx, lo, z], [x0 + e * sx, lo, z], [x0 + e * sx, hi, z], [x0 + k * sx, hi, z], n, wall, mat, uv); }
+              if (side === 0) { const z = z0 + line * sz; m.quad([x0 + e * sx, lo, z], [x0 + k * sx, lo, z], [x0 + k * sx, hi, z], [x0 + e * sx, hi, z], n, wall, mat, [e, y, k, y + 1]); }
+              if (side === 1) { const x = x0 + (line + 1) * sx; m.quad([x, lo, z0 + e * sz], [x, lo, z0 + k * sz], [x, hi, z0 + k * sz], [x, hi, z0 + e * sz], n, wall, mat, [e, y, k, y + 1]); }
+              if (side === 3) { const x = x0 + line * sx; m.quad([x, lo, z0 + k * sz], [x, lo, z0 + e * sz], [x, hi, z0 + e * sz], [x, hi, z0 + k * sz], n, wall, mat, uv); }
+              m.flags = 0;
+            }
+            k = e;
+          }
+        }
+      }
+      for (let z = 0; z < nz; z++) {
+        for (const up of [true, false]) {
+          let x = 0;
+          while (x < nx) {
+            const key = (j: number): number => {
+              if (!has(j, y, z) || (up ? has(j, y + 1, z) : y === 0 || has(j, y - 1, z))) return 0;
+              return (up ? at(j, y + 1, z) : at(j, y - 1, z)) & 128 ? 2 : 1;
+            };
+            const v = key(x);
+            let e = x + 1;
+            while (e < nx && key(e) === v) e++;
+            if (v) {
+              const a = x0 + x * sx, c = x0 + e * sx, p = z0 + z * sz, q = p + sz;
+              const mat = v === 2 ? Mat.Interior : up && built ? Mat.Roof : Mat.Concrete;
+              if (up) m.quad([a, hi, q], [c, hi, q], [c, hi, p], [a, hi, p], [0, 1, 0], wall, mat, [a, p, c, q]);
+              else m.quad([a, lo, p], [c, lo, p], [c, lo, q], [a, lo, q], [0, -1, 0], wall, mat, [a, p, c, q]);
+            }
+            x = e;
+          }
+        }
+      }
+    }
+  }
+
+  if (!built) {
+    if (!far && b.floors > 0) {
+      // Scaffolding and a crane for tall sites.
+      const top = y0 + (floors + 1) * FLOOR;
+      for (const [x, z] of [[x0 - 0.4, z0 - 0.4], [x1 + 0.4, z0 - 0.4], [x0 - 0.4, z1 + 0.4], [x1 + 0.4, z1 + 0.4]]) m.box(x - 0.08, y0, z - 0.08, x + 0.08, top, z + 0.08, STEEL, Mat.Metal);
+      if (b.floors > 3) crane(m, x0 - 1, y0, z0 - 1, b.floors * FLOOR + 10, h);
+    }
+    return;
+  }
+  const top = y0 + floors * FLOOR;
+  const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
+  const roofed = (x: number, z: number): boolean => has(clamp(Math.floor((x - x0) / sx), 0, nx - 1), floors - 1, clamp(Math.floor((z - z0) / sz), 0, nz - 1));
+  // Entrance.
+  const [ex, ez] = [[0, -1], [1, 0], [0, 1], [-1, 0]][b.side];
+  const door = (color: number, width: number, height: number): void => {
+    if (far) return;
+    const len = (b.side % 2 === 0 ? b.w : b.d);
+    const k = (Math.floor(len / 2) + 0.5) * CELL;
+    const px = b.side % 2 === 0 ? b.x * CELL + k : ex > 0 ? x1 : x0;
+    const pz = b.side % 2 === 0 ? (ez > 0 ? z1 : z0) : b.z * CELL + k;
+    if (!roofless(px - ex, pz - ez)) return;
+    const hx = b.side % 2 === 0 ? width / 2 : 0.08, hz = b.side % 2 === 0 ? 0.08 : width / 2;
+    m.box(px - hx, y0, pz - hz, px + hx, y0 + height, pz + hz, color, Mat.Wood);
+    m.box(px - hx * (b.side % 2 === 0 ? 1.4 : 1) + (ex < 0 ? -1.1 : 0), y0 + height + 0.15, pz - hz * (b.side % 2 ? 1.4 : 1) + (ez < 0 ? -1.1 : 0),
+      px + hx * (b.side % 2 === 0 ? 1.4 : 1) + (ex > 0 ? 1.1 : 0), y0 + height + 0.3, pz + hz * (b.side % 2 ? 1.4 : 1) + (ez > 0 ? 1.1 : 0), CONCRETE, Mat.Concrete, true);
+  };
+  const roofless = (x: number, z: number): boolean => has(clamp(Math.floor((x - x0) / sx), 0, nx - 1), 0, clamp(Math.floor((z - z0) / sz), 0, nz - 1));
+  const units = (n: number): void => {
+    for (let k = 0; k < n && !far; k++) {
+      const x = x0 + 1.5 + rand(b.seed + k * 7) * (x1 - x0 - 4), z = z0 + 1.5 + rand(b.seed + k * 13) * (z1 - z0 - 4);
+      if (roofed(x, z)) m.box(x, top, z, x + 1.4, top + 0.9, z + 1.1, STEEL, Mat.Metal);
+    }
+  };
+
+  switch (b.style) {
+    case 0: {
+      if (solid && !far) {
+        m.gable(x0, top, z0, x1, z1, 2.1, TILE[h % TILE.length], wall, Mat.Tiles);
+        m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
+      }
+      door(rgb([0x6e4630, 0x2f4f46, 0x7b2f2a, 0x33475e][h % 4]), 1.1, 2.1);
+      break;
+    }
+    case 1: case 2: {
+      if (!far) {
+        parapet(m, b, at, floors, x0, z0, sx, sz, top, wall);
+        if (roofed(cx - 2, cz - 2)) m.box(cx - 3, top, cz - 3, cx, top + 2.4, cz - 0.5, CONCRETE, Mat.Concrete);
+        balconies(m, has, b, nx, nz, floors, x0, z0, sx, sz, y0);
+      }
+      units(3);
+      door(DARK, 1.8, 2.3);
+      break;
+    }
+    case 3: case 4: {
+      if (solid) {
+        const c = AWNING[h % AWNING.length];
+        const ax = ex ? (ex > 0 ? x1 : x0 - 1.2) : x0, az = ez ? (ez > 0 ? z1 : z0 - 1.2) : z0;
+        m.box(ax, y0 + 2.45, az, ex ? ax + 1.2 : x1, y0 + 2.62, ez ? az + 1.2 : z1, c, Mat.Concrete, true);
+        const sxx = ex ? (ex > 0 ? x1 - 0.1 : x0 - 0.12) : x0 + 0.8, szz = ez ? (ez > 0 ? z1 - 0.1 : z0 - 0.12) : z0 + 0.8;
+        m.box(sxx, top + 0.1, szz, ex ? sxx + 0.22 : x1 - 0.8, top + 1.1, ez ? szz + 0.22 : z1 - 0.8, c, Mat.Sign);
+        units(2);
+        if (b.style === 4) m.lathe(x0 + 1.6, top, z0 + 1.6, [[0.35, 0], [0.35, 1.5], [0.55, 1.6], [0, 1.9]], 8, STEEL, Mat.Metal);
+      }
+      break;
+    }
+    case 5:
+      units(4);
+      if (roofed(cx, cz)) m.lathe(cx, top, cz, [[0.25, 0], [0.12, 9], [0, 9.2]], 6, STEEL, Mat.Metal);
+      door(DARK, 2.6, 2.6);
+      break;
+    case 6: case 20: {
+      if (solid) {
+        for (let k = 0; k < b.w * 2; k++) {
+          const a = x0 + k * sx, c = a + sx;
+          if (!roofed(a + 1, cz)) continue;
+          m.quad([a, top, z1], [c, top, z1], [c, top + 0.01, z1], [a, top + 1.6, z1], [0, 0, 1], wall, Mat.Concrete, [0, 0, 1, 1]);
+          m.quad([a, top + 1.6, z0], [c, top, z0], [c, top, z0], [a, top, z0], [0, 0, -1], wall, Mat.Concrete, [0, 0, 1, 1]);
+          m.quad([a, top + 1.6, z1], [c, top, z1], [c, top, z0], [a, top + 1.6, z0], [0.45, 0.89, 0], STEEL, Mat.Metal, [0, 0, sx, z1 - z0]);
+          m.quad([a, top, z0], [a, top, z1], [a, top + 1.6, z1], [a, top + 1.6, z0], [-1, 0, 0], wall, Mat.Curtain, [0, 0.2, 5, 0.8]);
+        }
+        for (const k of [0, 1]) m.lathe(x1 - 2 - k * 3.4, y0, z0 + 2, [[0.9, 0], [0.7, 18], [0.55, 18]], 10, RED, Mat.Stripes);
+      }
+      door(DARK, 3, 2.7);
+      break;
+    }
+    case 7: {
+      const bx = x0 + sx * 2, bz = z0 + sz * 3;
+      if (has(0, 0, 0) && has(1, 0, 2)) m.gable(x0, top, z0, bx, bz, 2.6, rgb(0x5b5f63), wall, Mat.Tiles);
+      if (b.integrity > 0.4) {
+        m.lathe(bx + 2, y0, z0 + 2, [[1.5, 0], [1.5, 7], [0.9, 8.1], [0, 8.6]], 12, STEEL, Mat.Metal);
+        m.lathe(bx + 5.6, y0, z0 + 2, [[1.5, 0], [1.5, 6], [0.9, 7.1], [0, 7.6]], 12, STEEL, Mat.Metal);
+      }
+      break;
+    }
+    case 8: {
+      const px = x1 - 3, pz = z1 - 3;
+      for (const [dx, dz] of [[-2, -2], [2, -2], [-2, 2], [2, 2]]) beam(m, [px + dx, y0, pz + dz], [px + dx * 0.25, y0 + 13, pz + dz * 0.25], 0.22, STEEL);
+      m.box(px - 1.2, y0 + 13, pz - 0.5, px + 1.2, y0 + 14.4, pz + 0.5, RED, Mat.Metal, true);
+      m.lathe(x0 + 3, y0, z1 - 3.4, [[3, 0], [1.2, 2.2], [0, 2.7]], 9, rgb(0x2a2a2c), Mat.Concrete);
+      break;
+    }
+    case 9: {
+      const w = x1 - x0;
+      for (const k of [0.62, 0.86]) coolingTower(m, x0 + w * k, y0, z0 + 5.6, 4.6, 17);
+      for (const k of [0.1, 0.3]) m.lathe(x0 + w * k, y0, z0 + 4, [[1.6, 0], [1.05, 34], [0.8, 34]], 14, RED, Mat.Stripes);
+      m.lathe(x0 + w * 0.2, y0, z0 + 8.6, [[4, 0], [1.6, 2.6], [0, 3.1]], 10, rgb(0x232325), Mat.Concrete);
+      break;
+    }
+    case 10: {
+      const w = x1 - x0;
+      for (const k of [0.2, 0.52]) {
+        const alive = b.integrity > 0.6;
+        const p: [number, number][] = [[4.6, 0], [4.6, 11]];
+        for (let a = 1; a <= 6 && alive; a++) p.push([Math.cos((a / 6) * 1.57) * 4.6, 11 + Math.sin((a / 6) * 1.57) * 4.6]);
+        m.lathe(x0 + w * k, y0, z0 + 9.6, p, 24, WHITE, Mat.Concrete);
+        if (alive) m.lathe(x0 + w * k, y0 + 10.7, z0 + 9.6, [[4.75, 0], [4.75, 0.7]], 24, rgb(0x3f79b5), Mat.Metal);
+      }
+      coolingTower(m, x0 + w * 0.85, y0, z0 + 5.4, 4.9, 24);
+      coolingTower(m, x0 + w * 0.85, y0, z0 + 15.6, 4.9, 24);
+      m.lathe(x0 + w * 0.36, y0, z0 + 4, [[0.8, 0], [0.6, 26], [0.5, 26]], 10, RED, Mat.Stripes);
+      break;
+    }
+    case 11:
+      parapetIf(!far);
+      if (roofed(x0 + 2, cz + 2)) {
+        m.box(x0 + 1.2, top, cz + 1.9, x0 + 4.2, top + 0.5, cz + 2.8, RED, Mat.Sign);
+        m.box(x0 + 2.25, top, cz + 0.9, x0 + 3.15, top + 0.52, cz + 3.8, RED, Mat.Sign);
+      }
+      units(3);
+      door(rgb(0x3d7f9c), 3, 2.5);
+      break;
+    case 12:
+      parapetIf(!far);
+      door(rgb(0x6e4630), 2.4, 2.4);
+      if (!far) flag(m, x0 - 0.2, y0, z1 + 0.3, 8, rgb(0x3f79b5));
+      break;
+    case 13:
+      if (solid) m.box(x1 - 3, top, z0, x1, top + 5, z0 + 3, wall, Mat.Concrete);
+      for (const k of [0.2, 0.5, 0.8]) if (ez && !far) m.box(x0 + (x1 - x0) * k - 1.5, y0, (ez > 0 ? z1 : z0) - 0.08, x0 + (x1 - x0) * k + 1.5, y0 + 2.7, (ez > 0 ? z1 : z0) + 0.08, WHITE, Mat.Metal);
+      break;
+    case 14:
+      parapetIf(!far);
+      if (solid) m.box(cx - 1.2, top, cz - 0.3, cx + 1.2, top + 0.45, cz + 0.3, rgb(0x2b5fd0), Mat.Glow);
+      door(DARK, 1.8, 2.3);
+      break;
+    case 15:
+      if (solid) {
+        m.box(cx - 2, top, cz - 2, cx + 2, top + 6, cz + 2, wall, Mat.Concrete);
+        m.lathe(cx, top + 6, cz, [[2.6, 0], [0, 4]], 4, rgb(0x4f7d6c), Mat.Tiles);
+        if (!far) m.box(cx - 1, top + 3.4, cz - 2.06, cx + 1, top + 5.4, cz + 2.06, WHITE, Mat.Glow);
+      }
+      columns(m, b, x0, x1, z0, z1, y0, ex, ez, far);
+      door(rgb(0x6e4630), 2.4, 2.6);
+      break;
+    case 16:
+      if (solid) {
+        m.lathe(cx, top, cz, [[3.6, 0], [3.6, 2.2], [3.3, 2.4], [3.1, 3.6], [2.2, 5], [0.9, 5.8], [0.3, 6], [0.15, 8], [0, 8]], 20, rgb(0x5f8f7f), Mat.Metal);
+        flag(m, cx, top + 7, cz, 4, RED);
+      }
+      columns(m, b, x0, x1, z0, z1, y0, ex, ez, far);
+      break;
+    case 17:
+      if (solid) m.gable(x0, top, z0, x1, z1, 2.4, rgb(0x4f5941), wall, Mat.Tiles);
+      door(rgb(0x3f4a34), 2.4, 2.5);
+      break;
+    case 18: {
+      const px = x1 - 2, pz = z1 - 2;
+      if (b.integrity > 0.3) {
+        m.box(px - 1.4, y0, pz - 1.8, px + 1.4, y0 + 1, pz + 1.8, wall, Mat.Metal);
+        for (const dx of [-0.9, -0.3, 0.3, 0.9]) beam(m, [px + dx, y0 + 1, pz + 1.2], [px + dx, y0 + 3.6, pz - 1.3], 0.24, rgb(0x545c44));
+        m.lathe(x0 + 1.6, top, z0 + 1.6, [[0.15, 0], [0.15, 1.2], [0.2, 1.2], [1.4, 2]], 12, STEEL, Mat.Metal);
+      }
+      break;
+    }
+    case 19:
+      for (let k = 0; k < 3; k++) {
+        const px = x0 + 2.4 + k * 4.6;
+        beam(m, [px, y0 + 0.4, z1 - 1], [px, y0 + 2.4, z1 - 5.6], 0.2, STEEL);
+        m.tri([px - 1.2, y0 + 1.5, z1 - 2.2], [px + 1.2, y0 + 1.5, z1 - 2.2], [px, y0 + 2.7, z1 - 5], [0, 0.95, 0.3], rgb(0x3b3f42), Mat.Metal);
+      }
+      break;
+    case 21: {
+      const c = rgb(0xcbbf9f);
+      if (!far) {
+        m.box(x0, y0, cz - 0.9, x1, y0 + 0.06, cz + 0.9, c, Mat.Concrete);
+        m.box(cx - 0.9, y0, z0, cx + 0.9, y0 + 0.07, z1, c, Mat.Concrete);
+        for (const [dx, dz] of [[-4, 1.6], [4, 1.6], [-4, -1.6], [4, -1.6]]) m.box(cx + dx - 0.9, y0 + 0.35, cz + dz - 0.22, cx + dx + 0.9, y0 + 0.5, cz + dz + 0.22, rgb(0x7a5232), Mat.Wood);
+      }
+      m.lathe(cx, y0, cz, [[2.4, 0], [2.4, 0.6], [2.1, 0.6], [2.1, 0.35], [0.3, 0.35], [0.25, 1.5], [0.9, 1.7], [0, 1.75]], 16, WHITE, Mat.Concrete);
+      break;
+    }
+    case 22:
+      if (b.integrity > 0.3) crane(m, x1 - 2, y0, z1 - 2, 17, h);
+      break;
+  }
+
+  function parapetIf(on: boolean): void {
+    if (on) parapet(m, b, at, floors, x0, z0, sx, sz, top, wall);
+  }
+}
+
+type At = (x: number, y: number, z: number) => number;
+
+function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number, z0: number, sx: number, sz: number, top: number, color: number): void {
+  const nx = b.w * 2, nz = b.d * 2, t = 0.22, h = 0.55;
+  const has = (x: number, z: number): boolean => (at(x, floors - 1, z) & 1) === 1;
+  for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) {
+    if (!has(x, z)) continue;
+    const a = x0 + x * sx, c = a + sx, p = z0 + z * sz, q = p + sz;
+    if (!has(x, z - 1)) m.box(a, top, p, c, top + h, p + t, color, Mat.Concrete);
+    if (!has(x, z + 1)) m.box(a, top, q - t, c, top + h, q, color, Mat.Concrete);
+    if (!has(x - 1, z)) m.box(a, top, p, a + t, top + h, q, color, Mat.Concrete);
+    if (!has(x + 1, z)) m.box(c - t, top, p, c, top + h, q, color, Mat.Concrete);
+  }
+}
+
+function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => boolean, b: Building, nx: number, nz: number, floors: number, x0: number, z0: number, sx: number, sz: number, y0: number): void {
+  const side = b.side, color = b.style === 1 ? rgb(0x9fb0b5) : rgb(0xdadfe2);
+  const alongX = side % 2 === 0;
+  for (let y = 1; y < floors; y++) for (let k = 0; k < (alongX ? nx : nz); k += 3) {
+    const x = alongX ? k : side === 1 ? nx - 1 : 0, z = alongX ? (side === 2 ? nz - 1 : 0) : k;
+    if (!has(x, y, z)) continue;
+    const lo = y0 + y * FLOOR + 0.05;
+    const a = x0 + x * sx, p = z0 + z * sz;
+    const q: [number, number, number, number] = side === 2 ? [a + 0.5, p + sz, a + sx - 0.5, p + sz + 1]
+      : side === 0 ? [a + 0.5, p - 1, a + sx - 0.5, p] : side === 1 ? [a + sx, p + 0.5, a + sx + 1, p + sz - 0.5] : [a - 1, p + 0.5, a, p + sz - 0.5];
+    m.box(q[0], lo, q[1], q[2], lo + 0.95, q[3], color, Mat.Metal, true);
+  }
+}
+
+function columns(m: MeshWriter, b: Building, x0: number, x1: number, z0: number, z1: number, y0: number, ex: number, ez: number, far: boolean): void {
+  if (far || b.integrity < 0.5) return;
+  const n = 6, height = Math.min(b.floors, 2) * FLOOR;
+  for (let k = 0; k < n; k++) {
+    const t = (k + 0.5) / n;
+    const x = ez ? x0 + (x1 - x0) * t : ex > 0 ? x1 + 0.45 : x0 - 0.45;
+    const z = ez ? (ez > 0 ? z1 + 0.45 : z0 - 0.45) : z0 + (z1 - z0) * t;
+    m.lathe(x, y0, z, [[0.38, 0], [0.3, 0.3], [0.26, height - 0.4], [0.4, height]], 8, rgb(0xf3eee2), Mat.Concrete);
+  }
+}
+
+function coolingTower(m: MeshWriter, x: number, y: number, z: number, r: number, h: number): void {
+  const p: [number, number][] = [];
+  for (let k = 0; k <= 8; k++) {
+    const t = k / 8;
+    p.push([r * (0.62 + 0.38 * Math.pow(Math.abs(t - 0.72) / 0.72, 1.7)), t * h]);
+  }
+  const top = p[p.length - 1];
+  p.push([top[0] - 0.35, h], [top[0] - 0.5, h * 0.7]);
+  m.lathe(x, y, z, p, 24, rgb(0xc9c6bd), Mat.Concrete);
+}
+
+function crane(m: MeshWriter, x: number, y: number, z: number, h: number, seed: number): void {
+  const c = rgb(0xe0a82e);
+  m.box(x - 0.4, y, z - 0.4, x + 0.4, y + h, z + 0.4, c, Mat.Metal);
+  const along = seed % 2 === 0;
+  m.box(x - (along ? 4 : 0.3), y + h, z - (along ? 0.3 : 4), x + (along ? 14 : 0.3), y + h + 0.6, z + (along ? 0.3 : 14), c, Mat.Metal, true);
+  m.box(x - (along ? 4 : 0.7), y + h - 1, z - (along ? 0.7 : 4), x - (along ? 2.4 : -0.7), y + h, z - (along ? -0.7 : 2.4), CONCRETE, Mat.Concrete, true);
+}
+
+function flag(m: MeshWriter, x: number, y: number, z: number, h: number, color: number): void {
+  m.box(x - 0.06, y, z - 0.06, x + 0.06, y + h, z + 0.06, STEEL, Mat.Metal);
+  m.box(x + 0.06, y + h - 1.3, z - 0.03, x + 2.2, y + h - 0.1, z + 0.03, color, Mat.Concrete, true);
+}
+
+/** Square bar between two points in the y-z or x-y plane. */
+function beam(m: MeshWriter, a: [number, number, number], b: [number, number, number], r: number, color: number): void {
+  const n = 6;
+  const d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const l = Math.hypot(...d);
+  const u: [number, number, number] = Math.abs(d[0]) < l * 0.9 ? [1, 0, 0] : [0, 0, 1];
+  const c = (p: number[], q: number[]): number[] => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+  const f = d.map((v) => v / l);
+  let s = c(f, u); const sl = Math.hypot(...s); s = s.map((v) => v / sl);
+  const t = c(s, f);
+  for (let k = 0; k < n; k++) {
+    const a0 = (k / n) * 6.2832, a1 = ((k + 1) / n) * 6.2832, am = (a0 + a1) / 2;
+    const o = (g: number): [number, number, number] => [0, 1, 2].map((i) => (s[i] * Math.cos(g) + t[i] * Math.sin(g))) as [number, number, number];
+    const p = (base: number[], g: number): [number, number, number] => { const v = o(g); return [base[0] + v[0] * r, base[1] + v[1] * r, base[2] + v[2] * r]; };
+    m.quad(p(a, a1), p(a, a0), p(b, a0), p(b, a1), o(am), color, Mat.Metal, [0, 0, 1, l]);
+  }
+}
+
+/** Places on the building where smoke leaves it, as [x, y, z, strength]. */
+export function smokeSources(b: Building): [number, number, number, number][] {
+  if (b.progress < 1 || b.integrity < 0.5) return [];
+  const x0 = b.x * CELL + INSET, z0 = b.z * CELL + INSET, w = b.w * CELL - 2 * INSET;
+  if (b.style === 9) return [[x0 + w * 0.1, b.y + 34, z0 + 4, 1], [x0 + w * 0.3, b.y + 34, z0 + 4, 1], [x0 + w * 0.62, b.y + 17, z0 + 5.6, -1.6], [x0 + w * 0.86, b.y + 17, z0 + 5.6, -1.6]];
+  if (b.style === 10) return [[x0 + w * 0.85, b.y + 24, z0 + 5.4, -2], [x0 + w * 0.85, b.y + 24, z0 + 15.6, -2]];
+  if (b.style === 6 || b.style === 20) return [[x0 + w - 2, b.y + 18, z0 + 2, 0.7]];
+  return [];
+}

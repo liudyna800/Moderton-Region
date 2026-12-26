@@ -1,0 +1,386 @@
+use crate::catalog::GOOD_COUNT;
+use crate::destruction::shape;
+use crate::map::{terrain, CHUNK};
+use crate::names;
+use crate::types::*;
+use crate::world::World;
+use std::fmt::Write;
+
+pub const HEADER: usize = 32;
+
+/// What the camera sees; people outside of it are still simulated, just not uploaded.
+pub struct View {
+    pub x: f32,
+    pub z: f32,
+    /// Horizontal view direction, zero to disable culling behind the camera.
+    pub dx: f32,
+    pub dz: f32,
+    pub near: f32,
+    pub far: f32,
+    pub follow: Handle,
+    pub limit: usize,
+}
+
+fn bits(v: f32) -> u32 {
+    v.to_bits()
+}
+
+impl World {
+    /// Dynamic state for the renderer. Layout is mirrored in `web/src/snapshot.ts`.
+    pub fn snapshot(&mut self, v: &View, out: &mut Vec<u32>) {
+        out.clear();
+        out.resize(HEADER, 0);
+        self.frame += 1;
+        let (frame, tick) = (self.frame, self.tick);
+        let mut lists: [Vec<u32>; 4] = Default::default();
+        let mut total = 0;
+        for &i in &self.movers {
+            let i = i as usize;
+            let c = &self.people[i];
+            let h = handle(i, c.gen);
+            let (rx, rz) = (c.x - v.x, c.z - v.z);
+            let d2 = rx * rx + rz * rz;
+            let follow = h == v.follow;
+            let behind = d2 > 900.0 && rx * v.dx + rz * v.dz < -0.1 * d2.sqrt();
+            if !c.alive || c.state == State::Inside || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
+                continue;
+            }
+            total += 1;
+            let age = self.age(c);
+            let anim = match c.state {
+                State::Corpse => 4,
+                State::Army if c.firing => 3,
+                State::Army => 6,
+                State::Possessed => 0,
+                _ if c.goal == 0 => 0,
+                _ if c.act == Act::Shelter => 2,
+                _ => 1,
+            };
+            let country = self.country_of(c.city).unwrap_or(0) as u32 & 63;
+            let turn = (c.heading / std::f32::consts::TAU).rem_euclid(1.0);
+            let packed = (turn * 256.0) as u32 & 255
+                | anim << 8
+                | (c.seed & 0xfff) << 12
+                | country << 24
+                | ((age < 14.0) as u32) << 30
+                | (!c.male as u32) << 31;
+            let list = match c.ride {
+                Ride::Car => 2,
+                Ride::Tank => 3,
+                Ride::Foot if d2 < v.near * v.near => 0,
+                Ride::Foot => 1,
+            };
+            let c = &mut self.people[i];
+            let (px, pz) = if c.shown.2 + 1 == frame { (c.shown.0, c.shown.1) } else { (c.x, c.z) };
+            c.shown = (c.x, c.z, frame);
+            lists[list].extend([bits(px), bits(pz), bits(c.x), bits(c.z), h, packed]);
+        }
+        for (k, l) in lists.iter().enumerate() {
+            out[4 + k] = l.len() as u32 / 6;
+            out.extend(l);
+        }
+        for p in &mut self.projectiles {
+            let prev = if p.shown.1 + 1 == frame { p.shown.0 } else { p.pos };
+            p.shown = (p.pos, frame);
+            out.extend(prev.iter().chain(&p.pos).map(|&v| bits(v)));
+            out.extend([p.kind as u32, p.id]);
+        }
+        for d in &mut self.debris {
+            let prev = if d.shown.1 + 1 == frame { d.shown.0 } else { d.pos };
+            d.shown = (d.pos, frame);
+            out.extend(prev.iter().chain(&d.pos).map(|&v| bits(v)));
+            out.extend([bits(d.yaw), bits(d.pitch), bits(d.size[0]), bits(d.size[1]), bits(d.size[2]), d.style as u32]);
+        }
+        for e in &self.events {
+            out.extend(e.iter().map(|&v| bits(v)));
+        }
+        out[0] = tick;
+        out[1] = self.day() as u32;
+        out[2] = bits(self.hour());
+        out[3] = self.population;
+        out[8] = self.projectiles.len() as u32;
+        out[9] = self.debris.len() as u32;
+        out[10] = self.events.len() as u32;
+        out[11] = self.movers.len() as u32;
+        out[12] = bits(self.winter());
+        out[13] = self.births;
+        out[14] = self.deaths;
+        self.events.clear();
+        if let Some(c) = self.p(v.follow) {
+            out[15] = 1 + c.state as u32;
+            out[16] = bits(c.x);
+            out[17] = bits(c.z);
+            out[18] = bits(c.heading);
+            out[19] = c.ride as u32;
+            out[20] = bits(c.health);
+            if let Some(b) = self.b(c.place).filter(|_| c.state == State::Inside) {
+                out[21] = slot(c.place) as u32 + 1;
+                out[22] = c.seed % b.floors.max(1) as u32;
+                out[23] = b.side as u32;
+            }
+        }
+        out[24] = self.buildings.len() as u32;
+    }
+
+    /// One byte per building slot: power, fire and how many people are in.
+    pub fn building_flags(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend(self.buildings.iter().map(|b| {
+            let full = self.def(b).housing.max(self.def(b).jobs).max(1) as u32;
+            let people = (b.occupants as u32 * 15).div_ceil(full).min(15) as u8;
+            (b.powered as u8) | ((b.fire > 0.0) as u8) << 1 | ((b.fault > self.tick) as u8) << 2 | people << 4
+        }));
+    }
+
+    /// Changed terrain chunks: id, CHUNK^2 packed cells, (CHUNK+1)^2 heights each.
+    pub fn take_chunks(&mut self, limit: usize, out: &mut Vec<u32>) {
+        out.clear();
+        out.push(0);
+        let per = self.map.n.div_ceil(CHUNK);
+        while (out[0] as usize) < limit {
+            let Some(id) = self.map.dirty.pop_first() else { break };
+            out[0] += 1;
+            out.push(id);
+            let (x0, z0) = (id as usize % per * CHUNK, id as usize / per * CHUNK);
+            for z in z0..z0 + CHUNK {
+                for x in x0..x0 + CHUNK {
+                    let i = z * self.map.n + x;
+                    let road = self.map.road[i];
+                    let country = self.country_of(self.map.city[i]).map_or(0, |c| c as u32 + 1);
+                    let flags = if road { self.map.road_mask(i) as u32 | 16 } else { 0 }
+                        | (self.map.powered[i] as u32) << 5
+                        | ((self.map.building[i] != 0) as u32) << 6;
+                    let kind = self.map.kind[i].min(terrain::COUNT - 1) as u32;
+                    out.push(kind | flags << 8 | (country & 255) << 16 | (self.map.radiation[i] as u32) << 24);
+                }
+            }
+            let w = self.map.n + 1;
+            for z in z0..=z0 + CHUNK {
+                out.extend(self.map.height[z * w + x0..=z * w + x0 + CHUNK].iter().map(|&h| bits(h)));
+            }
+        }
+    }
+
+    /// Changed buildings with the state of every module.
+    pub fn take_buildings(&mut self, limit: usize, out: &mut Vec<u32>) {
+        out.clear();
+        out.push(0);
+        while (out[0] as usize) < limit {
+            let Some(slot) = self.changed.pop_first() else { break };
+            let Some(b) = self.buildings.get(slot as usize) else { continue };
+            out[0] += 1;
+            let style = self.def(b).style;
+            out.extend([
+                slot,
+                b.alive as u32,
+                b.kind as u32,
+                style as u32,
+                b.x as u32,
+                b.z as u32,
+                b.w as u32,
+                b.d as u32,
+                b.floors as u32,
+                b.side as u32,
+                b.seed,
+                bits(b.y),
+                bits(b.progress),
+                b.city as u32,
+                self.bh(slot as usize),
+                bits(b.integrity()),
+            ]);
+            if !b.alive {
+                continue;
+            }
+            let g = b.grid();
+            let mut word = 0u32;
+            let total = g.nx * g.nz * g.floors;
+            for k in 0..total {
+                let (x, y, z) = (k % g.nx, k / (g.nx * g.nz), k / g.nx % g.nz);
+                let planned = shape(style, b.seed, g.nx, g.nz, g.floors, x, y, z);
+                let byte = match &b.damage {
+                    None => planned as u8,
+                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 | d.glass[k] << 3,
+                    Some(_) => (planned as u8) << 7,
+                };
+                word |= (byte as u32) << (k % 4 * 8);
+                if k % 4 == 3 || k + 1 == total {
+                    out.push(word);
+                    word = 0;
+                }
+            }
+        }
+    }
+
+    // ---- queries for game UI -------------------------------------------------------------
+
+    fn person_name(&self, h: Handle) -> String {
+        self.p(h).map_or(String::new(), |c| names::person(c.seed, c.family, c.male))
+    }
+
+    /// JSON description: 0 world, 1 citizen, 2 building, 3 city, 4 country, 5 company, 6 terrain cell.
+    pub fn describe(&self, what: u32, id: u32) -> String {
+        let mut s = String::new();
+        let k = id as usize;
+        let _ = match what {
+            0 => {
+                let list = |n: usize, f: &dyn Fn(usize) -> bool| {
+                    (0..n).filter(|&i| f(i)).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+                };
+                write!(
+                    s,
+                    r#"{{"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}]}}"#,
+                    self.tick,
+                    self.day(),
+                    self.hour(),
+                    self.population,
+                    self.births,
+                    self.deaths,
+                    self.buildings.iter().filter(|b| b.alive).count(),
+                    self.companies.iter().filter(|c| c.alive).count(),
+                    self.total_money(),
+                    self.minted,
+                    list(self.cities.len(), &|i| self.cities[i].alive),
+                    list(self.countries.len(), &|i| self.countries[i].alive)
+                )
+            }
+            1 => match self.p(id) {
+                Some(c) => write!(
+                    s,
+                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{}}}"#,
+                    self.person_name(id),
+                    c.male,
+                    self.age(c),
+                    c.state,
+                    c.act,
+                    c.rank,
+                    c.x,
+                    c.z,
+                    c.city.wrapping_sub(1) as i16,
+                    c.home,
+                    c.job,
+                    c.place,
+                    c.money,
+                    c.health,
+                    c.hunger,
+                    c.energy,
+                    c.joy,
+                    c.skill,
+                    c.meals,
+                    c.spouse,
+                    c.mother,
+                    c.father,
+                    c.children,
+                    c.has_car
+                ),
+                None => write!(s, "null"),
+            },
+            2 => match self.b(id) {
+                Some(b) => {
+                    let r = b.reactor.as_ref().map_or("null".to_string(), |r| {
+                        format!(r#"{{"temp":{:.1},"coolant":{:.2},"scram":{},"melted":{}}}"#, r.temp, r.coolant, r.scram, r.melted)
+                    });
+                    write!(
+                        s,
+                        r#"{{"id":{id},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        b.kind,
+                        self.def(b).role,
+                        b.city.wrapping_sub(1) as i16,
+                        b.company.wrapping_sub(1) as i16,
+                        b.floors,
+                        b.progress,
+                        b.integrity(),
+                        b.powered,
+                        b.fire,
+                        b.residents,
+                        b.workers,
+                        b.occupants,
+                        b.on_duty
+                    )
+                }
+                None => write!(s, "null"),
+            },
+            3 => match self.cities.get(k) {
+                Some(c) => {
+                    let t = &c.stats;
+                    let list = |v: &[f32; GOOD_COUNT]| v.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(",");
+                    write!(
+                        s,
+                        r#"{{"id":{id},"name":"{}","country":{},"x":{},"z":{},"mayor":{},"mayorName":"{}","people":{},"adults":{},"jobless":{},"homeless":{},"mood":{:.3},"housing":{},"jobs":{},"demand":{:.0},"supply":{:.0},"dark":{},"buildings":{},"cash":{:.2},"market":{:.2},"stock":[{}],"price":[{}],"alarm":{},"capture":{:.2}}}"#,
+                        names::city(c.seed),
+                        c.country,
+                        c.cx * 8,
+                        c.cz * 8,
+                        c.mayor,
+                        self.person_name(c.mayor),
+                        t.people,
+                        t.adults,
+                        t.jobless,
+                        t.homeless,
+                        t.mood,
+                        t.housing,
+                        t.jobs,
+                        t.demand,
+                        t.supply,
+                        t.dark,
+                        c.buildings.len(),
+                        c.cash,
+                        c.market,
+                        list(&c.stock),
+                        list(&c.price),
+                        c.alarm > self.tick,
+                        c.capture
+                    )
+                }
+                None => write!(s, "null"),
+            },
+            4 => match self.countries.get(k) {
+                Some(c) => write!(
+                    s,
+                    r#"{{"id":{id},"alive":{},"name":"{}","president":{},"presidentName":"{}","capital":{},"cash":{:.2},"tax":{:.3},"aggression":{:.2},"exhaustion":{:.2},"relations":[{}],"war":[{}]}}"#,
+                    c.alive,
+                    names::country(c.seed),
+                    c.president,
+                    self.person_name(c.president),
+                    c.capital as i32 - 1,
+                    c.cash,
+                    c.tax,
+                    c.aggression,
+                    c.exhaustion,
+                    c.relations.iter().map(|r| format!("{r:.0}")).collect::<Vec<_>>().join(","),
+                    (0..c.war.len()).filter(|&j| c.war[j]).map(|j| j.to_string()).collect::<Vec<_>>().join(",")
+                ),
+                None => write!(s, "null"),
+            },
+            5 => match self.companies.get(k).filter(|c| c.alive) {
+                Some(c) => write!(
+                    s,
+                    r#"{{"id":{id},"name":"{}","kind":{},"city":{},"owner":{},"ownerName":"{}","cash":{:.2},"income":{:.2},"spent":{:.2},"buildings":[{}]}}"#,
+                    names::company(c.seed),
+                    c.kind,
+                    c.city as i32 - 1,
+                    c.owner,
+                    self.person_name(c.owner),
+                    c.cash,
+                    c.income,
+                    c.spent,
+                    c.buildings.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+                ),
+                None => write!(s, "null"),
+            },
+            6 => match self.map.kind.get(k) {
+                Some(kind) => write!(
+                    s,
+                    r#"{{"kind":{kind},"height":{:.2},"road":{},"building":{},"city":{},"radiation":{}}}"#,
+                    self.map.cell_height(k),
+                    self.map.road[k],
+                    self.map.building[k].checked_sub(1).map_or(0, |b| self.bh(b as usize)),
+                    self.map.city[k] as i32 - 1,
+                    self.map.radiation[k]
+                ),
+                None => write!(s, "null"),
+            },
+            _ => write!(s, "null"),
+        };
+        s
+    }
+}

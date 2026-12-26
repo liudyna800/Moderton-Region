@@ -1,0 +1,198 @@
+use crate::rng::{fbm, noise};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Cell edge in metres. All world coordinates are metres, x to the east, z to the south, y up.
+pub const CELL: f32 = 8.0;
+/// Edge of a streamed terrain/building chunk in cells.
+pub const CHUNK: usize = 32;
+pub const DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+pub mod terrain {
+    pub const DEEP: u8 = 0;
+    pub const SHALLOW: u8 = 1;
+    pub const SAND: u8 = 2;
+    pub const GRASS: u8 = 3;
+    pub const FOREST: u8 = 4;
+    pub const HILL: u8 = 5;
+    pub const ROCK: u8 = 6;
+    pub const SNOW: u8 = 7;
+    pub const RUBBLE: u8 = 8;
+    pub const SCORCHED: u8 = 9;
+    pub const FIELD: u8 = 10;
+    pub const COUNT: u8 = 11;
+}
+use terrain::*;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Map {
+    pub n: usize,
+    /// (n+1)^2 vertex heights in metres; sea level is 0.
+    pub height: Vec<f32>,
+    pub kind: Vec<u8>,
+    pub road: Vec<bool>,
+    /// building slot + 1, or 0.
+    pub building: Vec<u32>,
+    /// city index + 1, or 0.
+    pub city: Vec<u16>,
+    pub radiation: Vec<u8>,
+    pub powered: Vec<bool>,
+    pub dirty: BTreeSet<u32>,
+}
+
+impl Map {
+    pub fn generate(n: usize, seed: u32) -> Map {
+        let cells = n * n;
+        let mut m = Map {
+            n,
+            height: vec![0.0; (n + 1) * (n + 1)],
+            kind: vec![GRASS; cells],
+            road: vec![false; cells],
+            building: vec![0; cells],
+            city: vec![0; cells],
+            radiation: vec![0; cells],
+            powered: vec![false; cells],
+            dirty: BTreeSet::new(),
+        };
+        let inv = 1.0 / n as f32;
+        for z in 0..=n {
+            for x in 0..=n {
+                let (u, v) = (x as f32 * inv * 2.0 - 1.0, z as f32 * inv * 2.0 - 1.0);
+                let (fx, fz) = (x as f32 / 64.0, z as f32 / 64.0);
+                let warp = noise(fx * 0.9, fz * 0.9, seed ^ 77) - 0.5;
+                let e = fbm(fx + warp, fz - warp, seed, 5);
+                let edge = u.abs().max(v.abs());
+                let falloff = ((edge - 0.72) / 0.28).clamp(0.0, 1.0);
+                let land = e - 0.40 - falloff * falloff * 0.6;
+                let ridge = 1.0 - (noise(fx * 1.3 + 40.0, fz * 1.3, seed ^ 991) * 2.0 - 1.0).abs();
+                let mountain = ((ridge - 0.78) / 0.22).clamp(0.0, 1.0) * ((land - 0.05) / 0.15).clamp(0.0, 1.0);
+                let h = if land < 0.0 {
+                    (land * 90.0).max(-18.0)
+                } else {
+                    0.4 + land * 26.0 + mountain * mountain * 60.0 * (0.7 + 0.6 * noise(fx * 6.0, fz * 6.0, seed ^ 5))
+                };
+                m.height[z * (n + 1) + x] = h;
+            }
+        }
+        for i in 0..cells {
+            m.kind[i] = m.classify(i, seed);
+        }
+        m.touch_all();
+        m
+    }
+
+    fn classify(&self, i: usize, seed: u32) -> u8 {
+        let (x, z) = (i % self.n, i / self.n);
+        let h = self.cell_height(i);
+        let wood = fbm(x as f32 / 14.0, z as f32 / 14.0, seed ^ 4242, 3);
+        match h {
+            h if h < -4.0 => DEEP,
+            h if h < 0.15 => SHALLOW,
+            h if h < 1.1 => SAND,
+            h if h > 38.0 => SNOW,
+            h if h > 22.0 => ROCK,
+            h if h > 13.0 => HILL,
+            _ if wood > 0.54 => FOREST,
+            _ => GRASS,
+        }
+    }
+
+    pub fn natural_kind(&self, i: usize) -> u8 {
+        match self.cell_height(i) {
+            h if h < -4.0 => DEEP,
+            h if h < 0.15 => SHALLOW,
+            h if h < 1.1 => SAND,
+            h if h > 38.0 => SNOW,
+            h if h > 22.0 => ROCK,
+            h if h > 13.0 => HILL,
+            _ => GRASS,
+        }
+    }
+
+    pub fn idx(&self, x: i32, z: i32) -> Option<usize> {
+        let n = self.n as i32;
+        (x >= 0 && z >= 0 && x < n && z < n).then(|| (z * n + x) as usize)
+    }
+    pub fn at(&self, x: f32, z: f32) -> Option<usize> {
+        self.idx((x / CELL).floor() as i32, (z / CELL).floor() as i32)
+    }
+    pub fn xz(&self, i: usize) -> (i32, i32) {
+        ((i % self.n) as i32, (i / self.n) as i32)
+    }
+    pub fn center(&self, i: usize) -> (f32, f32) {
+        ((i % self.n) as f32 * CELL + CELL * 0.5, (i / self.n) as f32 * CELL + CELL * 0.5)
+    }
+    pub fn step(&self, i: usize, dir: usize) -> Option<usize> {
+        let (x, z) = self.xz(i);
+        self.idx(x + DIRS[dir].0, z + DIRS[dir].1)
+    }
+    pub fn size(&self) -> f32 {
+        self.n as f32 * CELL
+    }
+    pub fn cell_height(&self, i: usize) -> f32 {
+        let (x, z) = (i % self.n, i / self.n);
+        let w = self.n + 1;
+        (self.height[z * w + x] + self.height[z * w + x + 1] + self.height[(z + 1) * w + x] + self.height[(z + 1) * w + x + 1])
+            * 0.25
+    }
+    /// Height of the rendered surface: each cell is split along the (0,0)-(1,1) diagonal,
+    /// exactly like the terrain mesh, so nothing floats or sinks.
+    pub fn ground(&self, x: f32, z: f32) -> f32 {
+        let n = self.n;
+        let gx = (x / CELL).clamp(0.0, n as f32 - 0.001);
+        let gz = (z / CELL).clamp(0.0, n as f32 - 0.001);
+        let (xi, zi) = (gx as usize, gz as usize);
+        let (fx, fz) = (gx - xi as f32, gz - zi as f32);
+        let w = n + 1;
+        let a = self.height[zi * w + xi];
+        let b = self.height[zi * w + xi + 1];
+        let c = self.height[(zi + 1) * w + xi];
+        let d = self.height[(zi + 1) * w + xi + 1];
+        if fx >= fz {
+            a + (b - a) * fx + (d - b) * fz
+        } else {
+            a + (d - c) * fx + (c - a) * fz
+        }
+    }
+    pub fn is_water(&self, i: usize) -> bool {
+        self.kind[i] <= SHALLOW
+    }
+    pub fn buildable(&self, i: usize) -> bool {
+        !self.is_water(i) && !self.road[i] && self.building[i] == 0 && !matches!(self.kind[i], ROCK | SNOW)
+    }
+    pub fn road_mask(&self, i: usize) -> u8 {
+        (0..4).filter(|&d| self.step(i, d).is_some_and(|j| self.road[j])).fold(0, |m, d| m | 1 << d)
+    }
+    /// Marks the chunk of a cell (and of its neighbours sharing border data) for upload.
+    pub fn touch(&mut self, i: usize) {
+        let (x, z) = self.xz(i);
+        let per = self.n.div_ceil(CHUNK) as i32;
+        for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let cx = (x + dx).clamp(0, self.n as i32 - 1) / CHUNK as i32;
+            let cz = (z + dz).clamp(0, self.n as i32 - 1) / CHUNK as i32;
+            self.dirty.insert((cz * per + cx) as u32);
+        }
+    }
+    pub fn touch_all(&mut self) {
+        let per = self.n.div_ceil(CHUNK) as u32;
+        self.dirty.extend(0..per * per);
+    }
+    /// Sets the terrain vertices of a cell rectangle to one height.
+    pub fn flatten(&mut self, x: i32, z: i32, w: i32, d: i32, h: f32) {
+        let vw = self.n + 1;
+        for vz in z..=z + d {
+            for vx in x..=x + w {
+                if vx >= 0 && vz >= 0 && (vx as usize) < vw && (vz as usize) < vw {
+                    self.height[vz as usize * vw + vx as usize] = h;
+                }
+            }
+        }
+        for cz in z - 1..=z + d {
+            for cx in x - 1..=x + w {
+                if let Some(i) = self.idx(cx, cz) {
+                    self.touch(i);
+                }
+            }
+        }
+    }
+}

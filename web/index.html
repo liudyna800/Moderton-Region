@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Moderton Engine for Moderton Region</title>
+<meta name="description" content="Техническая сцена движка Moderton Engine for Moderton Region">
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:dark;font:14px/1.35 "Segoe UI",Roboto,"Noto Sans",sans-serif;color:#eef1ec}
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#0d141a}
+#view{position:fixed;inset:0;width:100%;height:100%;display:block;outline:0}
+[hidden]{display:none!important}
+header{position:fixed;top:max(10px,env(safe-area-inset-top));left:12px;right:12px;pointer-events:none;text-shadow:0 1px 3px #000c}
+h1{font-size:14px;font-weight:650;margin:0 0 2px}#stat{font-variant-numeric:tabular-nums}
+#panel{position:fixed;left:12px;right:12px;bottom:max(12px,env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:8px;justify-content:center;pointer-events:none}
+.set{display:flex;background:#141c22e0;border:1px solid #ffffff1f;border-radius:8px;overflow:hidden;pointer-events:auto}
+button{font:inherit;color:inherit;background:none;border:0;padding:9px 12px;min-height:40px;cursor:pointer}
+button+button{border-left:1px solid #ffffff14}button:hover{background:#ffffff14}button:focus-visible{outline:2px solid #ffd166;outline-offset:-2px}
+button[aria-pressed=true]{background:#ffd166;color:#1a1a12}
+#note,#info{position:fixed;left:50%;transform:translateX(-50%);background:#141c22ee;border:1px solid #ffffff1f;border-radius:8px;padding:10px 14px;max-width:min(560px,92vw);text-align:center}
+#note{top:45%}#info{top:58px}
+#body{position:fixed;right:12px;top:58px;background:#ffd166;color:#1a1a12;border-radius:8px}
+#stick{position:fixed;left:18px;bottom:170px;width:112px;height:112px;border-radius:50%;background:#ffffff1c;border:1px solid #ffffff45;touch-action:none;display:none}
+@media (pointer:coarse){#stick{display:block}}
+@media (max-width:640px){button{padding:8px 9px}}
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" aria-label="Мир Moderton Region"></canvas>
+<header><h1>Moderton Engine for Moderton Region</h1><div id="stat"></div></header>
+<div id="note" role="status">Создаю мир…</div>
+<div id="info" role="status" hidden></div>
+<button id="body" hidden>Управлять самому</button>
+<div id="stick" aria-hidden="true"></div>
+<div id="panel">
+<div class="set" role="group" aria-label="Камера"><button data-mode="pixel" aria-pressed="false">Пиксели</button><button data-mode="iso" aria-pressed="true">2.5D</button><button data-mode="free" aria-pressed="false">Свободная</button><button data-mode="person" aria-pressed="false">Житель</button></div>
+<div class="set" role="group" aria-label="Скорость"><button data-speed="0" aria-pressed="false">Пауза</button><button data-speed="1" aria-pressed="true">×1</button><button data-speed="5" aria-pressed="false">×5</button><button data-speed="20" aria-pressed="false">×20</button><button data-speed="100" aria-pressed="false">×100</button></div>
+<div class="set" role="group" aria-label="Проверка систем"><button id="blast">Взрыв</button><button id="drone">Шахеды</button><button id="war" aria-pressed="false">Война</button><button id="map" aria-pressed="false">Страны</button></div>
+</div>
+<script type="module" src="./src/testbed.ts"></script>
+</body>
+</html>

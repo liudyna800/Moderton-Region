@@ -1,0 +1,875 @@
+use crate::catalog::*;
+use crate::map::{CELL, DIRS};
+use crate::types::*;
+use crate::world::{World, WHEEL};
+
+const WALK: f32 = 0.2;
+const CAR: f32 = 1.3;
+pub const WAGE: f64 = 60.0;
+
+
+struct Look {
+    offset: f32,
+    speed: f32,
+}
+
+fn sign_dir(a: (i32, i32), b: (i32, i32)) -> (f32, f32) {
+    ((b.0 - a.0).signum() as f32, (b.1 - a.1).signum() as f32)
+}
+
+impl World {
+    // ---- lifecycle -----------------------------------------------------------------------
+
+    pub fn spawn(&mut self, city: u16, age: f32, male: bool, family: u32) -> Option<usize> {
+        if self.population >= self.cfg.max_people {
+            return None;
+        }
+        let day = self.day();
+        let center = self.cities.get(city.checked_sub(1)? as usize).map(|c| (c.cx, c.cz))?;
+        let r = &mut self.rng;
+        let mut c = Citizen {
+            alive: true,
+            gen: 1,
+            male,
+            born: day - (age * self.cfg.year_days as f32) as i32,
+            seed: r.next(),
+            family,
+            x: (center.0 as f32 + 0.5) * CELL,
+            z: (center.1 as f32 + 0.5) * CELL,
+            heading: 0.0,
+            state: State::Moving,
+            act: Act::Home,
+            place: 0,
+            goal: 0,
+            wake: 0,
+            since: self.tick,
+            day,
+            home: 0,
+            job: 0,
+            shift: 8,
+            city,
+            money: 0.0,
+            meals: 4 + r.below(8) as u8,
+            hunger: r.range(0.0, 0.4),
+            energy: r.range(0.6, 1.0),
+            joy: r.range(0.5, 0.9),
+            health: 1.0,
+            skill: r.range(0.7, 1.3),
+            charisma: r.f(),
+            spouse: 0,
+            mother: 0,
+            father: 0,
+            children: 0,
+            path: vec![],
+            leg: 0,
+            ride: Ride::Foot,
+            has_car: age >= 18.0 && r.chance(0.35),
+            lane: 0,
+            waited: 0,
+            cooldown: 0,
+            front: 0,
+            firing: false,
+            rank: Rank::None,
+            shown: (0.0, 0.0, 0),
+        };
+        self.population += 1;
+        let i = match self.free_people.pop() {
+            Some(i) => {
+                let i = i as usize;
+                c.gen = self.people[i].gen % 4000 + 1;
+                self.people[i] = c;
+                i
+            }
+            None => {
+                self.people.push(c);
+                self.people.len() - 1
+            }
+        };
+        self.movers.push(i as u32);
+        Some(i)
+    }
+
+    /// Settles somebody straight into a building (used when a city is founded and for newborns).
+    pub fn put_inside(&mut self, i: usize, b: Handle, act: Act, ticks: u32) {
+        let Some(door) = self.b(b).map(|b| b.door) else { return };
+        self.leave(i);
+        self.movers.retain(|&m| m != i as u32);
+        self.enter(i, b, door, act, ticks);
+    }
+
+    fn enter(&mut self, i: usize, b: Handle, door: (f32, f32), act: Act, ticks: u32) {
+        self.release_lane(i);
+        if let Some(b) = self.b_mut(b) {
+            b.occupants += 1;
+            if act == Act::Work {
+                b.on_duty += 1;
+            }
+        }
+        let wake = self.tick + ticks.max(1);
+        let c = &mut self.people[i];
+        (c.x, c.z) = door;
+        c.state = State::Inside;
+        c.place = b;
+        c.act = act;
+        c.ride = Ride::Foot;
+        c.path = vec![];
+        c.since = self.tick;
+        self.schedule(i, wake);
+    }
+
+    pub fn schedule(&mut self, i: usize, wake: u32) {
+        self.people[i].wake = wake;
+        self.wheel[wake as usize % WHEEL].push(i as u32);
+    }
+
+    /// Takes a person out of the building they are in; does nothing outdoors.
+    pub fn leave(&mut self, i: usize) {
+        let (place, act, inside) = {
+            let c = &self.people[i];
+            (c.place, c.act, c.state == State::Inside)
+        };
+        if !inside {
+            return;
+        }
+        if let Some(b) = self.b_mut(place) {
+            b.occupants = b.occupants.saturating_sub(1);
+            if act == Act::Work {
+                b.on_duty = b.on_duty.saturating_sub(1);
+            }
+        }
+        self.people[i].place = 0;
+        self.people[i].wake = 0;
+    }
+
+    pub fn quit_job(&mut self, i: usize) {
+        let job = std::mem::take(&mut self.people[i].job);
+        if let Some(b) = self.b_mut(job) {
+            b.workers = b.workers.saturating_sub(1);
+        }
+    }
+    pub fn leave_home(&mut self, i: usize) {
+        let home = std::mem::take(&mut self.people[i].home);
+        if let Some(b) = self.b_mut(home) {
+            b.residents = b.residents.saturating_sub(1);
+        }
+    }
+
+    pub fn kill(&mut self, i: usize) {
+        if !self.people[i].alive || self.people[i].state == State::Corpse {
+            return;
+        }
+        let (x, z, me) = (self.people[i].x, self.people[i].z, self.ph(i));
+        let outdoors = self.people[i].state != State::Inside;
+        self.leave(i);
+        self.quit_job(i);
+        self.leave_home(i);
+        self.release_lane(i);
+        self.deaths += 1;
+        self.population -= 1;
+        let (spouse, city, money) = {
+            let c = &mut self.people[i];
+            (c.spouse, c.city, std::mem::take(&mut c.money))
+        };
+        // Inheritance: spouse, otherwise the city.
+        if let Some(s) = self.p_mut(spouse).filter(|s| s.state != State::Corpse) {
+            s.money += money;
+            s.spouse = 0;
+            s.joy = (s.joy - 0.4).max(0.0);
+        } else if let Some(c) = self.cities.get_mut(city.wrapping_sub(1) as usize) {
+            c.cash += money;
+        } else {
+            self.minted -= money;
+        }
+        let rank = self.people[i].rank;
+        self.emit(Event::Death, x, self.map.ground(x, z), z, me as f32, rank as u8 as f32, 0.0);
+        self.on_leader_lost(me, rank);
+        let c = &mut self.people[i];
+        if outdoors {
+            c.state = State::Corpse;
+            c.ride = Ride::Foot;
+            c.wake = self.tick + 1200;
+        } else {
+            self.bury(i);
+        }
+    }
+
+    fn bury(&mut self, i: usize) {
+        self.people[i].alive = false;
+        self.people[i].path = vec![];
+        self.free_people.push(i as u32);
+    }
+
+    // ---- update --------------------------------------------------------------------------
+
+    pub fn update_people(&mut self) {
+        let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
+        due.sort_unstable();
+        due.dedup();
+        for i in due.drain(..) {
+            let c = &self.people[i as usize];
+            if !c.alive || c.state != State::Inside {
+                continue;
+            }
+            if c.wake == self.tick {
+                self.finish_activity(i as usize);
+                if self.people[i as usize].alive {
+                    self.decide(i as usize);
+                }
+            } else if c.wake > self.tick {
+                let slot = self.tick as usize % WHEEL;
+                if c.wake as usize % WHEEL == slot {
+                    self.wheel[slot].push(i);
+                }
+            }
+        }
+        // Order of `movers` does not matter for correctness and stays deterministic.
+        let mut k = 0;
+        while k < self.movers.len() {
+            let i = self.movers[k] as usize;
+            let keep = match (self.people[i].alive, self.people[i].state) {
+                (true, State::Moving) => {
+                    self.advance(i);
+                    matches!(self.people[i].state, State::Moving) || self.people[i].alive && self.people[i].state != State::Inside
+                }
+                (true, State::Corpse) if self.people[i].wake <= self.tick => {
+                    self.bury(i);
+                    false
+                }
+                (true, State::Inside) | (false, _) => false,
+                (true, State::Possessed) if (self.tick + i as u32) % 600 == 0 => {
+                    self.update_needs(i);
+                    if self.people[i].health <= 0.0 {
+                        self.kill(i);
+                    }
+                    true
+                }
+                _ => true,
+            };
+            if keep {
+                k += 1;
+            } else {
+                self.movers.swap_remove(k);
+            }
+        }
+    }
+
+    fn look(&self, i: usize) -> Look {
+        let c = &self.people[i];
+        match c.ride {
+            Ride::Car => Look { offset: 1.25, speed: CAR },
+            Ride::Tank => Look { offset: 1.25, speed: 0.8 },
+            Ride::Foot => Look { offset: 2.8 + (c.seed % 8) as f32 * 0.11, speed: WALK * (0.85 + (c.seed >> 4 & 7) as f32 * 0.045) },
+        }
+    }
+
+    /// Point of the lane or pavement for a leg of the route.
+    fn waypoint(&self, i: usize, leg: usize, offset: f32) -> (f32, f32) {
+        let path = &self.people[i].path;
+        let here = self.map.xz(path[leg] as usize);
+        let before = (leg > 0).then(|| sign_dir(self.map.xz(path[leg - 1] as usize), here));
+        let after = path.get(leg + 1).map(|&n| sign_dir(here, self.map.xz(n as usize)));
+        let (x, z) = self.map.center(path[leg] as usize);
+        let right = |d: (f32, f32)| (-d.1 * offset, d.0 * offset);
+        let (ox, oz) = match (before, after) {
+            (Some(a), Some(b)) if a != b => {
+                let (p, q) = (right(a), right(b));
+                (p.0 + q.0, p.1 + q.1)
+            }
+            (Some(a), _) | (None, Some(a)) => right(a),
+            _ => (offset, 0.0),
+        };
+        (x + ox, z + oz)
+    }
+
+    fn release_lane(&mut self, i: usize) {
+        let lane = std::mem::take(&mut self.people[i].lane);
+        if lane != 0 && self.lanes[lane as usize - 1] == i as u32 + 1 {
+            self.lanes[lane as usize - 1] = 0;
+        }
+    }
+
+    /// One car per lane cell; returns false when the way ahead is occupied.
+    fn claim_lane(&mut self, i: usize, x: f32, z: f32, dx: f32, dz: f32) -> bool {
+        let Some(cell) = self.map.at(x, z) else { return true };
+        let dir = if dx.abs() > dz.abs() { if dx > 0.0 { 1 } else { 3 } } else if dz > 0.0 { 2 } else { 0 };
+        let key = (cell * 4 + dir) as u32 + 1;
+        if self.people[i].lane == key {
+            return true;
+        }
+        let owner = self.lanes[key as usize - 1];
+        if owner != 0 && owner != i as u32 + 1 {
+            let o = &self.people[owner as usize - 1];
+            if o.alive && o.lane == key && self.people[i].waited < 50 {
+                self.people[i].waited += 1;
+                return false;
+            }
+        }
+        self.release_lane(i);
+        self.people[i].waited = 0;
+        self.people[i].lane = key;
+        self.lanes[key as usize - 1] = i as u32 + 1;
+        true
+    }
+
+    fn advance(&mut self, i: usize) {
+        let look = self.look(i);
+        let goal = self.people[i].goal;
+        let Some(door) = self.b(goal).map(|b| b.door) else {
+            // Destination is gone (or was never chosen): think again right on the street.
+            if goal != 0 || self.tick % 10 == i as u32 % 10 {
+                self.people[i].goal = 0;
+                self.people[i].path.clear();
+                self.decide(i);
+                if self.people[i].goal == 0 {
+                    self.wander(i);
+                }
+            }
+            return;
+        };
+        let mut left = look.speed;
+        for _ in 0..4 {
+            let leg = self.people[i].leg as usize;
+            let on_road = leg < self.people[i].path.len();
+            let (tx, tz) = if on_road { self.waypoint(i, leg, look.offset) } else { door };
+            let (x, z) = (self.people[i].x, self.people[i].z);
+            let (dx, dz) = (tx - x, tz - z);
+            let dist = (dx * dx + dz * dz).sqrt();
+            if dist > 1e-3 {
+                let take = left.min(dist);
+                let (nx, nz) = (x + dx / dist * take, z + dz / dist * take);
+                if self.people[i].ride == Ride::Car && on_road && !self.claim_lane(i, nx, nz, dx, dz) {
+                    return;
+                }
+                let c = &mut self.people[i];
+                (c.x, c.z) = (nx, nz);
+                c.heading = dx.atan2(dz);
+                left -= take;
+            }
+            if left <= 1e-4 {
+                return;
+            }
+            if on_road {
+                self.people[i].leg += 1;
+                // The car is parked at the door, no driving over the pavement.
+                if self.people[i].ride == Ride::Car && leg + 1 == self.people[i].path.len() {
+                    return self.arrive(i, goal, door);
+                }
+            } else {
+                return self.arrive(i, goal, door);
+            }
+        }
+    }
+
+    fn wander(&mut self, i: usize) {
+        let r = &mut self.rng;
+        let (dx, dz) = (r.range(-1.0, 1.0), r.range(-1.0, 1.0));
+        let c = &mut self.people[i];
+        let (nx, nz) = (c.x + dx, c.z + dz);
+        if self.map.at(nx, nz).is_some_and(|k| !self.map.is_water(k) && self.map.building[k] == 0) {
+            c.heading = dx.atan2(dz);
+            (c.x, c.z) = (nx, nz);
+        }
+    }
+
+    /// Sends a person to a building along the streets.
+    pub fn go(&mut self, i: usize, to: Handle, act: Act) {
+        let Some((access, door)) = self.b(to).map(|b| (b.access as usize, b.door)) else { return };
+        let (inside, place) = (self.people[i].state == State::Inside, self.people[i].place);
+        if inside && place == to {
+            self.leave(i);
+            let ticks = self.duration(i, act);
+            self.enter(i, to, door, act, ticks);
+            return;
+        }
+        let from = if inside {
+            self.b(place).map(|b| b.access as usize)
+        } else {
+            let c = &self.people[i];
+            self.map.at(c.x, c.z).and_then(|k| {
+                if self.map.road[k] {
+                    return Some(k);
+                }
+                (0..4).filter_map(|d| self.map.step(k, d)).find(|&j| self.map.road[j])
+            })
+        };
+        let path = from.and_then(|a| self.roads.route(&self.map, a, access)).unwrap_or_default();
+        self.leave(i);
+        let cells: i32 = path
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (self.map.xz(w[0] as usize), self.map.xz(w[1] as usize));
+                (a.0 - b.0).abs() + (a.1 - b.1).abs()
+            })
+            .sum();
+        let drive = self.people[i].has_car && cells > 14 && self.age(&self.people[i]) >= 18.0;
+        let was_moving = !inside;
+        self.release_lane(i);
+        let c = &mut self.people[i];
+        c.state = State::Moving;
+        c.goal = to;
+        c.act = act;
+        c.path = path;
+        c.leg = 0;
+        c.waited = 0;
+        c.ride = if drive { Ride::Car } else { Ride::Foot };
+        if drive && inside {
+            let p = self.waypoint(i, 0, 1.25);
+            (self.people[i].x, self.people[i].z) = p;
+        }
+        if !was_moving {
+            self.movers.push(i as u32);
+        }
+    }
+
+    fn arrive(&mut self, i: usize, to: Handle, door: (f32, f32)) {
+        let act = self.people[i].act;
+        let ticks = self.duration(i, act);
+        self.enter(i, to, door, act, ticks);
+    }
+
+    fn duration(&mut self, i: usize, act: Act) -> u32 {
+        let h = self.hour_ticks() as f32;
+        let hour = self.hour();
+        let c = &self.people[i];
+        let hours = match act {
+            Act::Work => {
+                let into = (hour - c.shift as f32).rem_euclid(24.0);
+                if into < 8.0 { 8.0 - into } else { 1.0 }
+            }
+            Act::Study => (14.0 - hour).clamp(0.5, 7.0),
+            Act::Sleep => ((1.0 - c.energy) / 0.125).clamp(1.0, 10.0),
+            Act::Home => self.rng.range(0.5, 1.5),
+            Act::Eat => 0.6,
+            Act::Shop => 0.4,
+            Act::Leisure => self.rng.range(1.0, 2.5),
+            Act::Heal => 4.0,
+            Act::Shelter => 0.5,
+        };
+        (hours * h) as u32
+    }
+
+    fn update_needs(&mut self, i: usize) {
+        let hour = self.hour_ticks() as f32;
+        let rad = {
+            let c = &self.people[i];
+            self.map.at(c.x, c.z).map_or(0, |k| self.map.radiation[k]) as f32 / 255.0
+        };
+        let c = &mut self.people[i];
+        let dt = (self.tick - c.since) as f32 / hour;
+        c.since = self.tick;
+        let asleep = c.act == Act::Sleep && c.state == State::Inside;
+        c.energy = (c.energy + dt * if asleep { 0.125 } else { -0.045 }).clamp(0.0, 1.0);
+        c.hunger += dt * if asleep { 0.03 } else { 0.05 };
+        c.joy = (c.joy - dt * 0.008).clamp(0.0, 1.0);
+        c.health -= rad * dt * 0.05 + (c.hunger - 2.0).max(0.0) * dt * 0.01;
+        if c.hunger < 1.0 {
+            c.health = (c.health + dt * 0.002).min(1.0);
+        }
+    }
+
+    fn finish_activity(&mut self, i: usize) {
+        self.update_needs(i);
+        let (act, place, me_city) = (self.people[i].act, self.people[i].place, self.people[i].city);
+        match act {
+            Act::Work => self.pay_shift(i, place),
+            Act::Eat => {
+                let role = self.b(place).map(|b| self.def(b).role);
+                if role == Some(Role::Meal) {
+                    self.buy(i, place, FOOD, 1.0, 2.2);
+                } else {
+                    self.share_meals(i);
+                    let c = &mut self.people[i];
+                    let n = (c.hunger / 0.5).ceil().min(c.meals as f32);
+                    c.meals -= n as u8;
+                    c.hunger = (c.hunger - n * 0.5).max(0.0);
+                }
+            }
+            Act::Shop => {
+                let c = &self.people[i];
+                let want = 14.0 + self.dependants(i) as f32 * 7.0 - c.meals as f32;
+                self.buy(i, place, FOOD, want.max(0.0), 1.25);
+                if self.people[i].money > 200.0 {
+                    self.buy(i, place, GOODS, 1.0, 1.25);
+                }
+            }
+            Act::Leisure => {
+                self.people[i].joy = (self.people[i].joy + 0.25).min(1.0);
+                self.buy(i, place, SERVICE, 1.0, 1.0);
+            }
+            Act::Study => self.people[i].skill = (self.people[i].skill + 0.002).min(2.0),
+            Act::Heal => {
+                let lit = self.b(place).is_some_and(|b| b.powered);
+                let c = &mut self.people[i];
+                c.health = (c.health + if lit { 0.35 } else { 0.12 }).min(1.0);
+                let want = (c.hunger / 0.5).floor().min(4.0);
+                let fed = self.food_aid(me_city, want) as f32;
+                self.people[i].hunger = (self.people[i].hunger - fed * 0.5).max(0.0);
+            }
+            _ => {}
+        }
+        if self.people[i].health <= 0.0 {
+            return self.kill(i);
+        }
+        let day = self.day();
+        if self.people[i].day != day {
+            self.people[i].day = day;
+            self.daily(i, me_city);
+        }
+    }
+
+    // ---- choosing what to do --------------------------------------------------------------
+
+    fn stay(&mut self, i: usize, act: Act) {
+        let place = self.people[i].place;
+        if self.people[i].state == State::Inside && self.b(place).is_some() {
+            self.go(i, place, act);
+        }
+    }
+
+    fn pick(&mut self, city: u16, role: Role) -> Handle {
+        let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) else { return 0 };
+        let n = c.buildings.len();
+        if n == 0 {
+            return 0;
+        }
+        let start = self.rng.below(n);
+        for k in 0..n {
+            let i = c.buildings[(start + k) % n] as usize;
+            let b = &self.buildings[i];
+            if self.defs[b.kind as usize].role == role && b.progress >= 1.0 && b.fire <= 0.0 {
+                return self.bh(i);
+            }
+        }
+        0
+    }
+
+    pub fn on_shift(&self, i: usize) -> bool {
+        let c = &self.people[i];
+        c.job != 0 && (self.hour() - c.shift as f32).rem_euclid(24.0) < 7.0
+    }
+
+    fn decide(&mut self, i: usize) {
+        if self.people[i].state != State::Inside {
+            self.update_needs(i);
+            if self.people[i].health <= 0.0 {
+                return self.kill(i);
+            }
+        }
+        let city = self.people[i].city;
+        let age = self.age(&self.people[i]);
+        let hour = self.hour();
+        let alarm = self.cities.get(city.wrapping_sub(1) as usize).is_some_and(|c| c.alarm > self.tick);
+        if self.b(self.people[i].home).is_none() {
+            self.people[i].home = 0;
+            self.find_home(i);
+        }
+        if self.b(self.people[i].job).is_none() {
+            self.people[i].job = 0;
+            if (18.0..65.0).contains(&age) {
+                self.find_job(i);
+            }
+        }
+        let (home, job) = (self.people[i].home, self.people[i].job);
+        if self.people[i].hunger > 0.5 {
+            self.share_meals(i);
+        }
+        let c = &self.people[i];
+        let (hunger, energy, joy, health, meals, money) = (c.hunger, c.energy, c.joy, c.health, c.meals, c.money);
+        let shelter = if home != 0 { home } else { self.pick(city, Role::CityHall) };
+        let soldier = self.b(job).is_some_and(|b| matches!(self.def(b).role, Role::Barracks | Role::AirDefense | Role::DroneBase));
+        if alarm && !soldier {
+            if self.people[i].state == State::Inside {
+                return self.stay(i, Act::Shelter);
+            }
+            return self.go(i, shelter, Act::Shelter);
+        }
+        if health < 0.5 {
+            let to = self.pick(city, Role::Hospital);
+            if to != 0 {
+                return self.go(i, to, Act::Heal);
+            }
+        }
+        if hunger > 0.5 {
+            if meals > 0 && home != 0 && (hunger < 1.0 || self.people[i].place == home) {
+                return self.go(i, home, Act::Eat);
+            }
+            let to = self.pick(city, if money > 60.0 { Role::Meal } else { Role::Shop });
+            if to != 0 && age >= 12.0 && money > 5.0 {
+                return self.go(i, to, if money > 60.0 { Act::Eat } else { Act::Shop });
+            }
+        }
+        if self.on_shift(i) {
+            return self.go(i, job, Act::Work);
+        }
+        if (6.0..18.0).contains(&age) && (7.0..13.0).contains(&hour) {
+            let to = self.pick(city, Role::School);
+            if to != 0 {
+                return self.go(i, to, Act::Study);
+            }
+        }
+        if home != 0 && (energy < 0.25 || energy < 0.8 && !(6.5..22.0).contains(&hour)) {
+            return self.go(i, home, Act::Sleep);
+        }
+        if (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
+            let to = self.pick(city, Role::Shop);
+            if to != 0 {
+                return self.go(i, to, Act::Shop);
+            }
+        }
+        if joy < 0.75 && age >= 5.0 && (9.0..22.0).contains(&hour) {
+            let role = if money > 150.0 && self.rng.chance(0.5) { Role::Meal } else { Role::Park };
+            let to = self.pick(city, role);
+            if to != 0 {
+                return self.go(i, to, Act::Leisure);
+            }
+        }
+        if home != 0 {
+            self.go(i, home, Act::Home);
+        } else if self.people[i].state != State::Inside {
+            let to = self.pick(city, Role::CityHall);
+            if to != 0 {
+                self.go(i, to, Act::Shelter);
+            }
+        } else {
+            self.stay(i, Act::Shelter);
+        }
+    }
+
+    pub fn find_home(&mut self, i: usize) {
+        let city = self.people[i].city;
+        // Follow the spouse or parents first.
+        let kin = [self.people[i].spouse, self.people[i].mother, self.people[i].father];
+        let age = self.age(&self.people[i]);
+        let mut to = 0;
+        for (k, h) in kin.into_iter().enumerate() {
+            if k > 0 && age > 25.0 {
+                break;
+            }
+            let Some(p) = self.p(h) else { continue };
+            if p.city == city && self.has_room(p.home) {
+                to = p.home;
+                break;
+            }
+        }
+        if to == 0 {
+            let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) else { return };
+            let n = c.stats.open_homes.len();
+            for _ in 0..4.min(n) {
+                let h = c.stats.open_homes[self.rng.below(n)];
+                if self.has_room(h) {
+                    to = h;
+                    break;
+                }
+            }
+        }
+        if to != 0 {
+            self.leave_home(i);
+            self.people[i].home = to;
+            self.b_mut(to).expect("checked").residents += 1;
+        }
+    }
+
+    pub fn has_room(&self, h: Handle) -> bool {
+        self.b(h).is_some_and(|b| {
+            let cap = self.def(b).housing as u32 * b.floors as u32 / self.def(b).floors.max(1) as u32;
+            b.progress >= 1.0 && (b.residents as u32) < cap
+        })
+    }
+
+    pub fn find_job(&mut self, i: usize) {
+        let city = self.people[i].city;
+        let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) else { return };
+        let n = c.stats.open_jobs.len();
+        for _ in 0..4.min(n) {
+            let h = c.stats.open_jobs[self.rng.below(n)];
+            let Some(b) = self.b(h) else { continue };
+            let def = self.def(b);
+            if b.progress < 1.0 || b.workers >= def.jobs || (!def.public && b.company == 0) {
+                continue;
+            }
+            let shift = if def.round_the_clock {
+                [6, 14, 22][b.workers as usize % 3]
+            } else if matches!(def.role, Role::Shop | Role::Meal) {
+                [7, 14][b.workers as usize % 2]
+            } else {
+                7 + (b.workers % 3) as u8
+            };
+            self.b_mut(h).expect("checked").workers += 1;
+            self.people[i].job = h;
+            self.people[i].shift = shift;
+            return;
+        }
+    }
+
+    /// Children who live on this person's purchases.
+    fn dependants(&self, i: usize) -> u32 {
+        let c = &self.people[i];
+        if self.age(c) < 58.0 { c.children as u32 } else { 0 }
+    }
+
+    /// A child without food takes it from the parents' larder.
+    fn share_meals(&mut self, i: usize) {
+        if self.people[i].meals > 0 || self.age(&self.people[i]) >= 18.0 {
+            return;
+        }
+        for h in [self.people[i].mother, self.people[i].father] {
+            if let Some(p) = self.p_mut(h).filter(|p| p.meals > 0) {
+                let n = p.meals.min(3);
+                p.meals -= n;
+                self.people[i].meals = n;
+                return;
+            }
+        }
+    }
+
+    // ---- daily life -----------------------------------------------------------------------
+
+    fn daily(&mut self, i: usize, city: u16) {
+        let age = self.age(&self.people[i]);
+        let year = self.cfg.year_days as f32;
+        // Gompertz mortality.
+        let risk = 0.000_08 * (0.088 * age).exp() / year;
+        if self.rng.chance(risk) {
+            return self.kill(i);
+        }
+        if age < 18.0 {
+            // Parents feed their children.
+            let (m, f) = (self.people[i].mother, self.people[i].father);
+            for p in [m, f] {
+                if let Some(p) = self.p_mut(p) {
+                    let n = p.meals.min(3);
+                    p.meals -= n;
+                    self.people[i].meals = (self.people[i].meals + n).min(14);
+                    let gift = (self.p(m).or(self.p(f)).map_or(0.0, |p| p.money) * 0.1).clamp(0.0, 25.0);
+                    if let Some(p) = if self.p(m).is_some() { self.p_mut(m) } else { self.p_mut(f) } {
+                        p.money -= gift;
+                    }
+                    self.people[i].money += gift;
+                    break;
+                }
+            }
+        } else {
+            self.pay_bills(i, city);
+        }
+        // Nobody starves next to a full warehouse.
+        if self.people[i].meals == 0 && self.people[i].money < 20.0 {
+            self.people[i].meals = self.food_aid(city, 4.0);
+        }
+        if age >= 65.0 && self.people[i].job != 0 && self.people[i].rank == Rank::None {
+            self.quit_job(i);
+        }
+        if (18.0..50.0).contains(&age) && self.people[i].spouse == 0 && self.rng.chance(1.2 / year) {
+            self.find_spouse(i, age);
+        }
+        let c = &self.people[i];
+        if !c.male && (19.0..42.0).contains(&age) && c.children < 4 && c.joy > 0.25 && c.hunger < 1.5 {
+            if let Some((father, family)) = self.p(c.spouse).map(|s| (c.spouse, s.family)) {
+                if self.b(c.home).is_some() && self.rng.chance(0.16 / year) {
+                    self.birth(i, father, family);
+                }
+            }
+        }
+    }
+
+    fn birth(&mut self, i: usize, father: Handle, family: u32) {
+        let mother = self.ph(i);
+        let (home, city, sk) = (self.people[i].home, self.people[i].city, self.people[i].skill);
+        let male = self.rng.chance(0.51);
+        let Some(k) = self.spawn(city, 0.0, male, family) else { return };
+        self.people[i].children += 1;
+        self.people[k].mother = mother;
+        self.people[k].father = father;
+        self.people[k].has_car = false;
+        self.people[k].skill = 0.5 + sk * 0.4;
+        self.people[k].home = home;
+        self.births += 1;
+        if let Some(b) = self.b_mut(home) {
+            b.residents += 1;
+        }
+        self.put_inside(k, home, Act::Sleep, 600);
+        let (x, z) = (self.people[k].x, self.people[k].z);
+        self.emit(Event::Birth, x, 0.0, z, self.ph(k) as f32, 0.0, 0.0);
+    }
+
+    fn find_spouse(&mut self, i: usize, age: f32) {
+        let me = &self.people[i];
+        let (male, city, family, h) = (me.male, me.city, me.family, self.ph(i));
+        for _ in 0..24 {
+            let k = self.rng.below(self.people.len());
+            let p = &self.people[k];
+            if p.alive && p.state != State::Corpse && p.male != male && p.city == city && p.spouse == 0 && p.family != family {
+                let a = self.age(p);
+                if a >= 18.0 && (a - age).abs() < 12.0 {
+                    let kh = self.ph(k);
+                    self.people[i].spouse = kh;
+                    self.people[k].spouse = h;
+                    let home = self.people[i].home;
+                    if self.has_room(home) {
+                        self.leave_home(k);
+                        self.people[k].home = home;
+                        self.b_mut(home).expect("checked").residents += 1;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- possession: the player lives as a citizen -----------------------------------------
+
+    pub fn possess(&mut self, h: Handle) -> bool {
+        let Some(c) = self.p(h) else { return false };
+        if c.state == State::Corpse {
+            return false;
+        }
+        let i = slot(h);
+        let inside = c.state == State::Inside;
+        self.leave(i);
+        self.release_lane(i);
+        let c = &mut self.people[i];
+        c.state = State::Possessed;
+        c.ride = Ride::Foot;
+        c.path.clear();
+        c.goal = 0;
+        c.front = 0;
+        if inside {
+            self.movers.push(i as u32);
+        }
+        true
+    }
+    pub fn unpossess(&mut self, h: Handle) {
+        if let Some(c) = self.p_mut(h).filter(|c| c.state == State::Possessed) {
+            c.state = State::Moving;
+            c.ride = Ride::Foot;
+            c.goal = 0;
+        }
+    }
+    pub fn drive(&mut self, h: Handle, x: f32, z: f32, heading: f32, car: bool) {
+        let size = self.map.size() - 0.1;
+        if let Some(c) = self.p_mut(h).filter(|c| c.state == State::Possessed) {
+            if x.is_finite() && z.is_finite() && heading.is_finite() {
+                c.x = x.clamp(0.1, size);
+                c.z = z.clamp(0.1, size);
+                c.heading = heading;
+                c.ride = if car { Ride::Car } else { Ride::Foot };
+            }
+        }
+    }
+
+    /// Nearest street point ahead of somebody, used by the renderer's debug tools.
+    pub fn nearest_road(&self, x: f32, z: f32) -> Option<usize> {
+        let c = self.map.at(x, z)?;
+        let (cx, cz) = self.map.xz(c);
+        for r in 0..24i32 {
+            for d in DIRS {
+                for k in -r..=r {
+                    let (px, pz) = (cx + d.0 * r + d.1 * k, cz + d.1 * r + d.0 * k);
+                    if let Some(j) = self.map.idx(px, pz).filter(|&j| self.map.road[j]) {
+                        return Some(j);
+                    }
+                }
+            }
+        }
+        None
+    }
+}

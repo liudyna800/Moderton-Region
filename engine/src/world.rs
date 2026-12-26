@@ -1,0 +1,449 @@
+use crate::catalog::{self, Def, Role};
+use crate::map::{terrain, Map, CELL, DIRS};
+use crate::rng::Rng;
+use crate::roads::Roads;
+use crate::types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const WHEEL: usize = 1024;
+
+#[derive(Serialize, Deserialize)]
+pub struct World {
+    pub cfg: Config,
+    pub seed: u32,
+    pub tick: u32,
+    pub rng: Rng,
+    pub map: Map,
+    pub roads: Roads,
+    pub defs: Vec<Def>,
+    pub people: Vec<Citizen>,
+    pub free_people: Vec<u32>,
+    pub population: u32,
+    /// Slots of everybody outdoors: only they are updated every tick.
+    pub movers: Vec<u32>,
+    /// Timing wheel of people indoors, keyed by wake-up tick.
+    pub wheel: Vec<Vec<u32>>,
+    pub buildings: Vec<Building>,
+    pub free_buildings: Vec<u32>,
+    pub companies: Vec<Company>,
+    pub cities: Vec<City>,
+    pub countries: Vec<Country>,
+    pub projectiles: Vec<Projectile>,
+    pub next_projectile: u32,
+    pub debris: Vec<Debris>,
+    pub fields: Fields,
+    /// Buildings whose structure is still settling.
+    pub unstable: BTreeSet<u32>,
+    pub burning: BTreeSet<u32>,
+    /// Damaged streets waiting for repair: cell -> tick.
+    pub road_repairs: BTreeMap<u32, u32>,
+    pub lanes: Vec<u32>,
+    /// All money ever issued by the states; the sum of every wallet equals it.
+    pub minted: f64,
+    pub births: u32,
+    pub deaths: u32,
+    #[serde(skip)]
+    pub events: Vec<[f32; EVENT_FLOATS]>,
+    #[serde(skip)]
+    pub changed: BTreeSet<u32>,
+    #[serde(skip)]
+    pub frame: u32,
+}
+
+impl World {
+    pub fn new(n: usize, seed: u32) -> World {
+        let n = n.clamp(64, 1024).div_ceil(32) * 32;
+        let map = Map::generate(n, seed);
+        let mut roads = Roads::default();
+        roads.rebuild(&map);
+        World {
+            cfg: Config::default(),
+            seed,
+            tick: 14_400 / 24 * 7,
+            rng: Rng::new(seed as u64),
+            map,
+            roads,
+            defs: catalog::defaults(),
+            people: vec![],
+            free_people: vec![],
+            population: 0,
+            movers: vec![],
+            wheel: vec![vec![]; WHEEL],
+            buildings: vec![],
+            free_buildings: vec![],
+            companies: vec![],
+            cities: vec![],
+            countries: vec![],
+            projectiles: vec![],
+            next_projectile: 1,
+            debris: vec![],
+            fields: BTreeMap::new(),
+            unstable: BTreeSet::new(),
+            burning: BTreeSet::new(),
+            road_repairs: BTreeMap::new(),
+            lanes: vec![0; n * n * 4],
+            minted: 0.0,
+            births: 0,
+            deaths: 0,
+            events: vec![],
+            changed: BTreeSet::new(),
+            frame: 0,
+        }
+    }
+
+    pub fn day(&self) -> i32 {
+        (self.tick / self.cfg.day_ticks) as i32
+    }
+    pub fn hour_ticks(&self) -> u32 {
+        (self.cfg.day_ticks / 24).max(1)
+    }
+    pub fn hour(&self) -> f32 {
+        (self.tick % self.cfg.day_ticks) as f32 * 24.0 / self.cfg.day_ticks as f32
+    }
+    pub fn age(&self, c: &Citizen) -> f32 {
+        (self.day() - c.born) as f32 / self.cfg.year_days as f32
+    }
+    /// 0 in midsummer, 1 in midwinter.
+    pub fn winter(&self) -> f32 {
+        let y = (self.tick as f32 / self.cfg.day_ticks as f32 / self.cfg.year_days as f32).fract();
+        0.5 + 0.5 * ((y - 0.75) * std::f32::consts::TAU).cos()
+    }
+    pub fn emit(&mut self, e: Event, x: f32, y: f32, z: f32, a: f32, b: f32, c: f32) {
+        if self.events.len() < 4096 {
+            self.events.push([e as u8 as f32, x, y, z, a, b, c]);
+        }
+    }
+
+    pub fn step(&mut self) {
+        self.tick += 1;
+        if self.roads.dirty && self.tick % 10 == 0 {
+            self.roads.rebuild(&self.map);
+        }
+        self.update_people();
+        self.update_combat();
+        self.update_projectiles();
+        self.update_destruction();
+        if self.tick % 10 == 0 {
+            self.update_power();
+        }
+        self.update_cities();
+        self.update_politics();
+    }
+
+    // ---- handles -------------------------------------------------------------------------
+
+    pub fn b(&self, h: Handle) -> Option<&Building> {
+        self.buildings.get(slot(h)).filter(|b| h != 0 && b.alive && b.gen as u32 == h >> SLOT_BITS)
+    }
+    pub fn b_mut(&mut self, h: Handle) -> Option<&mut Building> {
+        self.buildings.get_mut(slot(h)).filter(|b| h != 0 && b.alive && b.gen as u32 == h >> SLOT_BITS)
+    }
+    pub fn bh(&self, i: usize) -> Handle {
+        handle(i, self.buildings[i].gen)
+    }
+    pub fn p(&self, h: Handle) -> Option<&Citizen> {
+        self.people.get(slot(h)).filter(|c| h != 0 && c.alive && c.gen as u32 == h >> SLOT_BITS)
+    }
+    pub fn p_mut(&mut self, h: Handle) -> Option<&mut Citizen> {
+        self.people.get_mut(slot(h)).filter(|c| h != 0 && c.alive && c.gen as u32 == h >> SLOT_BITS)
+    }
+    pub fn ph(&self, i: usize) -> Handle {
+        handle(i, self.people[i].gen)
+    }
+    pub fn def(&self, b: &Building) -> &Def {
+        &self.defs[b.kind as usize]
+    }
+    pub fn role(&self, i: usize) -> Role {
+        self.defs[self.buildings[i].kind as usize].role
+    }
+    pub fn center_of(&self, i: usize) -> (f32, f32) {
+        let b = &self.buildings[i];
+        ((b.x as f32 + b.w as f32 * 0.5) * CELL, (b.z as f32 + b.d as f32 * 0.5) * CELL)
+    }
+
+    // ---- roads and terrain ---------------------------------------------------------------
+
+    pub fn set_road(&mut self, i: usize, on: bool) -> bool {
+        if self.map.road[i] == on || (on && self.map.building[i] != 0) {
+            return false;
+        }
+        if on {
+            let (x, z) = self.map.xz(i);
+            let w = self.map.n + 1;
+            // Bridges and embankments: a street never goes under water.
+            for (vx, vz) in [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)] {
+                let h = &mut self.map.height[vz as usize * w + vx as usize];
+                *h = h.max(0.8);
+            }
+            if matches!(self.map.kind[i], terrain::RUBBLE | terrain::SCORCHED) || self.map.is_water(i) {
+                self.map.kind[i] = terrain::SAND;
+            }
+        }
+        self.map.road[i] = on;
+        self.roads.dirty = true;
+        self.map.touch(i);
+        true
+    }
+
+    /// Straight street between two cells (first along x, then along z).
+    pub fn draw_road(&mut self, x0: i32, z0: i32, x1: i32, z1: i32) -> u32 {
+        let (mut x, mut z, mut n) = (x0, z0, 0);
+        loop {
+            if let Some(i) = self.map.idx(x, z) {
+                n += self.set_road(i, true) as u32;
+            }
+            if x != x1 {
+                x += (x1 - x).signum();
+            } else if z != z1 {
+                z += (z1 - z).signum();
+            } else {
+                return n;
+            }
+        }
+    }
+
+    /// Terrain brush: raises/lowers ground (`kind == 255`) or paints a surface kind.
+    pub fn brush(&mut self, x: f32, z: f32, radius: f32, kind: u8, amount: f32) {
+        let r = (radius / CELL).clamp(0.5, 64.0);
+        let (cx, cz) = (x / CELL, z / CELL);
+        let w = self.map.n + 1;
+        let reach = r.ceil() as i32 + 1;
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                let (ix, iz) = (cx.floor() as i32 + dx, cz.floor() as i32 + dz);
+                if kind == 255 {
+                    let d = ((ix as f32 - cx).powi(2) + (iz as f32 - cz).powi(2)).sqrt() / r;
+                    let locked = [(0, 0), (-1, 0), (0, -1), (-1, -1)].iter().any(|(a, b)| {
+                        self.map.idx(ix + a, iz + b).is_some_and(|i| self.map.building[i] != 0 || self.map.road[i])
+                    });
+                    if d < 1.0 && ix >= 0 && iz >= 0 && (ix as usize) < w && (iz as usize) < w && !locked {
+                        let h = &mut self.map.height[iz as usize * w + ix as usize];
+                        *h = (*h + amount * (1.0 - d * d)).clamp(-20.0, 90.0);
+                    }
+                } else if let Some(i) = self.map.idx(ix, iz) {
+                    let d = ((ix as f32 + 0.5 - cx).powi(2) + (iz as f32 + 0.5 - cz).powi(2)).sqrt() / r;
+                    if d < 1.0 && kind < terrain::COUNT && !self.map.is_water(i) && self.map.building[i] == 0 {
+                        self.map.kind[i] = kind.max(terrain::SAND);
+                        self.map.touch(i);
+                    }
+                }
+            }
+        }
+        if kind == 255 {
+            for dz in -reach..=reach {
+                for dx in -reach..=reach {
+                    if let Some(i) = self.map.idx(cx.floor() as i32 + dx, cz.floor() as i32 + dz) {
+                        if self.map.building[i] == 0 {
+                            let k = self.map.natural_kind(i);
+                            let keep = k == terrain::GRASS && self.map.kind[i] == terrain::FOREST;
+                            if !keep {
+                                self.map.kind[i] = k;
+                            }
+                        }
+                        self.map.touch(i);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- buildings -----------------------------------------------------------------------
+
+    /// Entrance side and street cell if the footprint fits here.
+    pub fn fits(&self, x: i32, z: i32, w: i32, d: i32) -> Option<(u8, usize, (f32, f32))> {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for cz in z..z + d {
+            for cx in x..x + w {
+                let i = self.map.idx(cx, cz)?;
+                if !self.map.buildable(i) {
+                    return None;
+                }
+                let h = self.map.cell_height(i);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        if hi - lo > 5.0 {
+            return None;
+        }
+        for side in [2usize, 0, 1, 3] {
+            let len = if side % 2 == 0 { w } else { d };
+            for k in 0..len {
+                let k = (len / 2 + k) % len;
+                let (cx, cz) = match side {
+                    0 => (x + k, z - 1),
+                    1 => (x + w, z + k),
+                    2 => (x + k, z + d),
+                    _ => (x - 1, z + k),
+                };
+                if let Some(i) = self.map.idx(cx, cz) {
+                    if self.map.road[i] {
+                        let (rx, rz) = self.map.center(i);
+                        let door = (rx - DIRS[side].0 as f32 * CELL * 0.5, rz - DIRS[side].1 as f32 * CELL * 0.5);
+                        return Some((side as u8, i, door));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn place(&mut self, kind: u8, x: i32, z: i32, city: u16, progress: f32) -> Option<Handle> {
+        let def = self.defs.get(kind as usize)?.clone();
+        let (w, d) = (def.w as i32, def.d as i32);
+        let (side, access, door) = self.fits(x, z, w, d)?;
+        let n = (w * d) as f32;
+        let mut y = 0.0;
+        for cz in z..z + d {
+            for cx in x..x + w {
+                y += self.map.cell_height(self.map.idx(cx, cz)?);
+            }
+        }
+        let y = (y / n).max(0.6);
+        self.map.flatten(x, z, w, d, y);
+        let seed = self.rng.next();
+        let floors = match def.role {
+            Role::Home | Role::Producer if def.floors > 1 && def.w == 2 => {
+                (def.floors as i32 + (seed % (def.floors as u32 / 3 + 1)) as i32).clamp(1, 60) as u8
+            }
+            _ => def.floors,
+        };
+        let mut b = Building {
+            alive: true,
+            gen: 1,
+            kind,
+            x: x as u16,
+            z: z as u16,
+            w: def.w,
+            d: def.d,
+            floors,
+            side,
+            access: access as u32,
+            door,
+            y,
+            seed,
+            city,
+            company: 0,
+            progress,
+            residents: 0,
+            workers: 0,
+            occupants: 0,
+            powered: true,
+            fire: 0.0,
+            fault: 0,
+            cooldown: 0,
+            on_duty: 0,
+            damage: None,
+            reactor: (def.role == Role::NuclearPower)
+                .then(|| Box::new(Reactor { temp: 300.0, coolant: 1.0, ..Default::default() })),
+        };
+        let i = match self.free_buildings.pop() {
+            Some(i) => {
+                let i = i as usize;
+                b.gen = self.buildings[i].gen % 4000 + 1;
+                self.buildings[i] = b;
+                i
+            }
+            None => {
+                self.buildings.push(b);
+                self.buildings.len() - 1
+            }
+        };
+        for cz in z..z + d {
+            for cx in x..x + w {
+                let c = self.map.idx(cx, cz)?;
+                self.map.building[c] = i as u32 + 1;
+                self.map.kind[c] = match def.role {
+                    Role::Producer if def.output == 0 => terrain::FIELD,
+                    _ => terrain::GRASS,
+                };
+                self.map.touch(c);
+            }
+        }
+        if let Some(c) = self.cities.get_mut(city.wrapping_sub(1) as usize) {
+            c.buildings.push(i as u32);
+        }
+        self.changed.insert(i as u32);
+        Some(self.bh(i))
+    }
+
+    /// Removes a building; `rubble` leaves a ruin that the city clears later.
+    pub fn remove_building(&mut self, i: usize, rubble: bool) {
+        if !self.buildings[i].alive {
+            return;
+        }
+        let h = self.bh(i);
+        self.evict(i);
+        let b = self.buildings[i].clone();
+        let b_def = self.def(&b).clone();
+        self.buildings[i].alive = false;
+        self.buildings[i].damage = None;
+        self.buildings[i].reactor = None;
+        self.free_buildings.push(i as u32);
+        self.unstable.remove(&(i as u32));
+        self.burning.remove(&(i as u32));
+        for cz in b.z as i32..b.z as i32 + b.d as i32 {
+            for cx in b.x as i32..b.x as i32 + b.w as i32 {
+                if let Some(c) = self.map.idx(cx, cz) {
+                    self.map.building[c] = 0;
+                    self.map.kind[c] = if rubble && b_def.floors > 0 { terrain::RUBBLE } else { terrain::GRASS };
+                    self.map.touch(c);
+                }
+            }
+        }
+        if let Some(c) = self.cities.get_mut(b.city.wrapping_sub(1) as usize) {
+            c.buildings.retain(|&k| k != i as u32);
+        }
+        if let Some(c) = self.companies.get_mut(b.company.wrapping_sub(1) as usize) {
+            c.buildings.retain(|&k| k != h);
+        }
+        self.changed.insert(i as u32);
+    }
+
+    /// Everybody inside runs out to the street.
+    pub fn evict(&mut self, i: usize) {
+        let h = self.bh(i);
+        let door = self.buildings[i].door;
+        for k in 0..self.people.len() {
+            if self.people[k].alive && self.people[k].state == State::Inside && self.people[k].place == h {
+                self.leave(k);
+                let c = &mut self.people[k];
+                (c.x, c.z) = door;
+                c.goal = 0;
+                c.path.clear();
+                c.state = State::Moving;
+                self.movers.push(k as u32);
+            }
+        }
+    }
+
+    pub fn total_money(&self) -> f64 {
+        self.people.iter().filter(|c| c.alive).map(|c| c.money).sum::<f64>()
+            + self.companies.iter().map(|c| c.cash).sum::<f64>()
+            + self.cities.iter().map(|c| c.cash + c.market).sum::<f64>()
+            + self.countries.iter().map(|c| c.cash).sum::<f64>()
+    }
+
+    pub fn save(&self) -> Vec<u8> {
+        let mut out = b"MDRE\x01".to_vec();
+        out.extend(postcard::to_allocvec(self).expect("world is serialisable"));
+        out
+    }
+    pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
+        let body = bytes.strip_prefix(b"MDRE\x01").ok_or("not a Moderton Region save or unsupported version")?;
+        let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
+        w.map.touch_all();
+        w.changed = (0..w.buildings.len() as u32).collect();
+        Ok(w)
+    }
+
+    /// Fingerprint of the simulation state, used to check determinism.
+    pub fn checksum(&self) -> u32 {
+        let mut h = 0x811c_9dc5u32;
+        for b in self.save() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+}

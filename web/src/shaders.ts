@@ -222,7 +222,7 @@ void main(){vec3 n=normalize(v_n);vec3 a=pow(v_c,vec3(2.2));o=vec4(finish(lit(a,
 /** People and vehicles, animated entirely on the GPU between two simulation frames. */
 export const AGENT_VS = `
 layout(location=0) in vec3 a_p;layout(location=1) in vec3 a_n;layout(location=2) in vec2 a_tag;
-layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;layout(location=5) in float a_y;uniform float u_lamp;
+layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;layout(location=5) in float a_y;uniform float u_lamp,u_big;
 uniform mat4 u_vp;uniform float u_alpha,u_clock;uniform int u_class;uniform uint u_hide;uniform float u_nightV;uniform vec3 u_uniform[64];
 out vec3 v_p;out vec3 v_n;out vec3 v_c;flat out float v_glow;
 ${WORLD}
@@ -255,6 +255,7 @@ void main(){
   if(run>0.)rx(p,n,0.,0.,.14);
   float h=child?.68:(fem?.94:1.)*(.96+r1(seed,9u)*.09);p*=h;
   if(child&&limb==1)p.xz*=1.12;
+  p*=u_big;
   if(anim==7)p.y-=.4;
   if(anim==4||anim==5){p=vec3(p.x,p.z+.14,-p.y+.9);n=vec3(n.x,n.z,-n.y);}
   // Pavements are slightly above the asphalt.
@@ -305,7 +306,7 @@ void main(){vec3 d=normalize(u_fwd+u_right*v.x+u_up*v.y);
 /** Particles move along closed-form paths, so a live particle costs no CPU time at all. */
 export const PARTICLE_VS = `
 layout(location=0) in vec4 a_pos;layout(location=1) in vec4 a_vel;layout(location=2) in vec4 a_look;
-uniform mat4 u_vp;uniform vec3 u_right,u_up;uniform float u_clock;uniform float u_flat;uniform vec4 u_view2;
+uniform mat4 u_vp;uniform vec3 u_right,u_up;uniform float u_clock;
 out vec2 v_uv;flat out float v_t;flat out int v_kind;flat out float v_seed;out vec3 v_p;
 void main(){float age=u_clock-a_pos.w,life=a_vel.w,t=age/life;int kind=int(a_look.y);
  if(t<0.||t>=1.){gl_Position=vec4(2,2,2,1);return;}
@@ -317,17 +318,16 @@ void main(){float age=u_clock-a_pos.w,life=a_vel.w,t=age/life;int kind=int(a_loo
  if(kind==2||kind==4)p.y=max(p.y,a_look.z);
  float grow=kind==0?1.+t*.9:kind==1||kind==3||kind==6?1.+t*2.6:1.;float sz=a_look.x*grow;
  v_uv=q;v_t=t;v_kind=kind;v_seed=a_look.w;v_p=p;
- if(u_flat>0.){vec2 c=(vec2(p.x,p.z-p.y)-u_view2.xy)/u_view2.zw;vec2 e=max(vec2(sz),abs(u_view2.zw)*0.)/u_view2.zw;gl_Position=vec4(c+q*e,0.,1.);return;}
  vec3 r=u_right,u=u_up;
  if(kind==5){vec3 d=normalize(a_vel.xyz);u=d*18.;r=normalize(cross(d,cross(u_right,u_up)))*.6;}
  if(kind==4){float a=age*9.+a_look.w*6.;r=u_right*cos(a)+u_up*sin(a);u=u_up*cos(a*1.7);}
  gl_Position=u_vp*vec4(p+(r*q.x+u*q.y)*sz,1.);}`;
 export const PARTICLE_FS = `
 in vec2 v_uv;flat in float v_t;flat in int v_kind;flat in float v_seed;in vec3 v_p;out vec4 o;
-uniform vec3 u_ambient;uniform float u_flat;
+uniform vec3 u_ambient;
 float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
 float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
-void main(){vec2 u=u_flat>0.?floor(v_uv*3.)/3.:v_uv;float r=length(u);
+void main(){vec2 u=v_uv;float r=length(u);
  float d=smoothstep(1.,.25,r+vn(u*2.3+v_seed*50.)*.55-.12);vec3 c;float a;
  if(v_kind==0){a=d*(1.-v_t);c=mix(vec3(1.6,1.1,.45),vec3(1.3,.32,.06),v_t+r*.4)*a;o=vec4(c,a*.35);return;}
  if(v_kind==1){a=d*.62*(1.-v_t)*smoothstep(0.,.08,v_t);c=mix(vec3(.10,.095,.09),vec3(.3),v_t)*u_ambient;}
@@ -338,127 +338,16 @@ void main(){vec2 u=u_flat>0.?floor(v_uv*3.)/3.:v_uv;float r=length(u);
  else{a=(1.-abs(v_uv.x))*(1.-v_t);o=vec4(vec3(1.7,1.3,.5)*a,a*.3);return;}
  o=vec4(pow(c,vec3(.6))*a,a);}`;
 
-/** Pixel view: ground, roads and trees at one pixel per metre. */
-export const PIXEL_GROUND_FS = `
-in vec2 v;out vec4 o;uniform vec4 u_view2;uniform float u_night,u_time,u_politics;uniform vec3 u_country[64];
-${WORLD}${NOISE}
-uvec4 cell(ivec2 c){return texelFetch(u_cells,clamp(c,ivec2(0),ivec2(int(u_n)-1)),0);}
-vec3 pal(uint k,vec2 p,float h){float r=h21(p);float b=ns(p*.05);
- if(k==0u){float w=step(.93,ns(vec2(p.x*.16+u_time*.5,p.y*.5)));return mix(vec3(.16,.37,.66),vec3(.24,.47,.75),w)*(1.+max(h,-14.)*.018);}
- if(k==1u){float w=step(.86,ns(vec2(p.x*.2+u_time*.6,p.y*.6)));return mix(vec3(.27,.58,.80),vec3(.55,.80,.90),w);}
- if(k==2u)return r<.12?vec3(.80,.72,.49):vec3(.89,.82,.58);
- if(k==5u)return r<.2?vec3(.42,.53,.24):b>.5?vec3(.51,.61,.30):vec3(.47,.57,.27);
- if(k==6u)return r<.25?vec3(.42,.42,.44):vec3(.52,.52,.53);
- if(k==7u)return r<.1?vec3(.83,.89,.95):vec3(.95,.97,1.);
- if(k==8u)return r<.35?vec3(.36,.34,.33):r<.6?vec3(.58,.55,.52):vec3(.46,.43,.41);
- if(k==9u)return r<.4?vec3(.16,.14,.13):vec3(.25,.21,.18);
- if(k==10u)return mod(p.x,3.)<1.?vec3(.55,.40,.22):r<.5?vec3(.82,.73,.32):vec3(.72,.66,.28);
- vec3 g=b>.55?vec3(.42,.66,.30):vec3(.38,.61,.28);return r<.08?g*.88:r>.96?g*1.12:g;}
-bool tree(ivec2 c,vec2 p,out vec3 col){
- uvec4 d=cell(c);if(d.r!=4u||(d.g&80u)!=0u)return false;
- float s=h21(vec2(c));if(s<.25)return false;
- vec2 b=vec2(c)*8.+vec2(2.+floor(h21(vec2(c)+7.)*4.),7.);vec2 q=p-b;
- bool pine=h21(vec2(c)+3.)>.5;
- if(q.y>-3.&&q.y<=0.&&abs(q.x)<1.){col=vec3(.40,.28,.19);return true;}
- float top=pine?-11.:-9.;if(q.y>-3.||q.y<top)return false;
- float wd=pine?floor(mod(q.y+11.,4.))*.7+1.+(q.y+11.)*.22:3.6-pow(abs(q.y+6.)*.55,2.);
- if(abs(q.x)>wd)return false;
- col=pine?vec3(.16,.40,.27):vec3(.23,.50,.21);col*=q.x<-.5?1.18:q.x>1.5?.8:1.;col*=.92+.16*h21(p);return true;}
-void main(){vec2 p=floor(u_view2.xy+v*u_view2.zw);
- if(any(lessThan(p,vec2(0)))||any(greaterThanEqual(p,vec2(u_n*8.)))){o=vec4(vec3(.13,.31,.58)*mix(1.,.35,u_night),1.);return;}
- ivec2 c=ivec2(p/8.);uvec4 d=cell(c);uint f=d.g;vec2 q=p-vec2(c)*8.;
- vec2 j=floor((vec2(h21(floor(p/2.)),h21(floor(p/2.)+9.))-.5)*4.);uvec4 e=cell(ivec2((p+j)/8.));
- float h=ground(p+.5);
- vec3 col=pal((f&80u)!=0u||(e.g&80u)!=0u?d.r:e.r,p,h);
- if(d.r>2u){float up=vh(c),dn=vh(c+ivec2(0,1));col*=1.+clamp((dn-up)*-.05,-.14,.14)+clamp(h*.004,0.,.12);}
- float lamp=0.;
- if((f&16u)!=0u){bool N=(f&1u)!=0u,E=(f&2u)!=0u,S=(f&4u)!=0u,W=(f&8u)!=0u;
-  bool cx=q.x>=1.&&q.x<7.,cy=q.y>=1.&&q.y<7.;
-  bool r=cx&&cy||cx&&(q.y<1.?N:S)||cy&&(q.x<1.?W:E);
-  col=r?vec3(.33,.34,.37):vec3(.68,.66,.62);
-  if(r&&N&&S&&!E&&!W&&q.x>=3.5&&q.x<4.5&&mod(p.y,4.)<2.)col=vec3(.85,.82,.62);
-  if(r&&E&&W&&!N&&!S&&q.y>=3.5&&q.y<4.5&&mod(p.x,4.)<2.)col=vec3(.85,.82,.62);
-  if((f&32u)!=0u)lamp=1.;}
- if(u_politics>0.&&d.b>0u){vec3 k=u_country[int(d.b-1u)%64];
-  bool edge=q.x<1.&&cell(c-ivec2(1,0)).b!=d.b||q.x>=7.&&cell(c+ivec2(1,0)).b!=d.b||q.y<1.&&cell(c-ivec2(0,1)).b!=d.b||q.y>=7.&&cell(c+ivec2(0,1)).b!=d.b;
-  col=mix(col,k,edge?.95:.28*u_politics);}
- if(d.a>8u)col=mix(col,vec3(.55,.75,.2),float(d.a)/255.*.5*step(.4,h21(p+floor(u_time*2.))));
- vec3 t;for(int y=2;y>=0;y--)for(int x=1;x>=-1;x--){}
- for(int y=0;y<=1;y++)for(int x=-1;x<=1;x++){if(tree(c+ivec2(x,y),p,t))col=t;}
- col*=mix(vec3(1),vec3(.24,.29,.5),u_night);
- col+=lamp*u_night*vec3(.42,.28,.1)*(1.-length(q-4.)*.1);
- o=vec4(col,1.);}`;
-
-export const PIXEL_BUILDING_VS = `
-layout(location=0) in vec4 a_rect;layout(location=1) in vec4 a_atlas;layout(location=2) in vec3 a_info;
-uniform vec4 u_view2;uniform float u_n;out vec2 v_px;flat out vec4 v_atlas;flat out vec3 v_info;
-void main(){vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1);vec2 w=a_rect.xy+q*a_rect.zw;v_px=q*a_atlas.zw;v_atlas=a_atlas;v_info=a_info;
- float base=(a_rect.y+a_rect.w)/(u_n*8.);gl_Position=vec4((w-u_view2.xy)/u_view2.zw,.9-base*1.6,1.);}`;
-export const PIXEL_BUILDING_FS = `
-in vec2 v_px;flat in vec4 v_atlas;flat in vec3 v_info;out vec4 o;
-uniform sampler2D u_atlas;uniform highp usampler2D u_flags;uniform float u_night,u_time;
-${NOISE}
-void main(){vec2 p=min(floor(v_px),v_atlas.zw-1.);uint slot=uint(v_info.x+.5);float whole=v_info.y,built=v_info.z;
- vec4 c=texelFetch(u_atlas,ivec2(v_atlas.xy+p),0);if(c.a<.5)discard;
- float up=(v_atlas.w-p.y)/v_atlas.w;
- if(built<1.&&up>built+.1)discard;
- float r=h21(p+v_info.x);
- if(whole<.995){float gone=(1.-whole)*1.5;if(up+ns(p*.4+v_info.x)*.6-.3>1.15-gone&&up>.12)discard;if(r<gone*.55)c.rgb*=.45;}
- uint f=texelFetch(u_flags,ivec2(int(slot&1023u),int(slot>>10)),0).r;
- vec3 col=c.rgb;bool win=c.r>.97&&c.g<.05&&c.b>.97;
- vec3 dark=mix(vec3(1),vec3(.26,.31,.52),u_night);
- if(win){vec2 id=floor(p/2.);float s=h21(id+v_info.x*.37);bool on=(f&1u)!=0u&&u_night>.1&&s<float(f>>4)/15.*.8+.06;
-  col=on?mix(vec3(.55,.75,.88),vec3(1.,.86,.45),u_night):vec3(.45,.65,.78)*dark;if(whole<.97&&h21(id+5.)>whole)col=vec3(.09);}
- else col*=dark;
- if(built<1.)col=mix(col,vec3(.72,.62,.42),step(.5,fract((p.x+p.y)*.25))*.6);
- if((f&2u)!=0u&&h21(p+floor(u_time*9.))>.72+up*.1)col=mix(vec3(1.,.8,.25),vec3(1.,.35,.1),r);
- o=vec4(col,1.);}`;
-
-export const PIXEL_AGENT_VS = `
-layout(location=0) in vec2 a_q;layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;
-uniform vec4 u_view2;uniform float u_alpha,u_clock,u_n;uniform int u_class;uniform vec3 u_uniform[64];
-out vec2 v_px;flat out uint v_i;flat out float v_walk;flat out vec3 v_team;flat out vec2 v_size;
-void main(){vec2 w=floor(mix(a_move.xy,a_move.zw,u_alpha));vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1);
- int dir=int((a_info.y&255u)+32u)/64%4;bool side=dir%2==1;
- vec2 s=u_class<2?vec2(5,8):u_class==2?(side?vec2(7,5):vec2(5,6)):(side?vec2(11,8):vec2(8,10));
- vec2 o=vec2(-floor(s.x*.5),1.-s.y);
- v_size=s;v_px=q*s;v_i=a_info.y;v_walk=distance(a_move.xy,a_move.zw)>.004?floor(mod(u_clock*7.+float(a_info.x&7u),2.))+1.:0.;
- v_team=u_uniform[int((a_info.y>>24)&63u)];
- gl_Position=vec4((w+o+q*s-u_view2.xy)/u_view2.zw,.9-(w.y+1.)/(u_n*8.)*1.6-.0002,1.);}`;
-export const PIXEL_AGENT_FS = `
-in vec2 v_px;flat in uint v_i;flat in float v_walk;flat in vec3 v_team;flat in vec2 v_size;out vec4 o;uniform int u_class;uniform float u_night,u_clock;
-float r1(uint s,uint k){uint h=(s+k*97u)*0x9E3779B1u;h^=h>>15;h*=0x85EBCA77u;h^=h>>13;return float(h&1023u)/1023.;}
-void main(){ivec2 p=ivec2(min(floor(v_px),v_size-1.));uint s=(v_i>>12)&4095u;int anim=int((v_i>>8)&15u);int dir=int((v_i&255u)+32u)/64%4;vec3 c;
- bool army=anim==3||anim==6;float g=0.;
- if(u_class<2){bool kid=(v_i&0x40000000u)!=0u;
-  if(anim==4){if(p.y<6)discard;c=p.x==0?vec3(.85,.68,.55):p.x<3?vec3(.5,.2,.2):vec3(.2,.22,.3);if(p.y==6&&p.x>2)discard;}
-  else{int y=kid?p.y-2:p.y;if(y<0||p.x<1||p.x>3)discard;
-   float t=r1(s,3u)*6.283;vec3 top=.55+.35*cos(t+vec3(0,2.1,4.2));if(army)top=v_team;
-   vec3 skin=mix(vec3(.96,.80,.66),vec3(.55,.38,.28),r1(s,1u)*r1(s,1u)),hair=army?v_team*.7:mix(vec3(.17,.11,.08),vec3(.75,.55,.28),r1(s,2u)*r1(s,2u));
-   if(y==0)c=hair;else if(y==1)c=dir==2?hair:skin;else if(y==2)c=dir==2?hair:p.x==2?skin:skin*.94;else if(y<=4)c=p.x==2?top:top*.86;
-   else if(y==5)c=vec3(.22,.24,.36);else{if(p.x==2)discard;if(v_walk>0.&&y==7&&(p.x==1)==(v_walk<1.5))discard;c=vec3(.2,.21,.3);}
-   if(y>7)discard;}
- }else{bool side=dir%2==1;vec2 m=v_size;
-  float t=r1(s,3u);vec3 b=u_class==3?v_team*.8:t<.3?vec3(.9):t<.5?vec3(.25,.27,.32):t<.7?vec3(.8,.22,.18):t<.85?vec3(.22,.42,.75):vec3(.9,.7,.2);
-  c=b;if(u_class==2){if(p.y==int(m.y)-1){c=vec3(.12);if(side&&(p.x==0||p.x==3||p.x==6))discard;}
-   else if(side&&p.y<2){if(p.x<1||p.x>5)discard;c=p.y==0?b*.95:vec3(.5,.72,.85);}
-   else if(!side&&p.y==(dir==0?2:1)){if(p.x>0&&p.x<4)c=vec3(.5,.72,.85);}
-   if(u_night>.1&&(side?p.y==2&&p.x==(dir==1?6:0):dir==0&&p.y==3&&(p.x==0||p.x==4))){c=vec3(1.,.95,.6);g=1.;}
-  }else{if(p.y>=int(m.y)-2)c=vec3(.14);else if(p.y<2){if(side?p.x<3||p.x>7:p.x<2||p.x>5)discard;c=b*1.15;}
-   if(side&&p.y==2&&(dir==1?p.x>7:p.x<3))c=vec3(.2);if(!side&&p.x==4&&(dir==0?p.y>5:p.y<4))c=vec3(.2);}
- }
- c*=mix(vec3(1),mix(vec3(.28,.33,.54),vec3(1),g),u_night);o=vec4(c,1.);}`;
-
-export const PIXEL_SHOT_VS = `
-layout(location=0) in vec4 a_pos;uniform vec4 u_view2;out vec2 v_px;flat out float v_kind;
-void main(){vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1);vec2 s=vec2(5.);v_px=q*s;v_kind=a_pos.w;vec2 w=floor(vec2(a_pos.x,a_pos.z-a_pos.y))-2.;
- gl_Position=vec4((w+q*s-u_view2.xy)/u_view2.zw,-.9,1.);}`;
-export const PIXEL_SHOT_FS = `
-in vec2 v_px;flat in float v_kind;out vec4 o;void main(){vec2 p=floor(v_px)-2.;if(v_kind<0.){if(abs(p.x)+abs(p.y)>2.||p.y<-1.)discard;o=vec4(0,0,0,.35);return;}
- if(v_kind>=8.){if(max(abs(p.x),abs(p.y))>1.)discard;o=vec4(.5,.47,.43,1.);return;}
- if(v_kind<.5){if(abs(p.x)>p.y+2.||p.y>1.)discard;o=vec4(.2,.21,.23,1.);return;}
- if(abs(p.x)>.5&&!(v_kind<2.5&&p.y==1.&&abs(p.x)<1.5)||v_kind>2.5&&abs(p.y)>.5)discard;o=vec4(p.y>1.?vec3(1.,.6,.2):vec3(.92),1.);}`;
-
+/** Turns the small picture into pixel art: few shades per colour, dark contours, hard pixels. */
 export const BLIT_FS = `
-in vec2 v;out vec4 o;uniform sampler2D u_src;uniform vec2 u_scale,u_shift;
-void main(){vec2 p=(v*.5+.5)*u_scale+u_shift;o=vec4(texture(u_src,p).rgb,1.);}`;
+out vec4 o;uniform sampler2D u_src,u_depth;uniform vec2 u_shift;uniform float u_size,u_density;
+float at(ivec2 p){return texelFetch(u_depth,p,0).r*3000.;}
+void main(){ivec2 p=ivec2(floor((gl_FragCoord.xy+u_shift)/u_size))+1;vec3 c=texelFetch(u_src,p,0).rgb;
+ float d=at(p),l=at(p+ivec2(-1,0)),r=at(p+ivec2(1,0)),b=at(p+ivec2(0,-1)),t=at(p+ivec2(0,1));
+ // Second difference: slopes and flat ground give nothing, only steps between things do.
+ float step_=max(2.*d-l-r,2.*d-b-t);
+ float line=smoothstep(.35+.5/u_density,.9+1.1/u_density,step_)*(u_density<1.?.25:.5);
+ float y=dot(c,vec3(.299,.587,.114));c=max(mix(vec3(y),c,1.32),0.);
+ float g=max(c.r,max(c.g,c.b));
+ c*=(floor(g*11.+.5)/11.)/max(g,.001);
+ c*=1.-line;o=vec4(c,1.);}`;

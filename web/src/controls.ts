@@ -64,7 +64,7 @@ export class Controls {
     if (c.mode === 'person') return;
     if (c.mode === 'free') { const s = (1 - f) * 260; c.eye = [c.eye[0] + c.dir[0] * s, c.eye[1] + c.dir[1] * s, c.eye[2] + c.dir[2] * s]; return; }
     const before = this.engine.pick(u, v);
-    c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 60 : 45, c.mode === 'pixel' ? Math.max(1200, this.engine.renderer.size * CELL * 1.1) : 1500);
+    c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 40 : 45, c.mode === 'pixel' ? Math.max(1200, this.engine.renderer.size * CELL * 1.1) : 1500);
     c.update(this.engine.renderer.ground);
     const after = this.engine.pick(u, v);
     // Zoom towards the pointer.
@@ -102,10 +102,10 @@ export class Controls {
   }
 
   private pan(dx: number, dy: number): void {
-    const { camera: c, canvas, renderer } = this.engine;
+    const { camera: c, canvas } = this.engine;
     if (c.mode === 'pixel') {
-      const s = renderer.pixelScale(c) / (c.height / canvas.clientHeight);
-      c.x -= dx / s; c.z -= dy / s;
+      const [sx, sz] = c.pixelStep, k = c.height / canvas.clientHeight;
+      c.x -= dx * k * sx; c.z -= dy * k * sz;
     } else if (c.mode === 'iso') {
       const s = (2 * c.zoom * Math.tan(c.fov / 2)) / canvas.clientHeight, y = (dy * s) / Math.sin(c.pitch);
       c.x -= Math.cos(c.yaw) * dx * s + Math.sin(c.yaw) * y;

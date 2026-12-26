@@ -1,7 +1,9 @@
-import { clamp, lookTo, mul, norm, perspective, type Mat4, type Vec3 } from './math';
+import { clamp, lookTo, mul, norm, ortho, perspective, type Mat4, type Vec3 } from './math';
 
 /** pixel: WorldBox-like map; iso: city-builder 2.5D; free: flight; person: through somebody's eyes. */
 export type CameraMode = 'pixel' | 'iso' | 'free' | 'person';
+
+const PIXEL_PITCH = 0.93;
 
 export class Camera {
   /** Set while rooms are being drawn, so walls next to the eye are not cut away. */
@@ -20,11 +22,13 @@ export class Camera {
   vp: Mat4 = new Float32Array(16);
   fov = 1;
   far = 6000;
+  /** Pixel view: art pixels per metre, screen pixels per art pixel, size of the art and its shift on screen. */
+  readonly art = { density: 2, size: 2, w: 1, h: 1, shiftX: 0, shiftY: 0 };
 
   get aspect(): number { return this.width / this.height; }
 
   update(ground: (x: number, z: number) => number): void {
-    if (this.mode === 'pixel') return;
+    if (this.mode === 'pixel') return this.updatePixel();
     if (this.mode === 'iso') {
       this.fov = 0.42;
       const c = Math.cos(this.pitch);
@@ -45,6 +49,41 @@ export class Camera {
     this.up = [r[1] * d[2] - r[2] * d[1], r[2] * d[0] - r[0] * d[2], r[0] * d[1] - r[1] * d[0]];
   }
 
+  /**
+   * The pixel view is the same world without perspective, seen steeply from the south and drawn small.
+   * Everything keeps its real proportions; the picture moves in whole art pixels, so nothing shimmers.
+   */
+  private updatePixel(): void {
+    const a = this.art, unit = Math.max(1, Math.round(this.height / 700)) * 2, scale = this.height / this.zoom;
+    let best = 1e9;
+    for (const density of [0.25, 0.5, 1, 2, 4, 6]) for (let size = unit; size <= (density === 6 ? unit * 5 : density === 0.25 ? unit * 1.5 : unit * 1.5); size += Math.max(1, unit / 2)) {
+      const off = Math.abs(Math.log((density * size) / scale));
+      if (off < best - 1e-6) { best = off; a.density = density; a.size = size; }
+    }
+    a.w = Math.ceil(this.width / a.size) + 2; a.h = Math.ceil(this.height / a.size) + 2;
+    const sin = Math.sin(PIXEL_PITCH), cos = Math.cos(PIXEL_PITCH);
+    this.dir = [0, -sin, -cos]; this.right = [1, 0, 0]; this.up = [0, cos, -sin];
+    const u = this.x * a.density, v = -this.z * sin * a.density, su = Math.floor(u), sv = Math.floor(v);
+    a.shiftX = u - su; a.shiftY = v - sv;
+    const x = su / a.density, z = -sv / a.density / sin;
+    this.eye = [x - this.dir[0] * 120, -this.dir[1] * 120, z - this.dir[2] * 120];
+    this.fov = 0.5; this.far = 3000;
+    this.vp = mul(ortho(a.w / a.density, a.h / a.density, -1500, 1500), lookTo(this.eye, this.dir));
+  }
+
+  /** Metres of ground per screen pixel, across and into the picture. */
+  get pixelStep(): [number, number] {
+    const s = 1 / (this.art.density * this.art.size);
+    return [s, s / Math.sin(PIXEL_PITCH)];
+  }
+
+  /** Where a ray through a canvas point begins. */
+  origin(u: number, v: number): Vec3 {
+    if (this.mode !== 'pixel') return this.eye;
+    const a = this.art, x = ((u - 0.5) * this.width) / a.size / a.density + a.shiftX / a.density, y = ((0.5 - v) * this.height) / a.size / a.density + a.shiftY / a.density;
+    return [0, 1, 2].map((k) => this.eye[k] + this.right[k] * x + this.up[k] * y - this.dir[k] * 200) as Vec3;
+  }
+
   /** Carries the place being looked at over to another view. */
   switchTo(mode: CameraMode, ground: (x: number, z: number) => number): void {
     if (mode === this.mode) return;
@@ -60,13 +99,14 @@ export class Camera {
       this.lookPitch = Math.asin(d[1]);
     }
     if (mode === 'iso') this.zoom = clamp(this.zoom, 60, 900);
-    if (mode === 'pixel') this.zoom = clamp(this.zoom, 90, 2400);
+    if (mode === 'pixel') this.zoom = clamp(this.zoom * 0.6, 70, 1200);
     if (mode === 'person') this.lookPitch = 0;
     this.mode = mode;
   }
 
   /** World ray through a canvas point given in 0..1 coordinates. */
   ray(u: number, v: number): Vec3 {
+    if (this.mode === 'pixel') return this.dir;
     const t = Math.tan(this.fov / 2), x = (u * 2 - 1) * t * this.aspect, y = (1 - v * 2) * t;
     return norm([0, 1, 2].map((k) => this.dir[k] + this.right[k] * x + this.up[k] * y) as Vec3);
   }

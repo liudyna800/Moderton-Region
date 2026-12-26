@@ -160,7 +160,6 @@ impl World {
         }
         let (x, z, me) = (self.people[i].x, self.people[i].z, self.ph(i));
         let outdoors = self.people[i].state != State::Inside;
-        self.report_death(i);
         self.leave(i);
         self.quit_job(i);
         self.leave_home(i);
@@ -282,7 +281,7 @@ impl World {
         (x + ox, z + oz)
     }
 
-    pub(crate) fn release_lane(&mut self, i: usize) {
+    fn release_lane(&mut self, i: usize) {
         let lane = std::mem::take(&mut self.people[i].lane);
         if lane != 0 && self.lanes[lane as usize - 1] == i as u32 + 1 {
             self.lanes[lane as usize - 1] = 0;
@@ -837,7 +836,7 @@ impl World {
 
     pub fn possess(&mut self, h: Handle) -> bool {
         let Some(c) = self.p(h) else { return false };
-        if matches!(c.state, State::Corpse | State::Transit) {
+        if c.state == State::Corpse {
             return false;
         }
         let i = slot(h);

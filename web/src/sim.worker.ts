@@ -39,11 +39,10 @@ function frame(): void {
   const chunks = c[0] > 0 ? c.slice() : null;
   const b = sim.buildings(400);
   const buildings = b[0] > 0 ? b.slice() : null;
-  const fleet=sim.fleet();
-  const transfer: Transferable[] = [fleet.buffer as ArrayBuffer,words.buffer as ArrayBuffer, flags.buffer as ArrayBuffer];
+  const transfer: Transferable[] = [words.buffer as ArrayBuffer, flags.buffer as ArrayBuffer];
   if (chunks) transfer.push(chunks.buffer as ArrayBuffer);
   if (buildings) transfer.push(buildings.buffer as ArrayBuffer);
-  scope.postMessage({ type: 'frame', fleet, words, length, flags, chunks, buildings, cost: performance.now() - start, ticks }, transfer);
+  scope.postMessage({ type: 'frame', words, length, flags, chunks, buildings, cost: performance.now() - start, ticks }, transfer);
 }
 
 function loop(): void {

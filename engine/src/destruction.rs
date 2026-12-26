@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 /// Gap between the wall and the edge of the lot, metres.
 pub const INSET: f32 = 2.5;
 pub const FLOOR: f32 = 3.0;
-// Legacy timer repairs stay off. Dispatch now calls repair only after a road trip.
+// Disabled until player-directed repairs are available.
 pub const AUTO_REPAIR: bool = false;
 const MAX_DEBRIS: usize = 900;
 
@@ -254,15 +254,21 @@ impl World {
                             widths[k] = widths[k].max(width);
                         }
                         lost += torn;
-                        // Keep the address, furniture and original plan. One marks a
-                        // failed frame; its overhead slab falls independently.
-                        let hp = ((d.hp[k] as f32 - loss * 0.5) as u8).max(1);
-                        if hp == 1 && d.hp[k] > 1 && loss > 420.0 {
+                        // One is a gutted bay that carries nothing; another hit takes the bay out completely.
+                        let hp = match d.hp[k] {
+                            _ if loss > 420.0 => 0,
+                            1 => (loss <= 60.0) as u8,
+                            old => ((old as f32 - loss * 0.5) as u8).max(1),
+                        };
+                        if hp == 0 {
+                            d.hp[k] = 0;
                             d.glass[k] = 0;
-                            scar[k] |= 64;
+                            scar[k] = 0;
+                            lost += 2;
                             let inv = (6.0 * f + 2.0) / dist.max(0.5);
                             self.throw_module(c, [v[0] * inv, v[1] * inv + 2.0, v[2] * inv], def.style, &g);
                             self.throw_slabs(c, [v[0] * inv * 0.4, 0.0, v[2] * inv * 0.4], def.style, &g);
+                            continue;
                         }
                         if hp == 1 && d.hp[k] > 1 {
                             lost += 1;
@@ -281,10 +287,6 @@ impl World {
             self.unstable.insert(i as u32);
         }
         self.buildings[i].damage = Some(d);
-        if touched {
-            let units = scar.iter().filter(|&&s| s > 3).count() as u32;
-            self.add_waste(i, units + lost * 2);
-        }
         if scar.iter().any(|&s| s != 0) {
             self.scars.insert(i as u32, scar);
         }
@@ -433,7 +435,7 @@ impl World {
     /// One hour of a glazier: first everything open is covered, days later new glass goes in.
     pub fn mend_glass(&mut self, h: Handle) {
         let Some(b) = self.b(h) else { return };
-        // Called after the dispatched crew has reached this address.
+        if !AUTO_REPAIR { return; }
         let (i, k) = (slot(h), b.city.wrapping_sub(1) as usize);
         let Some(mut d) = self.buildings[i].damage.take() else { return };
         let mut left = 24;
@@ -446,7 +448,7 @@ impl World {
             }
         }
         if left < 24 {
-            d.glaze = self.tick + self.hour_ticks() * 3;
+            d.glaze = self.tick + self.cfg.day_ticks * 2;
         } else if self.tick >= d.glaze && k < self.cities.len() && self.pay_construction(k, 1.0) {
             for g in d.glass.iter_mut() {
                 for s in (0..8).step_by(2) {
@@ -555,18 +557,6 @@ impl World {
         let y0 = self.buildings[i].y;
         let n = d.hp.len();
         let layer = g.nx * g.nz;
-        // Legacy saves may contain local zeroes in a planned bay. A completely
-        // absent foundation still allows a storey-by-storey total collapse.
-        let foundation = d.hp[..layer].iter().any(|&hp|hp>0);
-        if foundation {
-            for k in 0..n {
-                if d.hp[k]==0 && shape(style,self.buildings[i].seed,g.nx,g.nz,g.floors,k%g.nx,k/layer,k/g.nx%g.nz) {
-                    d.hp[k]=1;
-                    self.drop_facade(i,k,false);
-                    self.add_waste(i,3);
-                }
-            }
-        }
         let count = |hp: &[u8], y: usize| hp[y * layer..(y + 1) * layer].iter().filter(|&&h| h > 0).count();
         // Bays that lost their walls and columns carry nothing, worn ones carry less.
         let strength = |hp: &[u8], y: usize| hp[y * layer..(y + 1) * layer].iter().filter(|&&h| h > 1).map(|&h| h as f32 / 255.0).sum::<f32>();
@@ -606,29 +596,25 @@ impl World {
         let mut lost = 0;
         let before = d.hp.clone();
         for k in 0..n {
-            if d.hp[k] == 0 || (foundation && d.hp[k]==1) || held[k] {
+            if d.hp[k] == 0 || held[k] {
                 continue;
             }
             // Falls storey by storey so that a collapse is visible, not instant.
             let (x, y, z) = (k % g.nx, k / layer, k / g.nx % g.nz);
-            if y > 0 && before[k - layer] > u8::from(foundation) && !held[k - layer] {
+            if y > 0 && before[k - layer] > 0 && !held[k - layer] {
                 continue;
             }
-            d.hp[k] = u8::from(foundation);
+            d.hp[k] = 0;
             d.glass[k] = 0;
             lost += 1;
             let c = g.center(x, y, z, y0);
             self.throw_slabs(c, [0.0, -2.0, 0.0], style, &g);
-            if foundation {
-                self.drop_facade(i,k,true);
-                if let Some(s)=self.scars.get_mut(&(i as u32)){s[k]|=64;}
-            } else if let Some(scar) = self.scars.get_mut(&(i as u32)) {
+            if let Some(scar) = self.scars.get_mut(&(i as u32)) {
                 scar[k] = 0;
             }
             for below in (0..y).rev().map(|yy| g.index(x, yy, z)) {
-                if d.hp[below] > u8::from(foundation) {
-                    d.hp[below] = d.hp[below].saturating_sub(120).max(u8::from(foundation));
-                    if d.hp[below]==1 {self.drop_facade(i,below,true);}
+                if d.hp[below] > 0 {
+                    d.hp[below] = d.hp[below].saturating_sub(120);
                     if d.hp[below] == 0 {
                         d.glass[below] = 0;
                     }
@@ -643,7 +629,6 @@ impl World {
         self.buildings[i].damage = Some(d);
         if lost > 0 {
             let (x, z) = self.center_of(i);
-            self.add_waste(i, lost * 4);
             self.emit(Event::Collapse, x, y0, z, lost as f32, i as f32, 0.0);
             self.changed.insert(i as u32);
             self.hurt_occupants(i, lost);
@@ -675,10 +660,19 @@ impl World {
     }
 
     fn burn(&mut self, i: usize) {
-        let brigades = self.services.fire_crews(self.bh(i));
+        let city = self.buildings[i].city;
+        let brigades = self.cities.get(city.wrapping_sub(1) as usize).map_or(0, |c| {
+            c.buildings
+                .iter()
+                .filter(|&&k| {
+                    let b = &self.buildings[k as usize];
+                    self.def(b).role == Role::Fire && b.progress >= 1.0 && b.on_duty > 0
+                })
+                .count()
+        });
         self.open_damage(i);
         let b = &mut self.buildings[i];
-        b.fire -= 2.0 + brigades.min(3) as f32 * 7.0;
+        b.fire -= 2.0 + brigades.min(3) as f32 * 3.0;
         let out = b.fire <= 0.0;
         let d = b.damage.as_mut().expect("opened");
         // Keep the fire around damaged rooms while any remain.
@@ -707,7 +701,7 @@ impl World {
                 self.ignite(j as usize - 1, 40.0);
             }
         }
-        if failed { self.drop_facade(i, k, true); self.add_waste(i, 2); }
+        if failed { self.drop_facade(i, k, true); }
     }
 
     /// Rebuilds a few walls, bottom storeys first.
@@ -736,8 +730,7 @@ impl World {
         }
         // Then the holes are bricked up and the rooms put in order.
         if let Some(scar) = self.scars.get_mut(&(i as u32)) {
-            for (j,s) in scar.iter_mut().enumerate().filter(|(_,s)| **s != 0).take(3 - fixed) {
-                if let Some(widths)=self.openings.get_mut(&(i as u32)) { widths[j]=0; }
+            for s in scar.iter_mut().filter(|s| **s != 0).take(3 - fixed) {
                 *s = 0;
                 fixed += 1;
             }

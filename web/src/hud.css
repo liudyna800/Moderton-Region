@@ -97,17 +97,3 @@ aside h2{margin:0;font-size:16px}
  #menu article:has(#back:not([hidden])) p{display:none}
  #starts:has(#save[hidden]) #load{grid-column:1/-1}
 }
-#dispatch,#tracking{position:fixed;background:var(--p);border-radius:14px;border:1px solid var(--l);box-shadow:0 3px #071526}
-#dispatch{width:48px;top:132px;right:max(12px,env(safe-area-inset-right))}
-#dispatch svg{color:var(--y)}
-#fleetCount{position:absolute;top:-5px;right:-5px;color:#102236;background:var(--mint);border-radius:10px;font-size:11px;min-width:18px;padding:2px}
-#tracking{bottom:calc(82px + var(--base));left:50%;transform:translateX(-50%);color:var(--mint);width:max-content;max-width:95vw;font-size:13px}
-#card[data-list=true] #actions button{text-align:left;background:#20415a}
-#card[data-list=true] #actions button:first-child{color:var(--mint)}
-@media(max-width:610px){#dispatch{top:66px}}
-#card[data-list=true]{display:flex;flex-direction:column;gap:7px}
-#card[data-list=true] #actions{order:1;margin-top:0}
-#card[data-list=true] #rows{order:2;font-size:12px}
-#card[data-list=true] #actions button{font-size:13px}
-#card[data-list=true] #actions button:first-child{order:1}
-#card[data-list=true] #actions button:not(:first-child){border-left:3px solid var(--mint)}

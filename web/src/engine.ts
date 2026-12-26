@@ -7,7 +7,7 @@ import { Renderer } from './renderer';
 import { Sound } from './audio';
 
 /** `describe` subjects. */
-export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories, Services }
+export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories }
 export enum Shot { Drone, Missile, Interceptor, Shell, Bomb }
 /** Terrain kinds for `paint`; 255 raises or lowers the ground instead. */
 export enum Terrain { Deep, Shallow, Sand, Grass, Forest, Hill, Rock, Snow, Rubble, Scorched, Field }

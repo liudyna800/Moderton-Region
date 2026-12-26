@@ -43,7 +43,7 @@ impl World {
             let d2 = rx * rx + rz * rz;
             let follow = h == v.follow;
             let behind = d2 > 900.0 && rx * v.dx + rz * v.dz < -0.1 * d2.sqrt();
-            if !c.alive || matches!(c.state, State::Inside | State::Transit) || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
+            if !c.alive || c.state == State::Inside || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
                 continue;
             }
             total += 1;
@@ -204,7 +204,7 @@ impl World {
                 b.seed,
                 bits(b.y),
                 bits(b.progress),
-                b.city as u32 | (self.services.cleared(self.bh(slot as usize)) << 16) | (u32::from(*self.services.cuts.get(&self.bh(slot as usize)).unwrap_or(&0))<<24),
+                b.city as u32,
                 self.bh(slot as usize),
                 bits(b.integrity()),
             ]);
@@ -311,10 +311,7 @@ impl World {
                     });
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
-                        self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
-                        self.services.cleared(id),
-                        b.fault==u32::MAX,
+                        r#"{{"id":{id},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
                         b.kind,
                         self.def(b).role,
                         b.city.wrapping_sub(1) as i16,
@@ -402,10 +399,6 @@ impl World {
                 ),
                 None => write!(s, "null"),
             },
-            8 => {
-                let trips=self.services.fleet.iter().map(|t|format!("[{},{},{},{},{}]",t.duty as u8,t.phase as u8,t.load,t.base,t.target)).collect::<Vec<_>>().join(",");
-                write!(s,r#"{{"trips":[{}],"demolished":{},"dumped":{},"treated":{},"rescued":{},"buried":{},"shipments":{}}}"#,trips,self.services.demolished,self.services.dumped,self.services.treated,self.services.rescued,self.services.buried,self.services.shipments)
-            }
             7 => write!(s, "{:?}", self.map.city),
             6 => match self.map.kind.get(k) {
                 Some(kind) => write!(

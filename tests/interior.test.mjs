@@ -16,7 +16,7 @@ const wasm = await readFile(new URL('../web/wasm/engine.wasm', import.meta.url))
 async function town() {
   const sim = await Simulation.create(wasm, { size: 256, seed: 7, countries: 3, cities: 2, people: 1500 });
   sim.command([15, 0, 0]);
-  for (let kind = 0; kind < 27; kind++) {
+  for (let kind = 0; kind < 23; kind++) {
     let done = 0;
     for (let z = 2; z < 250 && done < 2; z += 5) for (let x = 2; x < 250 && done < 2; x += 5) if (sim.command([7, kind, x, z, -1, 1])) done++;
   }
@@ -62,7 +62,7 @@ test('every building of every kind can be walked from the door to each room', ()
     }
   }
   assert.deepEqual([...problems], []);
-  assert.deepEqual([...seen].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 25, 26]);
+  assert.deepEqual([...seen].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22]);
 });
 
 test('rooms are furnished, fit the building and never change', () => {
@@ -141,7 +141,7 @@ test('stairs never cross a window and the facade knows the rooms behind it', () 
 });
 
 test('a hit throws furniture about inside its room, tears walls and shows the rooms behind them', async () => {
-  const { MeshWriter } = await bundle('mesh.ts'), { writeBuilding, writeWreck } = await bundle('buildings.ts');
+  const { MeshWriter } = await bundle('mesh.ts'), { writeBuilding } = await bundle('buildings.ts');
   const kinds = new Set();
   for (const b of buildings) {
     if (!b.floors || kinds.has(b.kind)) continue;
@@ -153,8 +153,6 @@ test('a hit throws furniture about inside its room, tears walls and shows the ro
       hit.reset();
       const copy = { ...b, mesh: undefined, scars: all.map((v) => v * scar), glass: all.map((v) => v * glass) };
       writeBuilding(hit, copy, false);
-      // The renderer batches exposed rooms separately from the facade.
-      if (scar > 1) writeWreck(hit, copy, false);
       const d = hit.data().slice(), f = new Float32Array(d.buffer);
       for (let k = 0; k < f.length; k += 8) for (const o of [0, 1, 2]) assert.ok(Number.isFinite(f[k + o]), `${b.kind} ${name}`);
       if (scar > 1) assert.ok(hit.count > calm.count, `${b.kind} ${name}: rooms are visible`);

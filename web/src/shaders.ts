@@ -237,7 +237,7 @@ void main(){
  bool indoors=a_y>-900.;float y=indoors?a_y:ground(w);v_glow=0.;
  bool army=anim==3||anim==6;
  if(u_class<2){
-  if(indoors)v_glow=u_lamp;
+  v_glow=indoors?u_lamp:u_big>1.?.55:0.;
   float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&anim!=4&&anim!=5;
   float run=anim==2?1.:0.,sp=run>0.?11.:8.;
   float ph=u_clock*sp+float(seed);float s=walk?sin(ph):0.,amp=run>0.?.85:.55;

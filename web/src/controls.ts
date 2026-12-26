@@ -8,6 +8,11 @@ export class Controls {
   onTap: (u: number, v: number) => void = () => {};
   private readonly keys = new Set<string>();
   private readonly pointers = new Map<number, { x: number; y: number; button: number }>();
+  /** While set, one finger or the left button paints instead of moving the view. */
+  brush: ((u: number, v: number) => void) | null = null;
+  /** Rise and descend buttons of the free camera, -1..1. */
+  lift = 0;
+  private twist: number | null = null;
   private moved = 0;
   private pinch = 0;
   private yawTarget: number | null = null;
@@ -23,7 +28,7 @@ export class Controls {
       c.setPointerCapture(e.pointerId);
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
       this.moved = this.pointers.size > 1 ? 99 : 0;
-      this.pinch = 0;
+      this.pinch = 0; this.twist = null;
       if (engine.camera.mode === 'person' && engine.controlling && e.pointerType === 'mouse') void Promise.resolve(c.requestPointerLock()).catch(() => {});
     });
     const up = (e: PointerEvent): void => {
@@ -87,11 +92,16 @@ export class Controls {
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y), r = canvas.getBoundingClientRect();
       if (this.pinch) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
+      // Turning two fingers turns the city.
+      const angle = Math.atan2(b.y - a.y, b.x - a.x);
+      if (c.mode === 'iso' && this.twist !== null) { this.yawTarget = null; c.yaw += Math.atan2(Math.sin(angle - this.twist), Math.cos(angle - this.twist)); }
+      this.twist = angle;
       this.pinch = d;
       this.pan(dx / 2, dy / 2);
       return;
     }
-    if (c.mode === 'person' || c.mode === 'free') return look(dx, dy);
+    if (this.brush && p.button === 0 && c.mode !== 'person') { const r = canvas.getBoundingClientRect(); return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
+    if (c.mode === 'person' || c.mode === 'free') return e.pointerType === 'touch' ? look(dx * 1.6, dy * 1.6) : look(dx, dy);
     if (p.button === 2 && c.mode === 'iso') {
       this.yawTarget = null;
       c.yaw -= dx * 0.005;
@@ -123,7 +133,7 @@ export class Controls {
       c.z += (-Math.sin(c.yaw) * mx - Math.cos(c.yaw) * mz) * s;
       if (this.yawTarget !== null) { c.yaw += (this.yawTarget - c.yaw) * (1 - Math.exp(-dt * 9)); if (Math.abs(this.yawTarget - c.yaw) < 0.002) this.yawTarget = null; }
     } else if (c.mode === 'free') {
-      const s = (this.held('ShiftLeft') ? 160 : 45) * dt, up = +this.held('KeyE') - +this.held('KeyQ');
+      const s = (this.held('ShiftLeft') ? 160 : 45) * dt, up = +this.held('KeyE') - +this.held('KeyQ') + this.lift;
       c.eye = [c.eye[0] + (c.dir[0] * mz + c.right[0] * mx) * s, c.eye[1] + (c.dir[1] * mz + up) * s, c.eye[2] + (c.dir[2] * mz + c.right[2] * mx) * s];
       c.eye[1] = Math.max(c.eye[1], Math.max(0, renderer.ground(c.eye[0], c.eye[2])) + 1.2);
     }

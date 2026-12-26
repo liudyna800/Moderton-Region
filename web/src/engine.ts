@@ -205,7 +205,7 @@ export class ModertonEngine {
     const b = this.body;
     const [mx, mz] = k.move(), len = Math.hypot(mx, mz);
     if (len > 0.05) {
-      const speed = (k.held('ShiftLeft') ? 5.2 : 2.4) * Math.min(1, len), s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);
+      const speed = (k.held('ShiftLeft') || Math.hypot(k.stick.x, k.stick.y) > 0.95 ? 5.2 : 2.4) * Math.min(1, len), s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);
       const near: Interior[] = [];
       for (const o of this.renderer.buildings.values()) {
         if (b.x < o.x * CELL - 3 || b.z < o.z * CELL - 3 || b.x > (o.x + o.w) * CELL + 3 || b.z > (o.z + o.d) * CELL + 3) continue;

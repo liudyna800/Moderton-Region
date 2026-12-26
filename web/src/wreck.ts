@@ -140,6 +140,53 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
   m.lamp=prev;
 }
 
+/** A floor whose neighbour has fallen: broken off along the given sides (N, E, S, W), with bent rods and pieces hanging on them. */
+export function brokenSlab(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, sides: boolean[], seed: number, color: number, mat: number, iron: number): void {
+  const n = 7, ring: { x: number; z: number; s: number }[] = [], move = m.move;
+  const bite = (s: number, j: number): number => sides[s] ? .08 + rand(seed + s * 31 + 7) * .5 + rand(seed + s * 31 + j * 3) * .75 : 0;
+  for (let s = 0; s < 4; s++) for (let j = 0; j < n; j++) {
+    const t = j / n - .5, o = [0, 0, 0, 0];
+    o[s] = bite(s, j); if (!j) o[(s + 3) % 4] = bite((s + 3) % 4, n);
+    const [x, z] = [[t * w, -d / 2], [w / 2, t * d], [-t * w, d / 2], [-w / 2, -t * d]][s];
+    ring.push({ x: x + o[3] - o[1], z: z + o[0] - o[2], s });
+  }
+  const top = y + .02, low = y - .16;
+  ring.forEach((a, k) => {
+    const b = ring[(k + 1) % ring.length], out: P3 = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]][a.s] as P3;
+    const A = (q: { x: number; z: number }, h: number): P3 => [cx + q.x, h, cz + q.z];
+    m.tri(A(b, top), A(a, top), [cx, top, cz], [0, 1, 0], color, mat);
+    m.tri(A(a, low), A(b, low), [cx, low, cz], [0, -1, 0], color, mat);
+    m.quad(A(b, low), A(a, low), A(a, top), A(b, top), out, 0x5c6268, mat, [0, 0, 1, 1]);
+    if (!sides[a.s] || rand(seed + k * 11 + 3) > .55) return;
+    const l = .25 + rand(seed + k * 11 + 4) * .8, drop = rand(seed + k * 11 + 5) * .7 * l, r = .014, p = A(a, y - .07);
+    const mid: P3 = [p[0] + out[0] * l * .6, p[1] - drop * .25, p[2] + out[2] * l * .6], e: P3 = [p[0] + out[0] * l, p[1] - drop, p[2] + out[2] * l];
+    for (const [u, v] of [[p, mid], [mid, e]]) m.quad([u[0], u[1] - r, u[2]], [v[0], v[1] - r, v[2]], [v[0], v[1] + r, v[2]], [u[0], u[1] + r, u[2]], [out[2], 0, -out[0]], iron, mat, [0, 0, 1, 1]);
+  });
+  for (let s = 0; s < 4; s++) {
+    if (!sides[s] || rand(seed + s * 57 + 9) > .5) continue;
+    // A slab torn off on three sides and held by its reinforcement.
+    const [ox, oz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s], span = s % 2 ? d : w, at = (rand(seed + s * 57 + 10) - .5) * span * .5, deep = (s % 2 ? w : d) / 2 - .75;
+    const a = .8 + rand(seed + s * 57 + 11) * .7, c = Math.cos(a), q = Math.sin(a), half = span * (.1 + rand(seed + s * 57 + 12) * .14), len = .8 + rand(seed + s * 57 + 13) * 1.2;
+    m.move = [oz, ox * q, ox * c, cx + ox * deep + oz * at, 0, c, -q, y - .1, -ox, oz * q, oz * c, cz + oz * deep - ox * at];
+    m.box(-half, -.08, 0, half, .08, len, color, mat, true);
+  }
+  m.move = move;
+}
+
+/** Heap of broken floors and walls that stays where storeys have come down. */
+export function heap(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, storeys: number, seed: number, wall: number, mat: number): void {
+  const count = Math.min(18, 6 + storeys * 3), high = Math.min(2.3, .35 + storeys * .3), move = m.move;
+  for (let k = 0; k < count; k++) {
+    const r = (j: number): number => rand(seed + k * 17 + j), x = r(0) * 2 - 1, z = r(1) * 2 - 1, near = Math.max(0, 1 - (x * x + z * z) * .5);
+    const big = k % 3 === 0, a = big ? .7 + r(2) * 1.1 : .15 + r(2) * .4, b = a * (.45 + r(3) * .5), t = big ? .09 + r(4) * .05 : .08 + r(4) * .16;
+    const yaw = r(5) * 6.28, tip = (r(6) - .5) * (big ? 1.1 : 2), c = Math.cos(yaw), s = Math.sin(yaw), u = Math.cos(tip), v = Math.sin(tip);
+    m.move = [c, s * v, s * u, cx + x * w * .46, 0, u, -v, y + t + high * near * (.25 + r(7) * .75), -s, c * v, c * u, cz + z * d * .46];
+    m.box(-a, -t, -b, a, t, b, [0x8c9298, 0x72787d, wall, 0x4a5c86][Math.floor(r(8) * 4)], mat, true);
+    if (big) for (const e of [-.5, .1, .6]) m.box(a, -.015, b * e, a + .2 + r(9) * .6, .015, b * e + .03, 0x2c394b, mat, true);
+  }
+  m.move = move;
+}
+
 /** Point-in-polygon against the exact opening used to draw a slab. */
 export function slabOpening(seed:number,w:number,h:number,x:number,z:number):boolean {
   const ring=outline(seed,w,h,true,0);

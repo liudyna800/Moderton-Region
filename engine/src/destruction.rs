@@ -10,9 +10,9 @@ pub const INSET: f32 = 2.5;
 pub const FLOOR: f32 = 3.0;
 // Disabled until player-directed repairs are available.
 pub const AUTO_REPAIR: bool = false;
-const MAX_DEBRIS: usize = 1500;
+const MAX_DEBRIS: usize = 900;
 /// How many modules a floor can overhang without a wall below.
-const SPAN: u8 = 3;
+const SPAN: u8 = 1;
 
 /// Whether the building has a module here by design. Yards, cooling towers and courtyards
 /// are the gaps. The renderer receives the result, so both sides always agree.
@@ -190,25 +190,6 @@ impl World {
         self.scars.entry(i as u32).or_insert_with(|| vec![0; g.nx * g.nz * g.floors])[k] |= mask;
     }
 
-    pub(crate) fn restore_frames(&mut self) {
-        self.unstable.clear();
-        for i in 0..self.buildings.len() {
-            let b = &self.buildings[i];
-            if !b.alive || b.damage.is_none() || b.floors == 0 { continue; }
-            let (g, style, seed) = (b.grid(), self.def(b).style, b.seed);
-            let d = self.buildings[i].damage.as_mut().unwrap();
-            let mut missing = Vec::new();
-            for (k, hp) in d.hp.iter_mut().enumerate() {
-                let (x, y, z) = (k % g.nx, k / (g.nx * g.nz), k / g.nx % g.nz);
-                if *hp == 0 && shape(style, seed, g.nx, g.nz, g.floors, x, y, z) {
-                    *hp = 1;
-                    missing.push(k);
-                }
-            }
-            for k in missing { self.drop_facade(i, k, false); }
-        }
-    }
-
     fn blast_building(&mut self, i: usize, at: [f32; 3], radius: f32, power: f32) {
         let def = self.def(&self.buildings[i]).clone();
         if def.floors == 0 {
@@ -275,8 +256,22 @@ impl World {
                             widths[k] = widths[k].max(width);
                         }
                         lost += torn;
-                        // Zero is reserved for empty space in the original building plan.
-                        let hp = if loss > 400.0 { 1 } else { ((d.hp[k] as f32 - loss * 0.5) as u8).max(1) };
+                        // One is a gutted bay that carries nothing; another hit takes the bay out completely.
+                        let hp = match d.hp[k] {
+                            _ if loss > 420.0 => 0,
+                            1 => (loss <= 60.0) as u8,
+                            old => ((old as f32 - loss * 0.5) as u8).max(1),
+                        };
+                        if hp == 0 {
+                            d.hp[k] = 0;
+                            d.glass[k] = 0;
+                            scar[k] = 0;
+                            lost += 2;
+                            let inv = (6.0 * f + 2.0) / dist.max(0.5);
+                            self.throw_module(c, [v[0] * inv, v[1] * inv + 2.0, v[2] * inv], def.style, &g);
+                            self.throw_slabs(c, [v[0] * inv * 0.4, 0.0, v[2] * inv * 0.4], def.style, &g);
+                            continue;
+                        }
                         if hp == 1 && d.hp[k] > 1 {
                             lost += 1;
                             failed.push(k);
@@ -289,6 +284,9 @@ impl World {
                     }
                 }
             }
+        }
+        if d.hp.iter().any(|&h| h == 1) || lost > 0 {
+            self.unstable.insert(i as u32);
         }
         self.buildings[i].damage = Some(d);
         if scar.iter().any(|&s| s != 0) {
@@ -526,6 +524,29 @@ impl World {
         }
     }
 
+    /// Pieces of floor and wall as large as they really break.
+    fn throw_slabs(&mut self, at: [f32; 3], vel: [f32; 3], style: u8, g: &Grid) {
+        for piece in 0..3 {
+            if self.debris.len() >= MAX_DEBRIS {
+                return;
+            }
+            let r = &mut self.rng;
+            let k = r.range(0.28, 0.62);
+            self.debris.push(Debris {
+                pos: [at[0] + r.range(-1.3, 1.3), at[1] + piece as f32 - 1.0, at[2] + r.range(-1.3, 1.3)],
+                vel: [vel[0] + r.range(-1.5, 1.5), vel[1] + r.range(-1.0, 0.5), vel[2] + r.range(-1.5, 1.5)],
+                yaw: r.range(0.0, 6.28),
+                pitch: r.range(-0.3, 0.3),
+                spin: [r.range(-1.2, 1.2), r.range(-1.6, 1.6)],
+                size: [g.sx * k, r.range(0.16, 0.26), g.sz * k * r.range(0.6, 1.0)],
+                style,
+                until: self.tick + 500 + r.below(400) as u32,
+                rest: false,
+                shown: ([0.0; 3], 0),
+            });
+        }
+    }
+
     /// One settling step: modules without a load path to the ground fall and hit those below.
     /// Returns true while the structure keeps moving.
     pub fn settle_structure(&mut self, i: usize) -> bool {
@@ -539,21 +560,27 @@ impl World {
         let n = d.hp.len();
         let layer = g.nx * g.nz;
         let count = |hp: &[u8], y: usize| hp[y * layer..(y + 1) * layer].iter().filter(|&&h| h > 0).count();
+        // Bays that lost their walls and columns carry nothing, worn ones carry less.
+        let strength = |hp: &[u8], y: usize| hp[y * layer..(y + 1) * layer].iter().filter(|&&h| h > 1).map(|&h| h as f32 / 255.0).sum::<f32>();
         // A storey crushed under the weight of everything above it.
         let mut crushed = None;
         let mut above = 0;
         for y in (0..g.floors).rev() {
             let here = count(&d.hp, y);
-            if above > 0 && here * 10 < (above / (g.floors - y - 1).max(1)) * 4 {
+            if above > 0 && strength(&d.hp, y) < above as f32 / (g.floors - y - 1).max(1) as f32 * 0.3 {
                 crushed = Some(y);
             }
             above += here;
+        }
+        // What is left of a gutted building does not stand on its own.
+        if (d.hp.iter().map(|&h| h as u32).sum::<u32>() as f32) < d.whole as f32 * 0.14 {
+            crushed = Some(0);
         }
         let mut support = vec![0u8; n];
         for y in 0..g.floors {
             let mut queue = vec![];
             for k in y * layer..(y + 1) * layer {
-                if d.hp[k] > 0 {
+                if d.hp[k] > 1 {
                     let s = if y == 0 { SPAN + 1 } else { support[k - layer] };
                     let s = if s > 0 { SPAN + 1 } else { 0 };
                     support[k] = s;
@@ -610,10 +637,19 @@ impl World {
             d.glass[k] = 0;
             lost += 1;
             let c = g.center(x, y, z, y0);
-            self.throw_module(c, [0.0, -2.0, 0.0], style, &g);
+            self.throw_slabs(c, [0.0, -2.0, 0.0], style, &g);
+            if let Some(scar) = self.scars.get_mut(&(i as u32)) {
+                scar[k] = 0;
+            }
             for below in (0..y).rev().map(|yy| g.index(x, yy, z)) {
                 if d.hp[below] > 0 {
-                    d.hp[below] = d.hp[below].saturating_sub(70);
+                    d.hp[below] = d.hp[below].saturating_sub(120);
+                    if d.hp[below] == 0 {
+                        d.glass[below] = 0;
+                    }
+                    if let Some(scar) = self.scars.get_mut(&(i as u32)) {
+                        scar[below] = if d.hp[below] == 0 { 0 } else { scar[below] | 3 };
+                    }
                     break;
                 }
             }
@@ -743,17 +779,33 @@ impl World {
         const DT: f32 = 0.1;
         let tick = self.tick;
         let map = &self.map;
+        let buildings = &self.buildings;
         for d in &mut self.debris {
             if d.rest {
                 continue;
             }
+            let before = d.pos[1];
             d.vel[1] -= 9.81 * DT;
             for a in 0..3 {
                 d.pos[a] += d.vel[a] * DT;
             }
             d.yaw += d.spin[0] * DT;
             d.pitch += d.spin[1] * DT;
-            let floor = map.ground(d.pos[0], d.pos[2]) + d.size[1] * 0.5;
+            // Rubble lands on the highest floor that is still there, not on the street below.
+            let mut under = map.ground(d.pos[0], d.pos[2]);
+            let cell = map.idx((d.pos[0] / CELL).floor() as i32, (d.pos[2] / CELL).floor() as i32);
+            if let Some(b) = cell.map(|c| map.building[c]).filter(|&b| b != 0).map(|b| &buildings[b as usize - 1]) {
+                let g = b.grid();
+                let (x, z) = ((d.pos[0] - g.x0) / g.sx, (d.pos[2] - g.z0) / g.sz);
+                if let Some(hp) = b.damage.as_ref().map(|d| &d.hp).filter(|_| x >= 0.0 && z >= 0.0 && (x as usize) < g.nx && (z as usize) < g.nz) {
+                    let top = (((before - b.y + 0.4) / FLOOR).max(0.0) as usize).min(g.floors);
+                    let there = |y: usize| y < g.floors && hp[g.index(x as usize, y, z as usize)] > 0;
+                    if let Some(y) = (1..=top).rev().find(|&y| there(y) || there(y - 1)) {
+                        under = under.max(b.y + y as f32 * FLOOR);
+                    }
+                }
+            }
+            let floor = under + d.size[1] * 0.5;
             if d.pos[1] < floor {
                 d.pos[1] = floor;
                 d.vel[1] *= -0.25;

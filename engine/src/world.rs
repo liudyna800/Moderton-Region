@@ -449,7 +449,6 @@ impl World {
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let body = old.as_deref().or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
-        w.restore_frames();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
         Ok(w)

@@ -2,7 +2,7 @@ import { CELL } from './protocol';
 import { clamp, hash, rand } from './math';
 import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
-import { bowedPlate, tornPlate } from './wreck';
+import { bowedPlate, heap, tornPlate } from './wreck';
 
 
 export interface Building {
@@ -65,7 +65,11 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const front = b.style === 3 || b.style === 4;
 
   if (far) {
-    const top = y0 + floors * FLOOR;
+    // The outline follows the storeys that are still there.
+    let high = floors;
+    const count = (y: number, bit: number): number => { let n = 0; for (let k = y * layer; k < (y + 1) * layer; k++) if (b.modules[k] & bit) n++; return n; };
+    while (high > 1 && count(high - 1, 1) < count(high - 1, 129) * 0.35) high--;
+    const top = y0 + high * FLOOR;
     let ax = nx, az = nz, bx = 0, bz = 0;
     for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) if (has(x, 0, z)) {
       ax = Math.min(ax, x); az = Math.min(az, z); bx = Math.max(bx, x + 1); bz = Math.max(bz, z + 1);
@@ -155,7 +159,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
           let x = 0;
           while (x < nx) {
             const key = (j: number): number => {
-              if (up && inside?.slab(z*nx+j,y+1)) return 0;
+              if (inside?.slab(z * nx + j, up ? y + 1 : y)) return 0;
               if (!has(j, y, z) || (up ? has(j, y + 1, z) : y === 0 || has(j, y - 1, z))) return 0;
               return (up ? at(j, y + 1, z) : at(j, y - 1, z)) & 128 ? 2 : 1;
             };
@@ -175,6 +179,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
   }
 
+  if (!far && built) for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) for (let y = 0; y < floors; y++) {
+    if (!(at(x, y, z) & 128) || (y > 0 && !has(x, y - 1, z))) continue;
+    let n = 1;
+    while (at(x, y + n, z) & 128) n++;
+    heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
+  }
   if (inside && b.scars.some((s) => s > 1)) { inside.write(m, 0, floors - 1, true); m.slot = b.slot; }
   if (!built) {
     if (!far && b.floors > 0) {

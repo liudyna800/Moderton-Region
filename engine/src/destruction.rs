@@ -3,6 +3,7 @@ use crate::map::{terrain, CELL};
 use crate::rng::hash;
 use crate::types::*;
 use crate::world::World;
+use std::collections::BTreeSet;
 
 /// Gap between the wall and the edge of the lot, metres.
 pub const INSET: f32 = 0.9;
@@ -86,15 +87,15 @@ impl World {
         }
         let whole = hp.iter().map(|&h| h as u32).sum();
         let glass = vec![0; hp.len()];
-        self.buildings[i].damage = Some(Box::new(Damage { whole, hp, glass }));
+        self.buildings[i].damage = Some(Box::new(Damage { whole, hp, glass, glaze: 0 }));
     }
 
     /// Blast: walls, glass, people, vehicles, streets and terrain.
     pub fn explode(&mut self, x: f32, y: f32, z: f32, radius: f32, power: f32) {
         let radius = radius.clamp(0.5, 80.0);
         self.emit(Event::Explosion, x, y, z, radius, power, 0.0);
-        let glass = radius * 3.2;
-        let reach = (glass / CELL).ceil() as i32;
+        self.waves.push(Wave { at: [x, y, z], radius, reach: radius * (4.0 + (power / 150.0).min(4.0)), front: 0.0 });
+        let reach = (radius / CELL).ceil() as i32;
         let (cx, cz) = ((x / CELL) as i32, (z / CELL) as i32);
         let mut hit: Vec<u32> = vec![];
         for dz in -reach..=reach {
@@ -109,7 +110,7 @@ impl World {
         hit.sort_unstable();
         hit.dedup();
         for i in hit {
-            self.blast_building(i as usize, [x, y, z], radius, glass, power);
+            self.blast_building(i as usize, [x, y, z], radius, power);
         }
         // Movers are the only people outdoors.
         for k in 0..self.movers.len() {
@@ -167,7 +168,7 @@ impl World {
         }
     }
 
-    fn blast_building(&mut self, i: usize, at: [f32; 3], radius: f32, glass: f32, power: f32) {
+    fn blast_building(&mut self, i: usize, at: [f32; 3], radius: f32, power: f32) {
         let def = self.def(&self.buildings[i]).clone();
         if def.floors == 0 {
             return;
@@ -179,12 +180,12 @@ impl World {
         let d2 = near(g.x0, g.x0 + g.sx * g.nx as f32, at[0]).powi(2)
             + near(y, y + g.floors as f32 * FLOOR, at[1]).powi(2)
             + near(g.z0, g.z0 + g.sz * g.nz as f32, at[2]).powi(2);
-        if d2 > glass * glass {
+        if d2 > radius * radius {
             return;
         }
         self.open_damage(i);
         let mut d = self.buildings[i].damage.take().expect("opened");
-        let (mut lost, mut panes, mut touched) = (0u32, 0u32, false);
+        let (mut lost, mut touched) = (0u32, false);
         for fy in 0..g.floors {
             for fz in 0..g.nz {
                 for fx in 0..g.nx {
@@ -210,24 +211,11 @@ impl World {
                         }
                         d.hp[k] = hp as u8;
                     }
-                    if dist < glass {
-                        let p = 1.3 * (1.0 - dist / glass);
-                        for side in 0..4u8 {
-                            if d.glass[k] & 1 << side == 0 && self.rng.chance(p) {
-                                d.glass[k] |= 1 << side;
-                                panes += 1;
-                            }
-                        }
-                    }
                 }
             }
         }
         self.buildings[i].damage = Some(d);
-        if panes > 0 {
-            let (x, z) = self.center_of(i);
-            self.emit(Event::Glass, x, y + 3.0, z, panes as f32, i as f32, 0.0);
-        }
-        if panes > 0 || touched {
+        if touched {
             self.changed.insert(i as u32);
         }
         if lost > 0 {
@@ -237,6 +225,163 @@ impl World {
                 self.ignite(i, 30.0);
             }
         }
+    }
+
+    /// Moves every pressure front on at the speed of sound; windows break where it passes.
+    fn update_waves(&mut self) {
+        const STEP: f32 = 34.0;
+        for mut w in std::mem::take(&mut self.waves) {
+            let (from, to) = (w.front, (w.front + STEP).min(w.reach));
+            let r = (to / CELL).ceil() as i32 + 1;
+            let (cx, cz) = ((w.at[0] / CELL) as i32, (w.at[2] / CELL) as i32);
+            let mut hit = BTreeSet::new();
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if let Some(i) = self.map.idx(cx + dx, cz + dz) {
+                        if self.map.building[i] != 0 {
+                            hit.insert(self.map.building[i] - 1);
+                        }
+                    }
+                }
+            }
+            for i in hit {
+                self.blow_windows(i as usize, &w, from, to);
+            }
+            w.front = to;
+            if to < w.reach {
+                self.waves.push(w);
+            }
+        }
+    }
+
+    fn blow_windows(&mut self, i: usize, w: &Wave, from: f32, to: f32) {
+        let style = self.def(&self.buildings[i]).style;
+        let b = &self.buildings[i];
+        let (g, y, seed) = (b.grid(), b.y, b.seed);
+        let mut hits = vec![];
+        for k in 0..g.nx * g.nz * g.floors {
+            let (fx, fy, fz) = (k % g.nx, k / (g.nx * g.nz), k / g.nx % g.nz);
+            let c = g.center(fx, fy, fz, y);
+            let v = [w.at[0] - c[0], w.at[1] - c[1], w.at[2] - c[2]];
+            let dist = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if dist < from || dist >= to || !shape(style, seed, g.nx, g.nz, g.floors, fx, fy, fz) {
+                continue;
+            }
+            let left = 1.0 - dist / w.reach;
+            for (side, n) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].into_iter().enumerate() {
+                let (ox, oz) = (fx as i32 + n.0 as i32, fz as i32 + n.1 as i32);
+                let inner = ox >= 0 && oz >= 0 && ox < g.nx as i32 && oz < g.nz as i32
+                    && shape(style, seed, g.nx, g.nz, g.floors, ox as usize, fy, oz as usize);
+                if inner {
+                    continue;
+                }
+                // Walls turned away from the blast lie in its shadow.
+                let facing = (v[0] * n.0 + v[2] * n.1) / dist.max(0.1);
+                let load = left * (0.7 + 0.5 * facing) + self.rng.range(-0.12, 0.12);
+                let state = if load > 0.42 { pane::BROKEN } else if load > 0.16 { pane::CRACKED } else { continue };
+                hits.push((k, side * 2, state));
+            }
+        }
+        if hits.is_empty() {
+            return;
+        }
+        self.open_damage(i);
+        let d = self.buildings[i].damage.as_mut().expect("opened");
+        let (mut broken, mut any) = (0u32, false);
+        for (k, shift, state) in hits {
+            let old = d.glass[k] >> shift & 3;
+            if d.hp[k] == 0 || old == pane::BROKEN {
+                continue;
+            }
+            // A second blast finishes off cracked panes and tears boards away.
+            let new = if state == pane::BROKEN || old == pane::CRACKED { pane::BROKEN } else if old == pane::BOARDED { old } else { state };
+            if new != old {
+                d.glass[k] = d.glass[k] & !(3 << shift) | new << shift;
+                broken += (new == pane::BROKEN) as u32;
+                any = true;
+            }
+        }
+        if broken > 0 {
+            let (x, z) = self.center_of(i);
+            self.emit(Event::Glass, x, y + 3.0, z, broken as f32, i as f32, 0.0);
+        }
+        if any {
+            self.glazing.entry(i as u32).or_insert(0);
+            self.changed.insert(i as u32);
+        }
+    }
+
+    /// Takes builders off their shift and sends them to houses with damaged windows.
+    pub fn send_glaziers(&mut self, k: usize) {
+        let city = k as u16 + 1;
+        let tick = self.tick;
+        let open = |d: &Damage| tick >= d.glaze || d.glass.iter().any(|g| (0..4).any(|s| g >> (s * 2) & 3 == pane::BROKEN));
+        let mut sites: Vec<u32> = vec![];
+        for (&i, &until) in &self.glazing {
+            let b = &self.buildings[i as usize];
+            if b.city == city && until <= tick && b.fire <= 0.0 && !self.unstable.contains(&i) && b.damage.as_deref().is_some_and(open) {
+                sites.push(i);
+            }
+        }
+        if sites.is_empty() {
+            return;
+        }
+        let mut crew: Vec<usize> = vec![];
+        for (i, c) in self.people.iter().enumerate() {
+            if c.alive && c.city == city && c.state == State::Inside && c.act == Act::Work && c.place == c.job {
+                let builder = self.b(c.job).is_some_and(|b| self.def(b).role == Role::Producer && self.def(b).output as usize == MATERIALS);
+                if builder {
+                    crew.push(i);
+                }
+            }
+        }
+        // Half of the shift keeps the yard running.
+        crew.truncate(crew.len().div_ceil(2));
+        // Spare hands join the first sites, four to a house at most.
+        let places = sites.len() * 4;
+        for (n, i) in crew.into_iter().enumerate().take(places) {
+            let site = sites[n % sites.len()];
+            self.glazing.insert(site, tick + self.hour_ticks() * 4);
+            self.go(i, self.bh(site as usize), Act::Repair);
+        }
+    }
+
+    /// One hour of a glazier: first everything open is covered, days later new glass goes in.
+    pub fn mend_glass(&mut self, h: Handle) {
+        let Some(b) = self.b(h) else { return };
+        let (i, k) = (slot(h), b.city.wrapping_sub(1) as usize);
+        let Some(mut d) = self.buildings[i].damage.take() else { return };
+        let mut left = 24;
+        for g in d.glass.iter_mut() {
+            for s in (0..8).step_by(2) {
+                if left > 0 && *g >> s & 3 == pane::BROKEN {
+                    *g |= 3 << s;
+                    left -= 1;
+                }
+            }
+        }
+        if left < 24 {
+            d.glaze = self.tick + self.cfg.day_ticks * 2;
+        } else if self.tick >= d.glaze && k < self.cities.len() && self.pay_construction(k, 1.0) {
+            for g in d.glass.iter_mut() {
+                for s in (0..8).step_by(2) {
+                    if left > 0 && *g >> s & 3 != pane::WHOLE {
+                        *g &= !(3 << s);
+                        left -= 1;
+                    }
+                }
+            }
+        }
+        let clear = d.glass.iter().all(|&g| g == 0);
+        if clear {
+            self.glazing.remove(&(i as u32));
+        } else {
+            self.glazing.insert(i as u32, 0);
+        }
+        if !clear || d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole {
+            self.buildings[i].damage = Some(d);
+        }
+        self.changed.insert(i as u32);
     }
 
     pub fn ignite(&mut self, i: usize, seconds: f32) {
@@ -399,6 +544,9 @@ impl World {
     }
 
     pub fn update_destruction(&mut self) {
+        if !self.waves.is_empty() {
+            self.update_waves();
+        }
         if self.tick % 3 == 0 && !self.unstable.is_empty() {
             for i in self.unstable.clone() {
                 if !self.settle_structure(i as usize) {
@@ -433,10 +581,11 @@ impl World {
         let k = self.rng.below(d.hp.len());
         let mut lost = false;
         if d.hp[k] > 0 {
-            d.glass[k] = 15;
+            d.glass[k] = 0b10101010;
             d.hp[k] = d.hp[k].saturating_sub(60);
             lost = d.hp[k] == 0;
         }
+        self.glazing.entry(i as u32).or_insert(0);
         self.changed.insert(i as u32);
         if lost {
             self.unstable.insert(i as u32);
@@ -453,7 +602,7 @@ impl World {
         }
     }
 
-    /// Restores a few modules, bottom storeys first.
+    /// Rebuilds a few walls, bottom storeys first.
     pub fn repair(&mut self, k: usize, i: usize) {
         if self.cities[k].stock[MATERIALS] < 3.0 {
             return;
@@ -466,9 +615,11 @@ impl World {
         let mut fixed = 0;
         for j in 0..d.hp.len() {
             let (x, y, z) = (j % g.nx, j / (g.nx * g.nz), j / g.nx % g.nz);
-            if (d.hp[j] < 255 || d.glass[j] != 0) && shape(style, seed, g.nx, g.nz, g.floors, x, y, z) {
+            if d.hp[j] < 255 && shape(style, seed, g.nx, g.nz, g.floors, x, y, z) {
+                if d.hp[j] == 0 {
+                    d.glass[j] = 0;
+                }
                 d.hp[j] = 255;
-                d.glass[j] = 0;
                 fixed += 1;
                 if fixed == 3 {
                     break;
@@ -476,7 +627,7 @@ impl World {
             }
         }
         self.changed.insert(i as u32);
-        if fixed == 3 {
+        if fixed == 3 || d.glass.iter().any(|&g| g != 0) {
             self.buildings[i].damage = Some(d);
         }
         self.pay_construction(k, fixed as f32);

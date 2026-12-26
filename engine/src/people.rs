@@ -444,6 +444,7 @@ impl World {
             Act::Leisure => self.rng.range(1.0, 2.5),
             Act::Heal => 4.0,
             Act::Shelter => 0.5,
+            Act::Repair => 1.0,
         };
         (hours * h) as u32
     }
@@ -472,6 +473,7 @@ impl World {
         let (act, place, me_city) = (self.people[i].act, self.people[i].place, self.people[i].city);
         match act {
             Act::Work => self.pay_shift(i, place),
+            Act::Repair => self.mend_glass(place),
             Act::Eat => {
                 let role = self.b(place).map(|b| self.def(b).role);
                 if role == Some(Role::Meal) {

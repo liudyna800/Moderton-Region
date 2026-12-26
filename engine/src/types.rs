@@ -39,6 +39,24 @@ pub enum State {
     Corpse,
 }
 
+/// State of one window.
+pub mod pane {
+    pub const WHOLE: u8 = 0;
+    pub const CRACKED: u8 = 1;
+    pub const BROKEN: u8 = 2;
+    /// Covered with plywood or plastic sheet.
+    pub const BOARDED: u8 = 3;
+}
+
+/// Pressure front of an explosion on its way outwards.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Wave {
+    pub at: [f32; 3],
+    pub radius: f32,
+    pub reach: f32,
+    pub front: f32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Act {
     Home,
@@ -50,6 +68,8 @@ pub enum Act {
     Study,
     Heal,
     Shelter,
+    /// On site, boarding up or glazing windows.
+    Repair,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -125,7 +145,10 @@ pub struct Damage {
     pub whole: u32,
     pub hp: Vec<u8>,
     /// Broken window bits per side (N, E, S, W).
+    /// Two bits per side of a module, see `pane`.
     pub glass: Vec<u8>,
+    /// Tick from which boards may be swapped for new glass.
+    pub glaze: u32,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -36,6 +36,9 @@ pub struct World {
     /// Buildings whose structure is still settling.
     pub unstable: BTreeSet<u32>,
     pub burning: BTreeSet<u32>,
+    pub waves: Vec<Wave>,
+    /// Buildings with damaged windows: slot -> tick until which a crew is on its way.
+    pub glazing: BTreeMap<u32, u32>,
     /// Damaged streets waiting for repair: cell -> tick.
     pub road_repairs: BTreeMap<u32, u32>,
     pub lanes: Vec<u32>,
@@ -82,6 +85,8 @@ impl World {
             unstable: BTreeSet::new(),
             burning: BTreeSet::new(),
             road_repairs: BTreeMap::new(),
+            waves: vec![],
+            glazing: BTreeMap::new(),
             lanes: vec![0; n * n * 4],
             minted: 0.0,
             births: 0,
@@ -382,6 +387,7 @@ impl World {
         self.buildings[i].reactor = None;
         self.free_buildings.push(i as u32);
         self.unstable.remove(&(i as u32));
+        self.glazing.remove(&(i as u32));
         self.burning.remove(&(i as u32));
         for cz in b.z as i32..b.z as i32 + b.d as i32 {
             for cx in b.x as i32..b.x as i32 + b.w as i32 {
@@ -426,12 +432,12 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = b"MDRE\x01".to_vec();
+        let mut out = b"MDRE\x02".to_vec();
         out.extend(postcard::to_allocvec(self).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
-        let body = bytes.strip_prefix(b"MDRE\x01").ok_or("not a Moderton Region save or unsupported version")?;
+        let body = bytes.strip_prefix(b"MDRE\x02").ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();

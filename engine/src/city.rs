@@ -533,6 +533,9 @@ impl World {
     fn construct(&mut self, k: usize) {
         let speed = 100.0 / (self.hour_ticks() as f32 * 14.0);
         let calm = self.cities[k].alarm < self.tick;
+        if calm && !self.glazing.is_empty() {
+            self.send_glaziers(k);
+        }
         for i in self.cities[k].buildings.clone() {
             let i = i as usize;
             if self.buildings[i].progress < 1.0 {
@@ -546,7 +549,7 @@ impl World {
                     self.open_business(i);
                 }
             }
-            if calm && self.buildings[i].damage.is_some() && self.buildings[i].fire <= 0.0 && !self.unstable.contains(&(i as u32)) {
+            if calm && self.buildings[i].damage.as_ref().is_some_and(|d| d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole) && self.buildings[i].fire <= 0.0 && !self.unstable.contains(&(i as u32)) {
                 self.repair(k, i);
             }
         }

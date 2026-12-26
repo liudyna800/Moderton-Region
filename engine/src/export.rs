@@ -199,7 +199,7 @@ impl World {
                 let planned = shape(style, b.seed, g.nx, g.nz, g.floors, x, y, z);
                 let byte = match &b.damage {
                     None => planned as u8,
-                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 | d.glass[k] << 3,
+                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 ,
                     Some(_) => (planned as u8) << 7,
                 };
                 word |= (byte as u32) << (k % 4 * 8);
@@ -207,6 +207,9 @@ impl World {
                     out.push(word);
                     word = 0;
                 }
+            }
+            for k in (0..total).step_by(4) {
+                out.push(b.damage.as_ref().map_or(0, |d| (k..total.min(k + 4)).fold(0, |w, j| w | (d.glass[j] as u32) << ((j - k) * 8))));
             }
         }
     }

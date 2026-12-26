@@ -125,6 +125,8 @@ fn glass_breaks_further_than_walls_and_upper_floors_need_support() {
     let (x, z) = w.center_of(slot(h));
     let y = w.b(h).unwrap().y;
     w.explode(x + 22.0, y + 5.0, z, 8.0, 300.0);
+    w.step();
+    w.step();
     let d = w.b(h).unwrap().damage.as_ref().expect("windows broke").clone();
     assert!(d.glass.iter().any(|&g| g != 0));
     assert_eq!(d.hp.iter().map(|&h| h as u32).sum::<u32>(), d.whole, "walls are intact");
@@ -278,4 +280,31 @@ fn commands_reject_nonsense() {
     }
     run(&mut w, 100);
     audit(&w);
+}
+
+#[test]
+fn blast_wave_arrives_late_and_crews_board_then_glaze() {
+    let mut w = world(1, 1, 1200);
+    run(&mut w, 1500);
+    let count = |w: &World, state: u8| -> usize {
+        w.buildings.iter().filter(|b| b.alive).filter_map(|b| b.damage.as_ref()).flat_map(|d| d.glass.iter()).map(|g| (0..4).filter(|s| g >> (s * 2) & 3 == state).count()).sum()
+    };
+    let b = w.buildings.iter().find(|b| b.alive && b.kind == APARTMENT && b.progress >= 1.0).unwrap();
+    let (x, y, z) = (b.x as f32 * 8.0 + 8.0, b.y, b.z as f32 * 8.0 + 8.0);
+    w.explode(x, y + 45.0, z, 20.0, 500.0);
+    assert_eq!(count(&w, 2), 0, "the wave needs time");
+    run(&mut w, 1);
+    let first = count(&w, 1) + count(&w, 2);
+    run(&mut w, 5);
+    assert!(count(&w, 1) + count(&w, 2) > first && count(&w, 1) > 0 && count(&w, 2) > 0);
+    assert!(w.waves.is_empty());
+    let broken = count(&w, 2);
+    let mut boarded = 0;
+    for _ in 0..30 {
+        run(&mut w, 14_400 / 4);
+        boarded = boarded.max(count(&w, 3));
+    }
+    assert!(boarded > broken / 2, "boarded {boarded} of {broken}");
+    run(&mut w, 14_400 * 12);
+    assert_eq!(count(&w, 1) + count(&w, 2) + count(&w, 3), 0, "all glass is new");
 }

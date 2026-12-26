@@ -2,7 +2,7 @@ import { Interior } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, writeStreets } from './street';
-import { fireVents, smokeSources, writeBuilding, type Building } from './buildings';
+import { fireVents, smokeSources, writeBuilding, writeWreck, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
 import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, type Vec3 } from './math';
@@ -23,7 +23,7 @@ const SHADOW = 2048;
 interface Model { vao: WebGLVertexArrayObject; count: number }
 interface Chunk {
   x: number; z: number; lo: number; hi: number;
-  vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
+  vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number; shell: number;
   street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number } | null;
   dirty: boolean; slots: Set<number>; propsDirty: boolean;
   props: { model: Model; count: number; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
@@ -190,7 +190,7 @@ export class Renderer {
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
     this.chunks = [];
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
-      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [], street: null });
+      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, shell: 0, dirty: false, slots: new Set(), propsDirty: true, props: [], street: null });
     }
   }
 
@@ -319,6 +319,7 @@ export class Renderer {
         };
         at += 16 + Math.ceil(total / 4) * 3;
         if (old) this.releaseSlabs(old,b);
+        if (b.scars.some((s) => s > 1)) b.hurt = old ? this.clock : 0;
         this.buildings.set(slot, b);
         const c = this.chunkOf(b);
         c.slots.add(slot);
@@ -512,6 +513,12 @@ export class Renderer {
 
   private rebuild(cam: Camera): void {
     const gl = this.gl, start = performance.now();
+    for (const b of this.buildings.values()) if (b.hurt !== undefined) {
+      // Everything in the rooms is drawn only close by and once the building has come to rest.
+      const d = Math.hypot((b.x + b.w / 2) * CELL - cam.eye[0], b.y - cam.eye[1], (b.z + b.d / 2) * CELL - cam.eye[2]);
+      const light = d > (b.wreck?.light === false ? 95 : 75) || this.clock - b.hurt < 0.8 && b.hurt > 0;
+      if (b.wreck?.light !== light) { b.wreck = undefined; b.coarse = light; this.chunkOf(b).dirty = true; }
+    }
     const order = this.chunks.filter((c) => c.dirty);
     if (!order.length) return;
     const cx = cam.x / CELL / CHUNK - 0.5, cz = cam.z / CELL / CHUNK - 0.5;
@@ -527,8 +534,15 @@ export class Renderer {
         writeBuilding(m, b, true);
         b.mesh = { open: !!b.open, near, far: m.since(at) };
       }
+      for (const b of list) if (b.hurt !== undefined && !b.wreck) {
+        const at = m.count, light = b.coarse ?? true;
+        writeWreck(m, b, light);
+        b.wreck = { light, data: m.since(at) };
+      }
       m.reset();
       for (const b of list) m.append(b.mesh!.near);
+      c.shell = m.count;
+      for (const b of list) if (b.wreck) m.append(b.wreck.data);
       c.count = m.count;
       for (const b of list) m.append(b.mesh!.far);
       c.farAt = c.count; c.farCount = m.count - c.count;
@@ -754,8 +768,10 @@ export class Renderer {
         if (!c.vao || !c.count) continue;
         gl.bindVertexArray(c.vao);
         const far = dist > (p === this.programs.buildingShadow ? 260 : profile.detail);
-        gl.drawArrays(gl.TRIANGLES, far ? c.farAt : 0, far ? c.farCount : c.count);
-        this.hud.draws++; this.hud.triangles += (far ? c.farCount : c.count) / 3;
+        // Furniture inside a broken building casts no shadow of its own.
+        const count = far ? c.farCount : p === this.programs.buildingShadow ? c.shell : c.count;
+        gl.drawArrays(gl.TRIANGLES, far ? c.farAt : 0, count);
+        this.hud.draws++; this.hud.triangles += count / 3;
       }
     };
     const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {

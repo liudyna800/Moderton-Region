@@ -952,6 +952,7 @@ export class Interior {
 
   /** Persistent chunks on the first intact surface below the failed panel. */
   private fragments(m:MeshWriter,c:number,y:number,seed:number,color:number,count=8):void {
+    if (m.light) return;
     while (this.holed(c,y)) y--;
     const room=this.bounds(c), floor=this.b.y+y*FLOOR+.02;
     for(let j=0;j<count;j++){
@@ -1010,7 +1011,7 @@ export class Interior {
       if (!seen.includes(true)) continue;
       const f = this.floor(y), moves = this.scatter(f, y);
       for (const p of f.pieces) {
-        if (!seen[p.cell]) continue;
+        if (!seen[p.cell] || m.light && Math.max(p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0) < 0.6) continue;
         m.lamp = this.centre(p.cell);
         m.flags = this.wrecked(p.cell, y) ? 8 : 0;
         if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
@@ -1022,7 +1023,7 @@ export class Interior {
           m.move=m.move ? [...m.move] : [1,0,0,0,0,1,0,0,0,0,1,0];
           m.move[7]+=shift;
         }
-        if (p.mat === In.Soft) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
+        if (p.mat === In.Soft && !m.light) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
         else if (!p.item && !m.move && (m.flags & 8) !== 0) {
           // Hide white plaster end caps behind the torn outer skin.
           const [cx, cz] = m.lamp;
@@ -1033,7 +1034,7 @@ export class Interior {
         } else m.box(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat, p.y0 > b.y + y * FLOOR + 0.3);
       }
       m.move = null; m.flags = 0;
-      for (let c = 0; c < layer; c++) if (seen[c] && this.wrecked(c, y)) this.litter(m, f, c, y);
+      if (!m.light) for (let c = 0; c < layer; c++) if (seen[c] && this.wrecked(c, y)) this.litter(m, f, c, y);
       for (const t of f.tears) if (seen[t.cell]) this.tear(m, t, y);
       m.lamp = null;
       const lo = b.y + y * FLOOR, hi = lo + FLOOR;

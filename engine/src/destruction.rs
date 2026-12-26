@@ -751,23 +751,13 @@ impl World {
         let tick = self.tick;
         let map = &self.map;
         let buildings = &self.buildings;
-        for d in &mut self.debris {
-            if d.rest {
-                continue;
-            }
-            let before = d.pos[1];
-            d.vel[1] -= 9.81 * DT;
-            for a in 0..3 {
-                d.pos[a] += d.vel[a] * DT;
-            }
-            d.yaw += d.spin[0] * DT;
-            d.pitch += d.spin[1] * DT;
-            // Rubble lands on the highest floor that is still there, not on the street below.
-            let mut under = map.ground(d.pos[0], d.pos[2]);
-            let cell = map.idx((d.pos[0] / CELL).floor() as i32, (d.pos[2] / CELL).floor() as i32);
+        // Rubble lands on the highest floor that is still there, not on the street below.
+        let surface = |pos: [f32; 3], before: f32| {
+            let mut under = map.ground(pos[0], pos[2]);
+            let cell = map.idx((pos[0] / CELL).floor() as i32, (pos[2] / CELL).floor() as i32);
             if let Some(b) = cell.map(|c| map.building[c]).filter(|&b| b != 0).map(|b| &buildings[b as usize - 1]) {
                 let g = b.grid();
-                let (x, z) = ((d.pos[0] - g.x0) / g.sx, (d.pos[2] - g.z0) / g.sz);
+                let (x, z) = ((pos[0] - g.x0) / g.sx, (pos[2] - g.z0) / g.sz);
                 if let Some(hp) = b.damage.as_ref().map(|d| &d.hp).filter(|_| x >= 0.0 && z >= 0.0 && (x as usize) < g.nx && (z as usize) < g.nz) {
                     let top = (((before - b.y + 0.4) / FLOOR).max(0.0) as usize).min(g.floors);
                     let there = |y: usize| y < g.floors && hp[g.index(x as usize, y, z as usize)] > 0;
@@ -776,6 +766,25 @@ impl World {
                     }
                 }
             }
+            under
+        };
+        for (k, d) in self.debris.iter_mut().enumerate() {
+            if d.rest {
+                // The floor under a piece may have come down since it landed.
+                if (tick + k as u32) % 3 != 0 || d.pos[1] - d.size[1] * 0.5 - surface(d.pos, d.pos[1]) < 0.15 {
+                    continue;
+                }
+                d.rest = false;
+                d.vel = [0.0; 3];
+            }
+            let before = d.pos[1];
+            d.vel[1] -= 9.81 * DT;
+            for a in 0..3 {
+                d.pos[a] += d.vel[a] * DT;
+            }
+            d.yaw += d.spin[0] * DT;
+            d.pitch += d.spin[1] * DT;
+            let under = surface(d.pos, before);
             let floor = under + d.size[1] * 0.5;
             if d.pos[1] < floor {
                 d.pos[1] = floor;

@@ -10,6 +10,8 @@ export class MeshWriter {
   private u8 = new Uint8Array(this.buffer);
   private u32 = new Uint32Array(this.buffer);
   count = 0;
+  /** Without loose bits and reinforcement, for what is far away or still coming down. */
+  light = false;
   slot = 0;
   flags = 0;
   /** What is behind a window: floor, paint, curtains, width of the wall and furniture, 16 bits. */

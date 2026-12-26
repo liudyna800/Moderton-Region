@@ -1,3 +1,5 @@
+import { atlas } from './atlas';
+import { decorate } from './icons';
 /** Moderton Region: the god game on top of Moderton Engine. */
 import { EventKind, ModertonEngine, Shot, Subject, type CameraMode, type GameEvent, type Hit, type Quality } from './index';
 import { Terrain } from './engine';
@@ -78,11 +80,15 @@ function choose(id: string): void {
 function group(id: string): void {
   const tray = $('#tray'), open = tray.dataset.group === id && !tray.hidden;
   choose('');
+  $('#modes').hidden=true;
+  $('#views').setAttribute('aria-pressed','false');
+  $('#hand').setAttribute('aria-pressed', String(!id || open));
   tray.hidden = open || !id; tray.dataset.group = id;
   for (const b of all('[data-group]:not(#tray)')) b.setAttribute('aria-pressed', String(!tray.hidden && b.dataset.group === id));
   if (tray.hidden) return;
   $('#card').hidden = true;
   $('#tools').innerHTML = GROUPS[id].map((k) => `<button data-tool="${k}" aria-pressed="false">${TOOLS[k].name}</button>`).join('');
+  all('#tools button').forEach(decorate);
   for (const b of all('#tools button')) b.onclick = () => choose(tool === b.dataset.tool ? '' : b.dataset.tool!);
 }
 
@@ -127,11 +133,7 @@ async function state(id: number): Promise<void> {
   card(c.name, [['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
     others.slice(0, 8).map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
 }
-async function countries(): Promise<void> {
-  const w = await engine.describe(Subject.World), list = await Promise.all(w.countries.map((k: number) => engine.describe(Subject.Country, k))) as any[];
-  group('');
-  card('Страны', [['Всего жителей', num(w.population)], ['Зданий', num(w.buildings)], ['Компаний', num(w.companies)]], [...list.map((c) => ({ label: c.name, run: () => state(c.id) })), { label: engine.renderer.politics ? 'Скрыть границы' : 'Показать границы', run: () => { engine.renderer.politics = engine.renderer.politics ? 0 : 1; void countries(); } }]);
-}
+const map = atlas(engine, look, town, state);
 
 // ---- camera -------------------------------------------------------------------------------------
 
@@ -183,7 +185,7 @@ async function ready(): Promise<void> {
   $('#note').hidden = true; $('#menu').hidden = true;
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
   if (c) { engine.camera.x = c.x; engine.camera.z = c.z; }
-  speed(1); mark();
+  map.reset(); group(''); $('#card').hidden=true; speed(1); mark();
 }
 async function open(): Promise<void> {
   const data = await store('readonly', (s) => s.get('main')).catch(() => null);
@@ -197,6 +199,7 @@ const speed = (v: number): void => { engine.speed = v; for (const b of all('[dat
 // ---- wiring -------------------------------------------------------------------------------------
 
 async function news(e: GameEvent): Promise<void> {
+  if ([EventKind.CityFounded, EventKind.CityCaptured, EventKind.CountryFell].includes(e.kind)) void map.refresh();
   const name = async (what: Subject, id: number): Promise<string> => (await engine.describe(what, id))?.name ?? '';
   if (e.kind === EventKind.WarDeclared) say(`Война: ${await name(Subject.Country, e.a)} и ${await name(Subject.Country, e.b)}`);
   else if (e.kind === EventKind.Peace) say(`Мир: ${await name(Subject.Country, e.a)} и ${await name(Subject.Country, e.b)}`);
@@ -210,6 +213,10 @@ engine.controls.onTap = async (u, v) => {
   if (!h) return;
   if (TOOLS[tool]) return void TOOLS[tool].use(h);
   if (engine.controlling) return;
+  if (engine.renderer.politics) {
+    const cell = await engine.describe(Subject.Cell, h.cell);
+    if (cell?.city >= 0) return town(cell.city);
+  }
   const id = await engine.citizenNear(h.x, h.z, engine.camera.mode === 'pixel' ? 3 : 2.5);
   if (id) return citizen(id);
   const cell = await engine.describe(Subject.Cell, h.cell);
@@ -217,11 +224,20 @@ engine.controls.onTap = async (u, v) => {
   if (cell?.city >= 0) return town(cell.city);
   $('#card').hidden = true;
 };
-for (const b of all('[data-mode]')) b.onclick = () => void mode(b.dataset.mode as CameraMode);
+for (const b of all('[data-mode]')) b.onclick = () => { group(''); void mode(b.dataset.mode as CameraMode); };
 for (const b of all('[data-speed]')) b.onclick = () => speed(Number(b.dataset.speed));
 for (const b of all('[data-group]')) b.onclick = () => group(b.dataset.group!);
 $('#body').onclick = async () => { await engine.control(!engine.controlling); mark(); };
-$('#states').onclick = () => void countries();
+all('#groups button, #modes button, #layer, #open').forEach(decorate);
+$('#states').onclick = () => { group(''); $('#card').hidden=true; map.open(); };
+$('#views').onclick = () => {
+  const open = $('#modes').hidden;
+  group(''); $('#card').hidden=true; $('#modes').hidden=!open;
+  $('#views').setAttribute('aria-pressed',String(open));
+  $('#hand').setAttribute('aria-pressed',String(!open));
+};
+$('#hand').onclick = () => { group(''); $('#card').hidden=true; $('#note').hidden=true; };
+
 $('#close').onclick = () => { $('#card').hidden = true; };
 $('#open').onclick = () => { $('#menu').hidden = false; $('#back').hidden = !engine.status.tick; };
 $('#back').onclick = () => { $('#menu').hidden = true; };

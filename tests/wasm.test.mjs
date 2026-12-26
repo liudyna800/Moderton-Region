@@ -81,3 +81,11 @@ test('every building type keeps its original footprint on every floor after hits
   }
   assert.equal(seen.size, 22); // The park has no floors.
 });
+
+test('political map uses the city recorded for each terrain cell', async () => {
+  const sim = await Simulation.create(wasm, { ...options, size: 256, countries: 3, cities: 2 });
+  const ids = sim.describe(7, 0);
+  assert.equal(ids.length, 256 ** 2);
+  assert.ok(new Set(ids).size >= 3);
+  for (let i = 0; i < ids.length; i += 37) assert.equal(ids[i] - 1, sim.describe(6, i).city);
+});

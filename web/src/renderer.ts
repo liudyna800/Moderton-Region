@@ -42,6 +42,13 @@ export class Renderer {
   /** Lets the renderer lower `quality` when a smaller resolution is not enough. */
   adaptive = true;
   politics = 0;
+  private territory!: WebGLTexture;
+  setTerritories(grid: Uint16Array): void {
+    const gl = this.gl;
+    this.bind(7, this.territory);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.size, this.size, gl.RED_INTEGER, gl.UNSIGNED_SHORT, grid);
+  }
+
   /** People are drawn slightly larger in the pixel view, or they would be lost between the houses. */
   private big = 1;
   readonly occupants = new Occupants();
@@ -174,7 +181,7 @@ export class Renderer {
   reset(size: number): void {
     const gl = this.gl;
     for (const c of this.chunks) this.freeChunk(c);
-    for (const t of [this.cellTex, this.heightTex, this.flagTex]) if (t) gl.deleteTexture(t);
+    for (const t of [this.cellTex, this.heightTex, this.flagTex, this.territory]) if (t) gl.deleteTexture(t);
     this.size = size;
     this.per = Math.ceil(size / CHUNK);
     this.heights = new Float32Array((size + 1) * (size + 1));
@@ -185,6 +192,7 @@ export class Renderer {
     this.rooms.clear();
     this.smokers.clear();
     this.falling.length=0;
+    this.territory = texture(gl, gl.R16UI, size, size, gl.NEAREST);
     this.cellTex = texture(gl, gl.RGBA8UI, size, size, gl.NEAREST);
     this.heightTex = texture(gl, gl.R32F, size + 1, size + 1, gl.NEAREST);
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
@@ -744,7 +752,7 @@ export class Renderer {
 
   private render3d(cam: Camera, hide: number, target: WebGLFramebuffer | null, width: number, height: number): void {
     const gl = this.gl, profile = PROFILE[this.quality], sun = this.sun();
-    this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex);
+    this.bind(7, this.territory); this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex);
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     // One shadow map fitted to what matters: the street in first person, the district from above.
@@ -828,7 +836,7 @@ export class Renderer {
     this.looseObjects(this.programs.prop, cam.vp);
     props(seen, common(this.programs.prop), cam.vp, iso ? profile.trees * 1.7 : profile.trees, 60);
     const street = common(this.programs.street).m('u_vp', cam.vp).f('u_politics', this.politics);
-    this.bindWorld(street);
+    this.bindWorld(street); street.i('u_city', 7);
     gl.uniform3fv(street.loc('u_country'), this.countries);
     for (const { c, dist } of seen) if (c.street && dist < 300) {
       gl.bindVertexArray(c.street.vao);
@@ -836,7 +844,7 @@ export class Renderer {
       this.hud.draws++; this.hud.triangles += c.street.count / 3;
     }
     const terrain = common(this.programs.terrain).m('u_vp', cam.vp).f('u_politics', this.politics);
-    this.bindWorld(terrain);
+    this.bindWorld(terrain); terrain.i('u_city', 7);
     gl.uniform3fv(terrain.loc('u_country'), this.countries);
     for (const { c, dist } of seen) {
       const g = this.grids[dist < 500 ? 0 : dist < 1300 ? 1 : 2];

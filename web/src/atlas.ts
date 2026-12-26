@@ -1,0 +1,117 @@
+import { ModertonEngine, Subject } from './engine';
+import { CELL } from './protocol';
+
+type Town = { id:number; name:string; people:number; country:number; x:number; z:number };
+type Country = { id:number; name:string; capital:number };
+
+export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, town:(id:number)=>void, state:(id:number)=>void) {
+  const el = (id:string) => document.getElementById(id)!;
+  const panel=el('atlas'), layer=el('layer'), canvas=el('geo') as HTMLCanvasElement, r=engine.renderer;
+  let serial=0;
+  // City blocks can grow between founding and capture events.
+  window.setInterval(() => {
+    if (!document.hidden && enabled() && panel.hidden && engine.speed) void refresh();
+  }, 8000);
+  const enabled = () => r.politics > 0;
+  const close = () => { panel.hidden=true; };
+  const visit = (x:number,z:number) => { close(); look(x,z); };
+  function toggle(on:boolean) {
+    r.politics=Number(on);
+    layer.setAttribute('aria-pressed',String(on));
+    el('show').textContent=on?'Скрыть границы в мире':'Показать границы в мире';
+    if(on) void refresh();
+  }
+  async function refresh() {
+    const token=++serial, n=r.size;
+    if(!n || (panel.hidden && !enabled())) return;
+    const grid=new Uint16Array(await engine.describe(Subject.Territories));
+    if(token!==serial || grid.length!==n*n || n!==r.size) return;
+    r.setTerritories(grid);
+    if(panel.hidden) return;
+    const w=await engine.describe(Subject.World);
+    const [cities,countries]:[Town[],Country[]]=await Promise.all([
+      Promise.all(w.cities.map((i:number)=>engine.describe(Subject.City,i))),
+      Promise.all(w.countries.map((i:number)=>engine.describe(Subject.Country,i)))
+    ]);
+    if(token!==serial || panel.hidden) return;
+    const byId=new Map(cities.map(c=>[c.id+1,c]));
+    const hue=(id:number)=>Math.round((id*222.492+354)%360);
+    const places=el('places'), scroll=places.scrollTop;
+    places.replaceChildren();
+    function row(text:string,fn:()=>void, color?:string) {
+      const b=document.createElement('button');
+      b.textContent=text; b.onclick=fn;
+      if(color) b.style.color=color;
+      places.append(b);
+    }
+    for(const c of countries) {
+      row('◆  '+c.name,()=>{ close(); void state(c.id); },'hsl('+hue(c.id)+' 94% 77%)');
+      for(const t of cities.filter(t=>t.country===c.id)) row((c.capital===t.id?'★ ':'• ')+t.name+' · '+t.people.toLocaleString('ru'),()=>{
+        visit(t.x,t.z); void town(t.id);
+      });
+    }
+    if(!cities.length) places.textContent='Городов пока нет';
+    const stats=document.createElement('p');
+    stats.textContent='Жителей '+w.population.toLocaleString('ru')+' · Зданий '+w.buildings+' · Компаний '+w.companies;
+    places.append(stats);
+    places.scrollTop=scroll;
+    const scale=Math.max(1,Math.ceil(1152/n));
+    canvas.width=canvas.height=n*scale;
+    const ctx=canvas.getContext('2d')!;
+    ctx.scale(scale,scale);
+    const edges=[new Path2D(),new Path2D()], inset=new Path2D();
+    for(let i=0;i<grid.length;i++) {
+      const x=i%n,z=Math.floor(i/n), c=byId.get(grid[i]), v=r.cells[i];
+      ctx.fillStyle=c?'hsl('+hue(c.country)+' 53% '+(44+7*(c.id%3))+'%)':
+        (v&255)<=1?'#164460':(v&255)===4?'#285451':'#386862';
+      ctx.fillRect(x,z,1,1);
+      if(!c) continue;
+      if(v&0x5000) {ctx.fillStyle='#ffffff38';ctx.fillRect(x,z,1,1);}
+      const edge=(j:number,a:number,b:number,u:number,v:number)=>{
+        if(grid[j]===grid[i]) return;
+        const same=byId.get(grid[j])?.country===c.country;
+        if(same && j<i) return;
+        // An isolated city shares its whole perimeter with the country.
+        // Offset its municipal line towards the occupied cell.
+        if(!same) {
+          const dx=a===u?(x+.5-a)*1.25:0, dz=b===v?(z+.5-b)*1.25:0;
+          inset.moveTo(a+dx,b+dz);inset.lineTo(u+dx,v+dz);
+        }
+        const path=edges[Number(!same)];
+        path.moveTo(a,b);path.lineTo(u,v);
+      };
+      edge(x?i-1:-1,x,z,x,z+1);edge(x<n-1?i+1:-1,x+1,z,x+1,z+1);
+      edge(i-n,x,z,x+1,z);edge(i+n,x,z+1,x+1,z+1);
+    }
+    ctx.lineWidth=n*.004;ctx.strokeStyle='#92ffff';ctx.stroke(edges[0]);
+    ctx.strokeStyle='#132738';ctx.lineWidth=n*.009;ctx.stroke(edges[1]);
+    ctx.strokeStyle='#ffdb85';ctx.lineWidth=n*.004;ctx.stroke(edges[1]);
+    ctx.strokeStyle='#92ffff';ctx.lineWidth=n*.003;
+    ctx.stroke(inset);
+    const font=n*.032;
+    ctx.font='bold '+font+'px sans-serif';ctx.textAlign='center';ctx.lineWidth=font*.24;
+    ctx.strokeStyle='#0d2036';ctx.fillStyle='white';
+    const labels:number[][]=[];
+    for(const c of cities.sort((a,b)=>b.people-a.people)) {
+      const x=c.x/CELL,z=c.z/CELL;
+      ctx.beginPath();ctx.arc(x,z,font*.36,0,Math.PI*2);ctx.stroke();ctx.fill();
+      const half=ctx.measureText(c.name).width/2, u=Math.max(half+1,Math.min(n-half-1,x));
+      for(const y of [z-font*.7,z+font*1.55]) {
+        if(y<font||y>n||labels.some(([a,b,h])=>Math.abs(a-u)<half+h+1 && Math.abs(b-y)<font*1.3)) continue;
+        ctx.strokeText(c.name,u,y);ctx.fillText(c.name,u,y);labels.push([u,y,half]);break;
+      }
+    }
+    canvas.onclick=e=>{
+      const box=canvas.getBoundingClientRect(), x=(e.clientX-box.left)*n/box.width,z=(e.clientY-box.top)*n/box.height;
+      visit(x*CELL,z*CELL);
+      const c=byId.get(grid[Math.floor(z)*n+Math.floor(x)]);
+      if(c) void town(c.id);
+    };
+  }
+  layer.onclick=()=>toggle(!enabled());
+  el('dismiss').onclick=close;
+  el('show').onclick=()=>{toggle(!enabled());close();};
+  panel.onclick=e=>{if(e.target===panel) close();};
+  window.addEventListener('keydown',e=>{if(e.key==='Escape') close();});
+  return { refresh, open:()=>{panel.hidden=false;toggle(true);}, reset:()=>{serial++;close();toggle(false);} };
+}

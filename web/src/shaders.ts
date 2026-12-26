@@ -55,7 +55,7 @@ void main(){vec2 g=u_origin+a_grid.xy;ivec2 i=ivec2(g);
 
 export const TERRAIN_FS = `
 in vec3 v_p;in vec3 v_n;out vec4 o;
-uniform float u_politics;uniform vec3 u_country[64];
+uniform highp usampler2D u_city;uniform float u_politics;uniform vec3 u_country[64];
 ${WORLD}${NOISE}${LIGHT}
 uvec4 cell(ivec2 c){return texelFetch(u_cells,clamp(c,ivec2(0),ivec2(int(u_n)-1)),0);}
 vec3 kindCol(uint k,vec2 w,float big){
@@ -124,7 +124,23 @@ void main(){
    if(lampAt(c+o,l)){l-=w;glow+=alb*vec3(1.,.74,.42)*2.3*u_night/(1.+dot(l,l)*.07)*smoothstep(15.,9.,length(l));}}
  }else if((f&64u)!=0u&&k!=10u&&k!=8u){vec2 q=abs(w-(vec2(c)+.5)*${CELL}.);alb=mix(alb,vec3(.33,.32,.29)*(.9+.2*ns(w*3.)),.18);}
  if(d.a>8u){float r=float(d.a)/255.;alb=mix(alb,vec3(.30,.33,.10),r*.6);glow+=vec3(.05,.16,.02)*r*u_night;}
- if(u_politics>0.&&d.b>0u){alb=mix(alb,u_country[int(d.b-1u)%64],u_politics*.55);}
+ vec2 px=max(fwidth(w),vec2(.03));
+ if(u_politics>0.&&d.b>0u){
+  uint town=texelFetch(u_city,c,0).r;
+  vec2 q=w-vec2(c)*${CELL}.;
+  float outer=0.,inner=0.;
+  for(int i=0;i<4;i++){
+   ivec2 t=c+(i==0?ivec2(-1,0):i==1?ivec2(1,0):i==2?ivec2(0,-1):ivec2(0,1));
+   float dist=i==0?q.x:i==1?${CELL}.-q.x:i==2?q.y:${CELL}.-q.y;
+   float unit=i<2?px.x:px.y;
+   if(any(lessThan(t,ivec2(0)))||any(greaterThanEqual(t,ivec2(int(u_n))))||cell(t).b!=d.b)
+    outer=max(outer,1.-smoothstep(.6,1.1,dist/min(3.,.65+unit*2.)));
+   else if(texelFetch(u_city,t,0).r!=town)
+    inner=max(inner,1.-smoothstep(.3,1.,dist/min(2.,.3+unit)));
+  }
+  alb=mix(alb,u_country[int(d.b-1u)%64],.34+.07*float(town%3u));
+  glow+=vec3(.15,.68,.87)*inner+vec3(.85,.48,.08)*outer;
+ }
  float wet=smoothstep(.55,-.1,v_p.y);alb*=1.-wet*.45;
  o=vec4(finish(lit(alb,v_p,n,1.)+glow,v_p),1.);}`;
 

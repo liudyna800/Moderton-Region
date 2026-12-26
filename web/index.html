@@ -31,18 +31,13 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 #knob{position:absolute;left:36px;top:36px;width:50px;height:50px;border-radius:50%;background:#ffffffb8;pointer-events:none}
 #lift{right:max(18px,env(safe-area-inset-right));gap:10px;flex-direction:column}#lift button{width:56px;height:56px;border-radius:50%;background:var(--p);border:1px solid var(--l);font-size:20px;touch-action:none}
 @media (pointer:coarse){[data-view=free] #stick,[data-view=walk] #stick{display:block}[data-view=free] #lift{display:flex}}
-[data-view=walk] #groups,[data-view=watch] #groups{display:none}
-#menu{position:fixed;inset:0;display:grid;place-content:center;gap:10px;background:#0d141ad9;z-index:3;padding:20px}
-#menu h2{font-size:30px;margin:0;text-align:center}#menu p{margin:0 0 8px;text-align:center;color:var(--y)}#menu>button{min-width:min(300px,86vw);background:var(--p)}#menu #fresh{background:var(--y);color:#1a1a12}
-#menu label{display:flex;justify-content:space-between;align-items:center;gap:12px}
-@media (max-width:700px){button,select{padding:8px 9px}#panel{gap:6px}#card{top:auto;bottom:calc(178px + env(safe-area-inset-bottom));left:10px;right:10px;width:auto;max-height:42vh}#panel .set{font-size:13px}#body{bottom:calc(124px + env(safe-area-inset-bottom))}#stick,#lift{bottom:calc(178px + env(safe-area-inset-bottom))}}
-@media (max-height:480px){#card{max-height:calc(100vh - 130px);top:60px;bottom:auto;left:auto;width:290px;right:10px}#panel .set button{min-height:40px}#stick,#lift{bottom:70px}}
 </style>
+<link rel="stylesheet" href="./src/hud.css">
 </head>
 <body>
 <canvas id="view" tabindex="0" aria-label="Мир Moderton Region"></canvas>
 <header><div><h1>Moderton Region <small>Альфа %REGION_VERSION%</small></h1><div id="stat"></div></div>
-<div class="set"><button data-speed="0" aria-pressed="false" aria-label="Пауза">❚❚</button><button data-speed="1" aria-pressed="true">×1</button><button data-speed="5" aria-pressed="false">×5</button><button data-speed="50" aria-pressed="false">×50</button><button id="open">Меню</button></div></header>
+<div class="set"><button data-speed="0" aria-pressed="false" aria-label="Пауза">❚❚</button><button data-speed="1" aria-pressed="true">×1</button><button data-speed="5" aria-pressed="false">×5</button><button data-speed="50" aria-pressed="false">×50</button><button id="open" aria-label="Меню"></button></div></header>
 <div id="note" role="status" hidden></div>
 <section id="card" hidden><button id="close" aria-label="Закрыть">×</button><h2 id="title"></h2><dl id="rows"></dl><div id="actions"></div></section>
 <button id="body" hidden>Управлять самому</button>
@@ -50,10 +45,13 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 <div id="lift"><button id="rise" aria-label="Выше">▲</button><button id="sink" aria-label="Ниже">▼</button></div>
 <div id="panel">
 <div id="tray" hidden><select id="kind" aria-label="Здание" hidden></select><div class="set" id="tools"></div></div>
-<div class="set" id="groups" role="group" aria-label="Инструменты"><button data-group="found" aria-pressed="false">Создать</button><button data-group="land" aria-pressed="false">Земля</button><button data-group="harm" aria-pressed="false">Удары</button><button id="states">Страны</button></div>
-<div class="set" role="group" aria-label="Камера"><button data-mode="pixel" aria-pressed="false">Пиксели</button><button data-mode="iso" aria-pressed="true">2.5D</button><button data-mode="free" aria-pressed="false">3D</button><button data-mode="person" aria-pressed="false">Житель</button></div>
-</div>
-<div id="menu"><h2>Moderton Region</h2><p>Альфа %REGION_VERSION%</p><button id="back" hidden>Продолжить игру</button><button id="fresh">Новый мир</button><label>Стран в новом мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label><button id="load">Загрузить сохранённый мир</button><button id="save">Сохранить мир</button></div>
+<div class="set" id="groups" aria-label="Инструменты">
+<button id="hand">Обзор</button><button data-group="found">Стройка</button><button data-group="land">Земля</button><button data-group="harm">Удары</button>
+<button id="states">Карта</button><button id="views">Камера</button></div></div>
+<div class="set" id="modes" hidden><button data-mode="pixel">Пиксели</button><button data-mode="iso">2.5D</button><button data-mode="free">3D</button><button data-mode="person">Житель</button></div>
+<button id="layer" aria-pressed="false" aria-label="Границы стран и городов" title="Границы стран и городов"></button>
+<section id="atlas" hidden><div id="sheet"><div id="map"><canvas id="geo"></canvas></div><aside><button id="dismiss" aria-label="Закрыть карту">×</button><h2>Страны и города</h2><div id="key">━ Страна　<span style="color:#92ffff">━ Город</span></div><div id="places"></div><button id="show">Границы в мире</button></aside></div></section>
+<div id="menu"><article><div id="sky"></div><h2>Moderton <em>Region</em></h2><p>Альфа %REGION_VERSION%</p><button id="back" hidden>Продолжить игру</button><button id="fresh">Новый мир</button><label>Стран в новом мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label><button id="load">Загрузить сохранённый мир</button><button id="save">Сохранить мир</button></article></div>
 <script type="module" src="./src/game.ts"></script>
 </body>
 </html>

@@ -246,7 +246,7 @@ impl World {
         self.p(h).map_or(String::new(), |c| names::person(c.seed, c.family, c.male))
     }
 
-    /// JSON description: 0 world, 1 citizen, 2 building, 3 city, 4 country, 5 company, 6 terrain cell.
+    /// JSON description: 0 world, 1 citizen, 2 building, 3 city, 4 country, 5 company, 6 terrain cell, 7 city ownership grid (one-based, zero for unclaimed land).
     pub fn describe(&self, what: u32, id: u32) -> String {
         let mut s = String::new();
         let k = id as usize;
@@ -396,6 +396,7 @@ impl World {
                 ),
                 None => write!(s, "null"),
             },
+            7 => write!(s, "{:?}", self.map.city),
             6 => match self.map.kind.get(k) {
                 Some(kind) => write!(
                     s,

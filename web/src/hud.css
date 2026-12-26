@@ -1,0 +1,74 @@
+:root{--p:#11243af7;--y:#ffcf69;--mint:#6aefc3;--l:#88b2d543;--base:max(10px,env(safe-area-inset-bottom));font-family:system-ui,sans-serif}
+button{font-weight:650;transition:background .12s,color .12s}
+button:active{transform:translateY(1px)}
+svg{width:23px;height:23px;display:block;margin:auto;color:var(--mint)}
+.set,header>div:first-child,#card,#layer,#sheet,#menu article,#note{background:var(--p);border:1px solid var(--l);box-shadow:inset 0 2px #ffffff12,0 3px #071526,0 8px 22px #061c323f;border-radius:16px}
+.set{padding:4px;gap:3px}
+.set button+button{border:0}
+.set button{border-radius:11px}
+button[aria-pressed=true],#fresh,#show{color:#102236;background:var(--y);box-shadow:inset 0 -3px #ab672550}
+button[aria-pressed=true] svg{color:inherit}
+header>div:first-child{padding:6px 14px;text-shadow:none}
+header .set button{padding:4px;min-width:44px}
+h1{letter-spacing:-.4px}h1 small{margin-left:6px;letter-spacing:0}
+#stat{color:#cbdfed;font-size:12px}
+#groups button,#tools button,#modes button{font-size:12px;width:78px;min-height:56px;padding:4px 1px}
+#groups svg,#tools svg,#modes svg{margin-bottom:4px}
+[data-group=harm] svg,[data-tool=remove] svg,#tools:has([data-tool=fire]) svg{color:#ff8e76}
+#groups #states svg{color:#8dcaff}
+#groups #views[aria-pressed=false] svg{color:#bfafff}
+#tray{align-items:center}
+#kind{max-width:90vw}
+#modes{position:fixed;bottom:calc(76px + var(--base));left:50%;transform:translateX(-50%)}
+#layer{position:fixed;right:max(12px,env(safe-area-inset-right));top:76px;width:48px;padding:10px}
+#layer[aria-pressed=true]{background:var(--y)}
+#card{z-index:1;max-height:calc(100dvh - 161px);padding:16px}
+#body{bottom:calc(80px + var(--base))}
+#stick,#lift{bottom:calc(80px + var(--base))}
+[data-view=walk] [data-group],[data-view=watch] [data-group]{display:none}
+body:has(#tray:not([hidden])) :is(#stick,#lift){bottom:calc(155px + var(--base))}
+#note{top:74px;width:max-content}
+#menu,#atlas{position:fixed;inset:0;z-index:3;display:flex;padding:14px;overflow:auto;background:#061527c9;backdrop-filter:blur(6px)}
+#menu{background:radial-gradient(ellipse at 48% 20%,#25526b85,transparent 70%),linear-gradient(30deg,#79bbd409 12%,transparent 12.5%,transparent 87%,#79bbd409 87.5%) 0 0/64px 38px,#081b2ef7}
+#menu article{margin:auto;width:min(360px,100%);padding:20px;display:grid;gap:9px;text-align:center;overflow:hidden}
+#sky{height:115px;margin:-20px -20px 4px;background:url(./sky.svg) center bottom/cover}
+#menu h2{font-size:30px;letter-spacing:-1.4px;margin:0}
+em{color:var(--mint);font-style:normal}
+#menu p{margin:-7px 0 6px;color:#abc6db;font-size:12px;letter-spacing:2px;text-transform:uppercase}
+#menu label{display:flex;align-items:center;justify-content:space-between;color:#b6cede}
+#menu select,#menu article button:not(#fresh),#actions button{background:#203a54}
+#menu button:hover,#actions button:hover,#places button:hover{filter:brightness(1.2)}
+#sheet{margin:auto;display:flex;width:min(96vw,calc(90dvh + 245px));overflow:hidden}
+#map{flex:1;min-width:0;background:#164460}
+#geo{display:block;width:100%;cursor:crosshair}
+aside{position:relative;padding:15px;width:245px;display:flex;flex-direction:column;gap:8px}
+aside h2{margin:0;font-size:16px}
+#dismiss{position:absolute;right:0;top:0;font-size:22px;width:44px}
+#key{color:#ffdb85;font-size:12px}
+#places{overflow:auto;flex:1;height:0}
+#places button{display:block;width:100%;text-align:left;padding:6px 10px;border-radius:9px;font-size:13px}
+#places button[style]{background:#ffffff0d;font-size:15px}
+#show{border-radius:10px;font-size:13px}
+@media(max-width:610px){
+ #sheet{flex-direction:column;width:min(94vw,55dvh)}
+ #map{flex:auto}aside{width:100%;height:36dvh;min-height:200px;padding:10px 14px;gap:4px}
+ #groups button{width:calc((100vw - 48px)/6);font-size:clamp(10px,3vw,12px)}
+ #tools button{width:min(17.7vw,78px);font-size:11px}
+ #modes button{width:min(22vw,78px)}
+ #panel{gap:6px}#tray{flex-direction:column}
+ header{flex-direction:column;gap:6px}
+ #layer{top:8px}
+ #card{top:130px;max-height:calc(100dvh - 222px)}
+ #note{top:128px}
+}
+@media(max-height:500px){
+ #sky{display:none}#menu article{padding:12px;gap:4px}
+ #menu h2{font-size:23px}
+ #menu p{margin:0}
+ #menu{padding:6px}
+ #groups button,#tools button,#modes button{min-height:46px;width:min(14vw,68px);font-size:11px}
+ #panel svg,#modes svg{width:20px;height:20px;margin-bottom:1px}
+ #kind{max-width:150px}
+ #card{top:65px;max-height:calc(100dvh - 140px)}
+ #note{top:68px;font-size:12px;padding:6px 10px}
+}

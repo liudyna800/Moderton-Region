@@ -2,7 +2,7 @@ import type { Building } from './buildings';
 import type { MeshWriter } from './mesh';
 import { clamp, hash, rand } from './math';
 import { CELL } from './protocol';
-import { bowedPlate, deflection, slabOpening, tornPlate, toss, type Box, type Move } from './wreck';
+import { bowedPlate, brokenSlab, deflection, slabOpening, tornPlate, toss, type Box, type Move } from './wreck';
 
 /*
  * Interiors are a pure function of the building: kind, seed and planned modules. Nothing is stored,
@@ -256,14 +256,19 @@ export class Interior {
           const index=(level+1)*this.layer+j;
           const roof=!this.planned(j,level+1);
           const stress=1-strength+(roof ? .09 : 0);
-          if (this.scar(j,level+1)&128) spans[index]=2;
-          else if (stress>.64) spans[index]=2;
-          else if (stress>.32) spans[index]=1;
+          // Floors sag here; whole bays that give way are taken out by the core.
+          if (stress>.45) spans[index]=1;
         }
       }
     }
+    if ((this.present(c,y) || this.present(c,y-1)) && this.edges(c,y).includes(true)) return 3;
     return this.spans[y*this.layer+c];
   }
+  /** Sides on which the floor of level `y` has broken away from this module. */
+  private edges(c: number, y: number): boolean[] {
+    return [0,1,2,3].map((s) => { const n=this.next(c,s); return (this.planned(n,y) || this.planned(n,y-1)) && !this.present(n,y) && !this.present(n,y-1); });
+  }
+  private lost(c: number, y: number, side: number): boolean { const n=this.next(c,side); return this.planned(n,y) && !this.present(n,y); }
   private holed(c:number,y:number):boolean { return this.slab(c,y)===2; }
 
   // Both rooms must agree about a shared partition.
@@ -276,13 +281,14 @@ export class Interior {
       const width=(this.b.modules[y*this.layer+c]>>3)&15;
       return width<12 && rand(this.b.seed+c*73+y*373+side*11)<.36 ? 'bow':'tear';
     }
+    if (!this.present(n,y)) return rand(this.b.seed+c*211+y*89+side*13)<.5 ? 'tear' : 'fall';
     if (this.holed(c,y) && this.holed(n,y) || failed(c) && failed(n)) return 'fall';
     if (!((this.scar(c,y)|this.scar(n,y))&64) && !this.holed(c,y) && !this.holed(n,y)) return 'intact';
     const roll=rand(this.b.seed+Math.min(c,n)*137+y*97+side%2);
     return roll<.39 ? 'bow' : roll<.77 ? 'tear':'fall';
   }
   private wrecked(c: number, y: number): boolean {
-    return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.slab(c,y)>0 || this.slab(c,y+1)>0 || [0, 1, 2, 3].some((s) => this.breached(c, y, s)));
+    return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.slab(c,y)>0 || this.slab(c,y+1)>0 || [0, 1, 2, 3].some((s) => this.breached(c, y, s) || this.lost(c, y, s)));
   }
   /** Whether the real room has to be drawn although nobody is close: it can be seen through holes and empty frames. */
   exposed(c: number, y: number): boolean {
@@ -487,7 +493,7 @@ export class Interior {
       const mat = TILED.has(kind) ? In.Tiles : BARE.has(kind) ? In.Plain : In.Planks;
       f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base - 0.02, y1: base + 0.02, color: BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.beige : C.pine, mat, cell: c, item: 0 });
     }
-    if (!this.planned(c,y+1) && this.slab(c,y+1)) f.tears.push({cell:c,side:-2,color:C.concrete});
+    if (!this.present(c,y+1) && this.slab(c,y+1)) f.tears.push({cell:c,side:-2,color:C.concrete});
     if (!this.slab(c, y + 1) && (c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
       f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base + (light && this.mess(c, y) > 1 ? 2.95 : 2.88), y1: base + 2.96, color: light && this.mess(c, y) > 1 ? C.concrete : C.white, mat: light && this.mess(c, y) < 2 ? In.Tiles : In.Plain, cell: c, item: 0 });
       if (this.mess(c, y) < 2) f.pieces.push({ x0: cx - 0.3, x1: cx + 0.3, z0: cz - 0.3, z1: cz + 0.3, y0: base + 2.8, y1: base + 2.88, color: C.lamp, mat: In.Lamp, cell: c, item: 0 });
@@ -964,7 +970,8 @@ export class Interior {
         const sag=fractured ? deflection(2*u/this.sx,2*h/this.sz)*(.44+.27*Math.sin(5*u+2*h)) : 0;
         return [cx+u,this.b.y+level*FLOOR+.02-v-sag,cz+h];
       };
-      if (!fractured) bowedPlate(m,at,this.sx,this.sz,.16,.29,seed,up,down);
+      if (this.slab(c,level)===3) brokenSlab(m,cx,this.b.y+level*FLOOR,cz,this.sx,this.sz,this.edges(c,level),seed,C.concrete,In.Plain,C.iron);
+      else if (!fractured) bowedPlate(m,at,this.sx,this.sz,.16,.29,seed,up,down);
       else {
         tornPlate(m,at,this.sx,this.sz,.16,seed,up,down,core);
         this.fragments(m,c,level-1,seed,C.concrete);

@@ -546,13 +546,21 @@ export class Renderer {
     const gl = this.gl;
     c.propsDirty = false;
     this.freeProps(c);
-    const lists: Record<string, number[]> = { broadleaf: [], conifer: [], lamp: [] };
+    const lists: Record<string, number[]> = { broadleaf: [], conifer: [], lamp: [], chunk: [] };
     const n = this.size;
     for (let z = c.z * CHUNK; z < (c.z + 1) * CHUNK; z++) for (let x = c.x * CHUNK; x < (c.x + 1) * CHUNK; x++) {
       const v = this.cells[z * n + x], kind = v & 255, f = (v >> 8) & 255;
       if (f & 16) {
         const l = lampAt(f, x, z);
         if (l) lists.lamp.push(l.x, this.ground(l.x, l.z) + KERB, l.z, l.yaw, 1, 1, 1, 0, 0, 0, 0, 2);
+        continue;
+      }
+      if (kind === 8) {
+        // What is left of a building that came down.
+        for (let k = 0; k < 26; k++) {
+          const s = hash(x * 7919 + z * 104729 + k * 613), px = (x + rand(s)) * CELL, pz = (z + rand(s + 1)) * CELL, big = k % 4 === 0, a = big ? 1.2 + rand(s + 2) * 2.2 : 0.3 + rand(s + 2) * 0.8, g = 0.3 + rand(s + 3) * 0.22;
+          lists.chunk.push(px, this.ground(px, pz) + rand(s + 4) * (big ? 0.9 : 0.5), pz, rand(s + 5) * 6.28, a, 0.2 + rand(s + 6) * 0.3, a * (0.5 + rand(s + 7) * 0.4), (rand(s + 8) - 0.5) * 0.9, g * 1.08, g, g * 0.92, 1);
+        }
         continue;
       }
       const wild = kind === 4 ? 3 + (hash(x * 31 + z * 977) % 2) : (kind === 3 || kind === 5) && !(f & 64) && rand(x * 733 + z * 91) < 0.05 ? 1 : 0;

@@ -225,11 +225,16 @@ impl World {
                             torn += 1;
                         }
                         lost += torn;
-                        // The frame of the building is stronger than its walls and gives way only after a very heavy hit or several.
+                        // Zero removes a whole module from the world. Homes retain
+                        // their frame even when the walls and contents are destroyed.
                         let hp = if loss > 400.0 { 0.0 } else { d.hp[k] as f32 - loss * 0.5 };
                         if torn > 0 {
                             let inv = (5.0 * f + 2.0) / dist.max(0.5);
                             self.throw_module(c, [v[0] * inv, v[1] * inv + 1.5, v[2] * inv], def.style, &g);
+                        }
+                        if def.role == Role::Home {
+                            d.hp[k] = (hp as u8).max(1);
+                            continue;
                         }
                         if hp <= 0.0 {
                             d.hp[k] = 0;
@@ -252,7 +257,9 @@ impl World {
             self.changed.insert(i as u32);
         }
         if lost > 0 {
-            self.unstable.insert(i as u32);
+            if def.role != Role::Home {
+                self.unstable.insert(i as u32);
+            }
             self.hurt_occupants(i, lost);
             self.ignite(i, 48.0);
         }
@@ -606,6 +613,7 @@ impl World {
     }
 
     fn burn(&mut self, i: usize) {
+        let keep_frame = self.def(&self.buildings[i]).role == Role::Home;
         let city = self.buildings[i].city;
         let brigades = self.cities.get(city.wrapping_sub(1) as usize).map_or(0, |c| {
             c.buildings
@@ -632,7 +640,7 @@ impl World {
         let mut lost = false;
         if d.hp[k] > 0 {
             d.glass[k] = 0b10101010;
-            d.hp[k] = d.hp[k].saturating_sub(if focus.is_some() { 9 } else { 60 });
+            d.hp[k] = d.hp[k].saturating_sub(if focus.is_some() { 9 } else { 60 }).max(keep_frame as u8);
             lost = d.hp[k] == 0;
         }
         self.glazing.entry(i as u32).or_insert(0);

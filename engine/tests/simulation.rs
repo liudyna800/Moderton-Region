@@ -335,3 +335,28 @@ fn a_near_miss_wrecks_rooms_and_a_direct_hit_tears_walls() {
     run(&mut w, 14_400 * 14);
     assert_eq!(scars(&w, 255), 0, "everything is repaired");
 }
+
+#[test]
+fn residential_modules_survive_repeated_hits_and_fire() {
+    let mut w = world(1, 1, 700);
+    let h = find(&w, APARTMENT);
+    let (x, z) = w.center_of(slot(h));
+    let y = w.b(h).unwrap().y + 4.0;
+    w.explode(x, y, z, 18.0, 1.0);
+    let mask = |w: &World| {
+        w.b(h).expect("home remains").damage.as_ref().unwrap().hp.iter().map(|&hp| hp > 0).collect::<Vec<_>>()
+    };
+    let before = mask(&w);
+    assert!(before.iter().any(|&occupied| occupied));
+    for _ in 0..3 {
+        w.explode(x, y, z, 18.0, 1000.0);
+        assert_eq!(mask(&w), before);
+    }
+    assert!(w.b(h).unwrap().fire > 0.0);
+    assert!(w.b(h).unwrap().integrity() < 1.0);
+    for _ in 0..26 {
+        run(&mut w, 20);
+        assert_eq!(mask(&w), before);
+    }
+    assert_eq!(mask(&World::load(&w.save()).unwrap()), before);
+}

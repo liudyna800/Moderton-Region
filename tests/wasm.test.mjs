@@ -16,7 +16,7 @@ test('snapshot layout matches the renderer', async () => {
   assert.equal(chunks.length, 1 + 16 * (1 + 32 * 32 + 33 * 33));
   const b = sim.buildings(10000).slice();
   let at = 1;
-  for (let k = 0; k < b[0]; k++) at += 16 + (b[at + 1] ? Math.ceil((b[at + 6] * 2 * b[at + 7] * 2 * b[at + 8]) / 4) * 2 : 0);
+  for (let k = 0; k < b[0]; k++) at += 16 + (b[at + 1] ? Math.ceil((b[at + 6] * 2 * b[at + 7] * 2 * b[at + 8]) / 4) * 3 : 0);
   assert.equal(at, b.length);
   const s = sim.snapshot(view).slice();
   const agents = s[4] + s[5] + s[6] + s[7];

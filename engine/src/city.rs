@@ -565,7 +565,7 @@ impl World {
                     self.open_business(i);
                 }
             }
-            if calm && self.buildings[i].damage.as_ref().is_some_and(|d| d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole) && self.buildings[i].fire <= 0.0 && !self.unstable.contains(&(i as u32)) {
+            if calm && (self.scars.contains_key(&(i as u32)) || self.buildings[i].damage.as_ref().is_some_and(|d| d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole)) && self.buildings[i].fire <= 0.0 && !self.unstable.contains(&(i as u32)) {
                 self.repair(k, i);
             }
         }

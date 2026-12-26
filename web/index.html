@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no">
-<title>Moderton Region — Альфа 0.0.3</title>
+<title>Moderton Region — Альфа 0.0.4</title>
 <meta name="description" content="Браузерная игра в режиме бога стран и городов">
 <link rel="icon" href="data:,">
 <style>
@@ -41,7 +41,7 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 </head>
 <body>
 <canvas id="view" tabindex="0" aria-label="Мир Moderton Region"></canvas>
-<header><div><h1>Moderton Region <small>Альфа 0.0.3</small></h1><div id="stat"></div></div>
+<header><div><h1>Moderton Region <small>Альфа 0.0.4</small></h1><div id="stat"></div></div>
 <div class="set"><button data-speed="0" aria-pressed="false" aria-label="Пауза">❚❚</button><button data-speed="1" aria-pressed="true">×1</button><button data-speed="5" aria-pressed="false">×5</button><button data-speed="50" aria-pressed="false">×50</button><button id="open">Меню</button></div></header>
 <div id="note" role="status" hidden></div>
 <section id="card" hidden><button id="close" aria-label="Закрыть">×</button><h2 id="title"></h2><dl id="rows"></dl><div id="actions"></div></section>
@@ -53,7 +53,7 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 <div class="set" id="groups" role="group" aria-label="Инструменты"><button data-group="found" aria-pressed="false">Создать</button><button data-group="land" aria-pressed="false">Земля</button><button data-group="harm" aria-pressed="false">Удары</button><button id="states">Страны</button></div>
 <div class="set" role="group" aria-label="Камера"><button data-mode="pixel" aria-pressed="false">Пиксели</button><button data-mode="iso" aria-pressed="true">2.5D</button><button data-mode="free" aria-pressed="false">3D</button><button data-mode="person" aria-pressed="false">Житель</button></div>
 </div>
-<div id="menu"><h2>Moderton Region</h2><p>Альфа 0.0.3</p><button id="back" hidden>Продолжить игру</button><button id="fresh">Новый мир</button><label>Стран в новом мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label><button id="load">Загрузить сохранённый мир</button><button id="save">Сохранить мир</button></div>
+<div id="menu"><h2>Moderton Region</h2><p>Альфа 0.0.4</p><button id="back" hidden>Продолжить игру</button><button id="fresh">Новый мир</button><label>Стран в новом мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label><button id="load">Загрузить сохранённый мир</button><button id="save">Сохранить мир</button></div>
 <script type="module" src="./src/game.ts"></script>
 </body>
 </html>

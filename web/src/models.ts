@@ -166,7 +166,7 @@ export function missile(): ModelWriter {
 
 export function chunk(): ModelWriter {
   const m = new ModelWriter();
-  m.slot = 2; m.box(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.06, 0.09);
+  m.slot = 2; m.loft(0, 0, [[0, 0, -0.5], [0.42, 0.5, -0.5], [0.52, 0.4, -0.05], [0.3, 0.34, 0.42], [0, 0, 0.5]], 5);
   return m;
 }
 

@@ -1,4 +1,5 @@
 import type { Vec3 } from './math';
+import type { Move } from './wreck';
 
 /** Growable vertex writer: position, normal+flags, colour+material, uv, building slot. */
 export class MeshWriter {
@@ -16,16 +17,34 @@ export class MeshWriter {
   /** Indoors the texture coordinates carry the way to the lamp of the room instead. */
   lamp: [number, number] | null = null;
 
+  /** Applied to everything written while it is set. */
+  move: Move | null = null;
+
   reset(): void { this.count = 0; }
+  /** Copy of the vertices written since `from`. */
+  since(from: number): Uint8Array { return this.u8.slice(from * MeshWriter.STRIDE, this.count * MeshWriter.STRIDE); }
+  append(bytes: Uint8Array): void {
+    const at = this.count * MeshWriter.STRIDE;
+    this.reserve(at + bytes.length);
+    this.u8.set(bytes, at);
+    this.count += bytes.length / MeshWriter.STRIDE;
+  }
+  private reserve(size: number): void {
+    if (size <= this.buffer.byteLength) return;
+    const next = new ArrayBuffer(Math.max(size, this.buffer.byteLength * 2));
+    new Uint8Array(next).set(this.u8);
+    this.buffer = next;
+    this.f = new Float32Array(next); this.i8 = new Int8Array(next); this.u8 = new Uint8Array(next); this.u32 = new Uint32Array(next);
+  }
   data(): Uint8Array { return new Uint8Array(this.buffer, 0, this.count * MeshWriter.STRIDE); }
 
   private vertex(p: Vec3, n: Vec3, color: number, mat: number, u: number, v: number): void {
     const at = this.count++ * MeshWriter.STRIDE;
-    if (at + MeshWriter.STRIDE > this.buffer.byteLength) {
-      const next = new ArrayBuffer(this.buffer.byteLength * 2);
-      new Uint8Array(next).set(this.u8);
-      this.buffer = next;
-      this.f = new Float32Array(next); this.i8 = new Int8Array(next); this.u8 = new Uint8Array(next); this.u32 = new Uint32Array(next);
+    this.reserve(at + MeshWriter.STRIDE);
+    const t = this.move;
+    if (t) {
+      p = [t[0] * p[0] + t[1] * p[1] + t[2] * p[2] + t[3], t[4] * p[0] + t[5] * p[1] + t[6] * p[2] + t[7], t[8] * p[0] + t[9] * p[1] + t[10] * p[2] + t[11]];
+      n = [t[0] * n[0] + t[1] * n[1] + t[2] * n[2], t[4] * n[0] + t[5] * n[1] + t[6] * n[2], t[8] * n[0] + t[9] * n[1] + t[10] * n[2]];
     }
     const w = at >> 2;
     this.f[w] = p[0]; this.f[w + 1] = p[1]; this.f[w + 2] = p[2];

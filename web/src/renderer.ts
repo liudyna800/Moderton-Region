@@ -319,7 +319,7 @@ export class Renderer {
         };
         at += 16 + Math.ceil(total / 4) * 3;
         if (old) this.releaseSlabs(old,b);
-        if (b.scars.some((s) => s > 1)) b.hurt = old ? this.clock : 0;
+        if (b.scars.some((s) => s > 1)) { b.hurt = true; b.coarse = old?.coarse; }
         this.buildings.set(slot, b);
         const c = this.chunkOf(b);
         c.slots.add(slot);
@@ -513,11 +513,11 @@ export class Renderer {
 
   private rebuild(cam: Camera): void {
     const gl = this.gl, start = performance.now();
-    for (const b of this.buildings.values()) if (b.hurt !== undefined) {
-      // Everything in the rooms is drawn only close by and once the building has come to rest.
+    for (const b of this.buildings.values()) if (b.hurt) {
+      // Small things go only where they are a pixel or two high, so nothing is seen to vanish.
       const d = Math.hypot((b.x + b.w / 2) * CELL - cam.eye[0], b.y - cam.eye[1], (b.z + b.d / 2) * CELL - cam.eye[2]);
-      const light = d > (b.wreck?.light === false ? 95 : 75) || this.clock - b.hurt < 0.8 && b.hurt > 0;
-      if (b.wreck?.light !== light) { b.wreck = undefined; b.coarse = light; this.chunkOf(b).dirty = true; }
+      const light = d > (b.coarse === false ? 320 : 280);
+      if (b.coarse !== light) { b.wreck = undefined; b.coarse = light; this.chunkOf(b).dirty = true; }
     }
     const order = this.chunks.filter((c) => c.dirty);
     if (!order.length) return;
@@ -534,15 +534,15 @@ export class Renderer {
         writeBuilding(m, b, true);
         b.mesh = { open: !!b.open, near, far: m.since(at) };
       }
-      for (const b of list) if (b.hurt !== undefined && !b.wreck) {
-        const at = m.count, light = b.coarse ?? true;
-        writeWreck(m, b, light);
-        b.wreck = { light, data: m.since(at) };
+      for (const b of list) if (b.hurt && !b.wreck) {
+        const at = m.count;
+        writeWreck(m, b, !!b.coarse);
+        b.wreck = m.since(at);
       }
       m.reset();
       for (const b of list) m.append(b.mesh!.near);
       c.shell = m.count;
-      for (const b of list) if (b.wreck) m.append(b.wreck.data);
+      for (const b of list) if (b.wreck) m.append(b.wreck);
       c.count = m.count;
       for (const b of list) m.append(b.mesh!.far);
       c.farAt = c.count; c.farCount = m.count - c.count;

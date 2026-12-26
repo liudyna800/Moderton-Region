@@ -17,10 +17,11 @@ export interface Building {
   scars: Uint8Array;
   /** Vertices of the last build, valid while `open` stays the same: near and far. */
   mesh?: { open: boolean; near: Uint8Array; far: Uint8Array };
-  /** Rooms seen through the damage, and whether they were written without the small things. */
-  wreck?: { light: boolean; data: Uint8Array };
-  /** When the damage last changed, on the clock of the renderer. */
-  hurt?: number;
+  /** Rooms seen through the damage, ready to be drawn. */
+  wreck?: Uint8Array;
+  /** Has rooms to show through the damage. */
+  hurt?: boolean;
+  /** Far enough away to leave the small things out. */
   coarse?: boolean;
   /** The front door stands open because the camera is close and the rooms are drawn. */
   open?: boolean;

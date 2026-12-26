@@ -10,7 +10,7 @@ export class MeshWriter {
   private u8 = new Uint8Array(this.buffer);
   private u32 = new Uint32Array(this.buffer);
   count = 0;
-  /** Without loose bits and reinforcement, for what is far away or still coming down. */
+  /** Without loose bits and reinforcement, for what is far away. */
   light = false;
   slot = 0;
   flags = 0;

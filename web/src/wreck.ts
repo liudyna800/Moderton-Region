@@ -13,8 +13,8 @@ export type Move = number[];
 function outline(seed: number, w: number, h: number, slab: boolean): { u: number; h: number; bu: number; bh: number }[] {
   // Follow the boundary counterclockwise. Keeping each chip on its own
   // ray from an offset centre prevents overlapping triangles at corners.
-  const cx = slab ? 0 : (rand(seed) - .5) * .78, cy = slab ? 0 : (rand(seed + 1) - .5) * .68;
-  const size = .52 + .42 * rand(seed + 2), tilt = rand(seed + 3) * 6.28;
+  const cx = slab ? 0 : (rand(seed) - .5) * .48, cy = slab ? 0 : (rand(seed + 1) - .5) * .38;
+  const size = slab ? .52 + .42 * rand(seed + 2) : .48 + .31 * rand(seed + 2), tilt = rand(seed + 3) * 6.28;
   const points = [];
   for (let side = 0; side < 4; side++) {
     const count = 4 + Math.floor(rand(seed + 4 + side) * 5);

@@ -99,7 +99,9 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               if (y === 0 && side === b.side && inside?.entry === z * nx + x) return 32;
               const c = z * nx + x;
               if (inside?.blank(c, y)) return 64 | (open ? 16 : 0);
-              return (inside?.behind(c, y, side) ?? 0) << 8 | ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
+              const blown = inside?.blown(c, y, side);
+              const soot = inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1));
+              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
             };
             const v = key(k);
             let e = k + 1;
@@ -111,7 +113,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
                 { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal });
             } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
-              m.flags = v & 15; m.info = v >>> 8;
+              m.flags = (v & 15) | ((v >>> 20) & 48); m.info = (v >>> 8) & 65535;
               const mat = v & 16 ? Mat.Interior : v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
               const n: [number, number, number] = [dx, 0, dz];
               const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, y + 1];
@@ -378,7 +380,7 @@ function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => bool
   const alongX = side % 2 === 0;
   for (let y = 1; y < floors; y++) for (let k = 0; k < (alongX ? nx : nz); k += 3) {
     const x = alongX ? k : side === 1 ? nx - 1 : 0, z = alongX ? (side === 2 ? nz - 1 : 0) : k;
-    if (!has(x, y, z) || Interior.of(b)?.blank(z * nx + x, y)) continue;
+    if (!has(x, y, z) || Interior.of(b)?.breached(z * nx + x, y, side) || Interior.of(b)?.blank(z * nx + x, y)) continue;
     const lo = y0 + y * FLOOR + 0.05;
     const a = x0 + x * sx, p = z0 + z * sz;
     const q: [number, number, number, number] = side === 2 ? [a + 0.5, p + sz, a + sx - 0.5, p + sz + 1]
@@ -468,3 +470,33 @@ function doorway(m: MeshWriter, i: Interior, wall: number, y: number): void {
   part(DOOR - 0.2, DOOR - 0.14, 0.95, 1.15, -0.03, rgb(0xc9a14e), Mat.Wood);
 }
 const DOOR = 0.68, DOOR_H = 2.3;
+
+// Vents are computed once per building update, in facade coordinates.
+const vents = new WeakMap<Building, number[][]>();
+export function fireVents(b: Building): number[][] {
+  const cached = vents.get(b);
+  if (cached) return cached;
+  const nx = b.w * 2, nz = b.d * 2, layer = nx * nz;
+  const sx = (b.w * CELL - 2 * INSET) / nx, sz = (b.d * CELL - 2 * INSET) / nz;
+  const points: number[][] = [];
+  const inside = Interior.of(b);
+  for (let i = 0; i < b.modules.length; i++) {
+    if (!(b.modules[i] & 1) || (b.scars[i] & 3) < 3) continue;
+    const c = i % layer, y = Math.floor(i / layer);
+    for (let side = 0; side < 4; side++) {
+      const dx = [0,1,0,-1][side], dz = [-1,0,1,0][side];
+      const x = c % nx, z = Math.floor(c / nx);
+      const torn = !!(b.scars[i] & (4 << side));
+      if (!torn && (!inside?.blown(c, y, side) || inside.present(inside.next(c, side), y))) continue;
+      points.push([b.x * CELL + INSET + (x + .5) * sx + dx * (sx / 2 + .28),
+        b.y + y * FLOOR + 1.34, b.z * CELL + INSET + (z + .5) * sz + dz * (sz / 2 + .28),
+        dx, dz, (torn ? 8 : 0) + (b.modules[i] & 6)]);
+    }
+  }
+  points.sort((a,b) => b[5] - a[5]);
+  if (!points.length) points.push([(b.x + b.w / 2) * CELL, b.y + b.floors * FLOOR, (b.z + b.d / 2) * CELL, 0, 1, 0]);
+  const origin = points[0];
+  const nearby = points.filter(p => Math.hypot(p[0]-origin[0], p[1]-origin[1], p[2]-origin[2]) < 7).slice(0,5);
+  vents.set(b, nearby);
+  return nearby;
+}

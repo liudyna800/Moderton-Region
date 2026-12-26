@@ -2,7 +2,7 @@ import { Interior } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, writeStreets } from './street';
-import { smokeSources, writeBuilding, type Building } from './buildings';
+import { fireVents, smokeSources, writeBuilding, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
 import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, type Vec3 } from './math';
@@ -369,7 +369,7 @@ export class Renderer {
       if (this.waves[at] > 0) this.waves[at] += dt * SOUND;
       if (this.waves[at] > this.waveReach[k]) this.waves[at] = 0;
     }
-    this.smoke();
+    this.smoke(cam.eye);
     this.particles.flush();
     if (!this.size) { gl.clearColor(0.05, 0.08, 0.12, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
     this.enter(cam);
@@ -378,19 +378,37 @@ export class Renderer {
     else this.render3d(cam, hide, null, cam.width, cam.height);
   }
 
-  private smoke(): void {
+  private smoke(eye: Vec3): void {
     if (this.clock < this.smokeAt) return;
     this.smokeAt = this.clock + 0.25;
     for (const [slot, list] of this.smokers) {
       if (!((this.flags[slot] ?? 0) & 1)) continue;
       for (const [x, y, z, s] of list) this.particles.emit(s > 0 ? P.Smoke : P.Steam, this.clock, x + Math.random() - 0.5, y, z + Math.random() - 0.5, Math.random(), 4.5, Math.random() - 0.5, 7, Math.abs(s) * 1.5);
     }
+    const fires: [number, Building][] = [];
     for (let k = 0; k < this.flags.length; k++) if (this.flags[k] & 2) {
       const b = this.buildings.get(k);
       if (!b) continue;
-      const x = (b.x + Math.random() * b.w) * CELL, z = (b.z + Math.random() * b.d) * CELL, y = b.y + Math.random() * b.floors * 3;
-      this.particles.emit(P.Fire, this.clock, x, y, z, 0, 2.5, 0, 0.9, 1.3);
-      this.particles.emit(P.Smoke, this.clock, x, y + 1, z, 0, 4, 0, 5, 1.6);
+      const distance = Math.hypot((b.x + b.w / 2) * CELL - eye[0], (b.z + b.d / 2) * CELL - eye[2]);
+      if (distance < 950) fires.push([distance, b]);
+    }
+    fires.sort((a,b) => a[0] - b[0]);
+    for (const [rank, [distance, b]] of fires.slice(0,48).entries()) {
+      const close = rank < 8 && distance < 160;
+      const vents = fireVents(b);
+      for (const [i, [x,y,z,dx,dz]] of vents.entries()) {
+        if (!close && i > 0) break;
+        const size = i === 0 ? 1.5 : .87;
+        const count = close ? (i === 0 ? 9 : 4) : 2;
+        if (!i && rank < 3) this.flash(x,y,z,5 + Math.random() * 2);
+        for (let j = 0; j < count; j++) {
+          const offset = (Math.random() - .5) * 1.5, push = Math.random() * 1.6;
+          this.particles.emit(P.Flame, this.clock + j * .24 / count, x + dz * offset, y, z - dx * offset,
+            dx * push, 2.1 + Math.random() * 2.8, dz * push, .75 + Math.random() * .65, size * (.52 + Math.random() * .5));
+        }
+        if (close) this.particles.emit(P.Spark, this.clock, x,y,z,dx*2,7+Math.random()*4,dz*2,.82,.054);
+        this.particles.emit(P.Smoke, this.clock, x,y+1.8,z,dx*3,8,dz*3,close ? 6 : 4,size*1.55);
+      }
     }
   }
 

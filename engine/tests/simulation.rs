@@ -326,6 +326,7 @@ fn a_near_miss_wrecks_rooms_and_a_direct_hit_tears_walls() {
     let near = scars(&w, 3);
     assert!(near > 3, "{near} rooms in disorder");
     w.explode(g.x0 - 1.0, y + 4.0, g.z0 + 3.0, 13.0, 480.0);
+    assert!(w.b(h).unwrap().fire > 0.0);
     run(&mut w, 60);
     let b = w.b(h).expect("the block stands");
     assert!(b.integrity() > 0.6, "{}", b.integrity());

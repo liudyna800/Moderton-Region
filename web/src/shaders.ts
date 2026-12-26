@@ -214,6 +214,10 @@ void main(){
   else if(power)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
   for(int k=0;k<6;k++){vec3 w=u_flash[k].xyz-v_p;float r=u_flash[k].w;if(r>0.)l+=vec3(1.,.55,.22)*r*r*.5/(dot(w,w)+r*2.);}
   vec3 c=alb*l;if(power&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(power&&v_mat==17)c=alb*1.7;
+  if((v_dmg&48)!=0){
+   float ash=ns(q*3.)*.7+ns(q*16.)*.3;
+   c=mix(c,vec3(.029,.022,.018)*(.28+ash)*l,(v_dmg&32)!=0?.96:.68+.27*ash);
+  }
   o=vec4(finish(c,v_p),1.);return;}
  if(v_mat==0||v_mat==7||v_mat==8){
   vec2 id=floor(v_uv),f=fract(v_uv);
@@ -221,11 +225,12 @@ void main(){
   vec2 aa=min(fwidth(v_uv)*.7,vec2(.12));
   vec2 m=smoothstep(lo-aa,lo+aa,f)*(1.-smoothstep(hi-aa,hi+aa,f));float win=m.x*m.y;
   // The real rooms are behind this glass: leave only the opening.
-  if(pane==2&&(v_info>>12&7u)==7u&&win>.5)discard;
+  bool emptyPane=(v_dmg&16)!=0;
+  if((emptyPane||pane==2)&&(v_info>>12&7u)==7u&&win>.5)discard;
   if(opened&&win>.5){ivec4 fl4=ivec4(int(id.y))-u_from;bvec4 me=equal(ivec4(int(v_slot)),u_open);for(int k=0;k<4;k++)if(me[k]&&fl4[k]>=0&&fl4[k]<=2)discard;}
   if(v_mat==0&&dist<420.)alb=facade(alb,q,v_uv.y*3.);else alb*=.93+.1*ns(q*.8);
   float cells=float((v_info>>8)&15u),wide=cells>0.?6.-5./cells:5.;vec2 size=vec2(wide,3.);
-  if(v_mat==0&&dist<200.){vec2 fr=smoothstep(lo-.1/size,lo-.08/size,f)*(1.-smoothstep(hi+.08/size,hi+.1/size,f));alb=mix(alb,vec3(.70,.69,.66),fr.x*fr.y*.85);
+  if(!emptyPane&&v_mat==0&&dist<200.){vec2 fr=smoothstep(lo-.1/size,lo-.08/size,f)*(1.-smoothstep(hi+.08/size,hi+.1/size,f));alb=mix(alb,vec3(.70,.69,.66),fr.x*fr.y*.85);
    float sill=step(lo.x-.16/wide,f.x)*step(f.x,hi.x+.16/wide)*step(lo.y-.06,f.y)*step(f.y,lo.y-.005);alb=mix(alb,vec3(.5)*(f.y<lo.y-.045?.55:1.),sill);}
   float seed=h21(id+float(v_slot)*1.37+n.xz*9.);
   vec3 tx=abs(n.x)>.5?vec3(0,0,1):vec3(1,0,0),ray=vec3(dot(v,tx),v.y,max(-dot(v,n),.05));
@@ -265,13 +270,21 @@ void main(){
   if(reveal)glass=lit(alb*.62,v_p,n,1.)*.75;
   vec3 base=lit(alb,v_p,n,1.);
   if(wear>0){float s=ns(q*.9+float(v_slot))*.6+ns(q*2.7)*.4;float w=smoothstep(1.-float(wear)*.24,1.02-float(wear)*.2,s+.25);base*=mix(1.,.28,w);}
+  if(emptyPane)glass=vec3(.009,.007,.006)*(.6+ns(q*4.));
+  if((v_dmg&32)!=0){
+   float grain=.7*ns(q*1.8)+.3*ns(q*13.);
+   float streak=abs(f.x-.5+.15*(grain-.5));
+   float plume=1.-smoothstep(.13,.55,streak+.16*(.5-grain));
+   base*=mix(1.,.035+.13*grain,clamp(plume+.22*grain,0.,1.));
+  }
   base=mix(base,glass,win);
   o=vec4(finish(base+glow,v_p),1.);return;}
  if(v_mat==21){
   float grit=ns(q*12.), soot=ns(q*2.7);
   float rim=v_uv.y+.32*(soot-.5)+.18*(grit-.5);
-  alb=facade(alb,q,1.5)*mix(1.,.24+.32*soot,smoothstep(.28,1.,rim));
-  alb=mix(alb,vec3(.12,.095,.075)*(.5+grit),smoothstep(.88,.99,rim));
+  float plume=smoothstep(.1,.85,soot+.22*grit);
+  alb=facade(alb,q,1.5)*mix(.58,.085,plume)*mix(1.,.19,smoothstep(.12,.94,rim));
+  alb=mix(alb,vec3(.036,.028,.023)*(.5+grit),smoothstep(.88,.99,rim));
  }
  else if(v_mat==19)alb=facade(alb,q,v_uv.y);
  else if(v_mat==20){float px=fwidth(q.x)+fwidth(q.y);vec2 t=fract(q/.4);alb*=(.86+.24*h21(floor(q/.4)))*mix(1.,mix(.6,1.,smoothstep(0.,.04,min(min(t.x,1.-t.x),min(t.y,1.-t.y)))),1.-smoothstep(.05,.25,px));}
@@ -390,6 +403,7 @@ void main(){float age=u_clock-a_pos.w,life=a_vel.w,t=age/life;int kind=int(a_loo
  float grow=kind==0?1.+t*.9:kind==1||kind==3||kind==6?1.+t*2.6:1.;float sz=a_look.x*grow;
  v_uv=q;v_t=t;v_kind=kind;v_seed=a_look.w;v_p=p;
  vec3 r=u_right,u=u_up;
+ if(kind==7){u*=1.58;r*=1.-.48*t;p.x+=.28*sin(age*5.+a_look.w*13.)*t;}
  if(kind==5){vec3 d=normalize(a_vel.xyz);u=d*18.;r=normalize(cross(d,cross(u_right,u_up)))*.6;}
  if(kind==4){float a=age*9.+a_look.w*6.;r=u_right*cos(a)+u_up*sin(a);u=u_up*cos(a*1.7);}
  gl_Position=u_vp*vec4(p+(r*q.x+u*q.y)*sz,1.);}`;
@@ -400,6 +414,17 @@ float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
 float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
 void main(){vec2 u=v_uv;float r=length(u);
  float d=smoothstep(1.,.25,r+vn(u*2.3+v_seed*50.)*.55-.12);vec3 c;float a;
+ if(v_kind==7){
+  float rise=u.y*.5+.5;
+  vec2 flow=u*vec2(3.6,2.)+vec2(v_seed*43.,-v_t*5.);
+  float turbulence=vn(flow)*.65+vn(flow*2.7)*.35;
+  float edge=length(vec2((u.x+.32*(turbulence-.5))*(.75+rise),u.y))+.72*(turbulence-.5);
+  float heat=clamp(1.-edge*.85-v_t*.53-.23*rise,0.,1.);
+  a=(1.-smoothstep(.55,.98,edge))*(1.-smoothstep(.44,1.,v_t))*smoothstep(0.,.09,v_t);
+  c=mix(vec3(1.,.082,.006),vec3(1.65,.72,.055),smoothstep(.08,.48,heat));
+  c=mix(c,vec3(1.8,1.52,.79),smoothstep(.43,.74,heat));
+  o=vec4(c*a,a*.86);return;
+ }
  if(v_kind==0){a=d*(1.-v_t);c=mix(vec3(1.6,1.1,.45),vec3(1.3,.32,.06),v_t+r*.4)*a;o=vec4(c,a*.35);return;}
  if(v_kind==1){a=d*.62*(1.-v_t)*smoothstep(0.,.08,v_t);c=mix(vec3(.10,.095,.09),vec3(.3),v_t)*u_ambient;}
  else if(v_kind==3){a=d*.6*(1.-v_t);c=vec3(.52,.47,.4)*u_ambient;}

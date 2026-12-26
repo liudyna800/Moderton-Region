@@ -223,6 +223,14 @@ export class Interior {
     const n = this.next(c, side);
     return this.planned(n, y) ? !this.present(n, y) : (this.scar(c, y) >> (2 + side) & 1) === 1;
   }
+  blown(c: number, y: number, side: number): boolean {
+    const pane = (this.b.glass[y * this.layer + c] >> (side * 2)) & 3;
+    return pane !== 3 && this.mess(c, y) === 3 && (pane === 2 || this.charred(c, y));
+  }
+  charred(c: number, y: number): boolean {
+    const k = y * this.layer + c;
+    return this.mess(c, y) === 3 && ((this.b.scars[k] & 60) !== 0 || (this.b.modules[k] & 6) !== 0);
+  }
   private holed(c: number, y: number): boolean { return y > 0 && c !== this.stairs && (this.scar(c, y) & 128) !== 0; }
   private wrecked(c: number, y: number): boolean {
     return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.holed(c, y + 1) || [0, 1, 2, 3].some((s) => this.breached(c, y, s)));
@@ -379,6 +387,7 @@ export class Interior {
         const type = this.windowType(y, s), w = half * [0.52, 0.94, 0.88][type], [lo, hi] = [[0.9, 2.46], [0.15, 2.79], [0.36, 2.28]][type];
         wall(-half, half, 0, lo, OUTER, true); wall(-half, half, hi, FLOOR, OUTER, false);
         wall(-half, -w, lo, hi, OUTER, false); wall(w, half, lo, hi, OUTER, false);
+        if (this.blown(c, y, s)) continue;
         f.panes.push({ cell: c, side: s, type });
         const frame = type === 1 ? C.steel : C.white, first = f.pieces.length;
         for (const k of [-1, 1]) this.put(f, c, y, s, k * (w - 0.05), k * w, 0.06, 0.12, lo + 0.05, hi - 0.05, frame);
@@ -821,9 +830,9 @@ export class Interior {
         out.set(key, [1, -dx * lean + dz * roll, 0, (dx * lean - dz * roll) * low, dz * roll, 1, dx * roll, -roll * (dz * cx + dx * cz), 0, -dz * lean + dx * roll, 1, (dz * lean - dx * roll) * low]);
         continue;
       }
-      const hung = o.y0 > floor + 0.9, tall = o.y1 - o.y0 > 0.3, reach = [0, 0.18, 0.7, 1.5][level];
+      const hung = o.y0 > floor + 0.9, tall = o.y1 - o.y0 > 0.3, reach = [0, 0.18, 0.7, 2.5][level];
       if (level === 1) { if (!hung) out.set(key, toss(o, room, o.y0, s(1) * 0.2, 0, s(2) * reach, s(3) * reach)); continue; }
-      const falls = Math.min(o.x1 - o.x0, o.z1 - o.z0) < 2 && (hung || (tall && r(4) < (level === 3 ? 0.8 : 0.45))), tip = falls ? (r(5) < 0.5 ? 1 : -1) * (1.35 + r(6) * 0.35) : tall ? s(6) * 0.06 : 0;
+      const falls = level === 3 && tall || Math.min(o.x1 - o.x0, o.z1 - o.z0) < 2 && (hung || (tall && r(4) < (level === 3 ? 0.8 : 0.45))), tip = falls ? (r(5) < 0.5 ? 1 : -1) * (1.35 + r(6) * 0.35) : tall ? s(6) * 0.06 : 0;
       out.set(key, toss(o, room, floor, s(1) * (level === 3 ? 3 : 1.1), tip, s(2) * reach, s(3) * reach));
     }
     return out;
@@ -888,9 +897,10 @@ export class Interior {
         if (!seen[p.cell]) continue;
         m.lamp = this.centre(p.cell);
         m.flags = this.wrecked(p.cell, y) ? 8 : 0;
+        if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
         if (p.mat === In.Soft) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
-        else if (!p.item && !m.move && m.flags === 8) {
+        else if (!p.item && !m.move && (m.flags & 8) !== 0) {
           // Hide white plaster end caps behind the torn outer skin.
           const [cx, cz] = m.lamp;
           const inset = (side: number) => this.breached(p.cell, y, side) ? .09 : -.01;

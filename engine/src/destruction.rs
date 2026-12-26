@@ -210,7 +210,7 @@ impl World {
                             let inner = ox >= 0 && oz >= 0 && ox < g.nx as i32 && oz < g.nz as i32
                                 && shape(def.style, seed, g.nx, g.nz, g.floors, ox as usize, fy, oz as usize);
                             let facing = -(v[0] * n.0 + v[2] * n.1) / dist.max(0.1);
-                            let limit = if facing > -0.1 { 115.0 } else { 290.0 };
+                            let limit = if facing > 0.12 { 156.0 } else { 320.0 };
                             if !inner && scar[k] & 4 << side == 0 && loss * self.rng.range(0.75, 1.25) > limit {
                                 scar[k] |= 4 << side;
                                 torn += 1;
@@ -254,9 +254,7 @@ impl World {
         if lost > 0 {
             self.unstable.insert(i as u32);
             self.hurt_occupants(i, lost);
-            if self.rng.chance(0.35) {
-                self.ignite(i, 30.0);
-            }
+            self.ignite(i, 48.0);
         }
     }
 
@@ -623,11 +621,18 @@ impl World {
         b.fire -= 2.0 + brigades.min(3) as f32 * 3.0;
         let out = b.fire <= 0.0;
         let d = b.damage.as_mut().expect("opened");
-        let k = self.rng.below(d.hp.len());
+        // Keep the fire around damaged rooms while any remain.
+        let start = self.rng.below(d.hp.len());
+        let focus = self.scars.get(&(i as u32)).and_then(|scars| {
+            (0..d.hp.len()).map(|j| (j + start) % d.hp.len())
+                .filter(|&j| d.hp[j] > 0 && scars[j] & 3 == 3)
+                .max_by_key(|&j| (scars[j] & 60 != 0, 255 - d.hp[j]))
+        });
+        let k = focus.unwrap_or(start);
         let mut lost = false;
         if d.hp[k] > 0 {
             d.glass[k] = 0b10101010;
-            d.hp[k] = d.hp[k].saturating_sub(60);
+            d.hp[k] = d.hp[k].saturating_sub(if focus.is_some() { 9 } else { 60 });
             lost = d.hp[k] == 0;
         }
         self.glazing.entry(i as u32).or_insert(0);

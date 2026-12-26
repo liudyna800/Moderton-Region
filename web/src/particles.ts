@@ -1,6 +1,6 @@
 import type { GL } from './gl';
 
-export const enum P { Fire, Smoke, Spark, Dust, Glass, Tracer, Steam }
+export const enum P { Fire, Smoke, Spark, Dust, Glass, Tracer, Steam, Flame }
 const CAPACITY = 16384, FLOATS = 12;
 
 /** Ring buffer of particles; each one is uploaded once and then lives on the GPU. */

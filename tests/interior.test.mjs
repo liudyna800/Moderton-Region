@@ -167,3 +167,23 @@ test('a hit throws furniture about inside its room, tears walls and shows the ro
   }
   assert.ok(kinds.size > 15);
 });
+
+test('vents stay on the torn facade, nearby frames disappear and distant cracks remain', async () => {
+  const { fireVents } = await bundle('buildings.ts');
+  const base = buildings.find(b => b.kind === 1 && b.floors >= 3);
+  const b = { ...base, scars: base.scars.slice(), glass: base.glass.slice() };
+  const inside = Interior.of(b);
+  const cell = Array.from({ length: inside.nx }, (_, c) => c).find(c => inside.present(c, 1));
+  const index = inside.nx * inside.nz + cell;
+  b.scars[index] = 3 | 4;
+  b.glass[index] = 2;
+  const [x,z] = inside.centre(cell);
+  const [vent] = fireVents(b);
+  assert.ok(Math.abs(vent[0]-x) < .01 && vent[2] < z - inside.sz/2);
+  assert.ok(inside.charred(cell, 1));
+  b.scars[index] = 3;
+  assert.ok(inside.blown(cell, 1, 0));
+  b.scars[index] = 1;
+  b.glass[index] = 1;
+  assert.ok(!inside.blown(cell, 1, 0));
+});

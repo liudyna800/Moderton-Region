@@ -2,7 +2,7 @@ import { CELL } from './protocol';
 import { clamp, hash, rand } from './math';
 import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
-import { tornPlate } from './wreck';
+import { bowedPlate, tornPlate } from './wreck';
 
 
 export interface Building {
@@ -126,7 +126,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
             } else if (inside && v >= 0 && v & 128) {
               // Broken masonry instead of a flat cut; the paint of the room shows on its inner side.
               const x = alongX ? k : line, z = alongX ? line : k, w = alongX ? sx : sz, [px, pz] = inside.centre(z * nx + x), o = (alongX ? sz : sx) / 2, lamp: [number, number] = [px, pz];
-              tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
+              if (inside.wallDamage(z*nx+x,y,side)==='bow') {
+                bowedPlate(m,(u,h,d)=>[px+dx*(o-d)-dz*u,lo+FLOOR/2+h,pz+dz*(o-d)+dx*u],
+                  w,FLOOR,.2,.5,hash(b.seed+y*layer+z*nx+x+side),
+                  {color:wall,mat:Mat.Fracture,normal:[dx,0,dz],lamp:null},
+                  {color:rgb(0xa49b8e),mat:12,normal:[-dx,0,-dz],lamp});
+              } else tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
                 { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal }, (at(x, y, z) >> 3) & 15);
             } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
@@ -150,6 +155,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
           let x = 0;
           while (x < nx) {
             const key = (j: number): number => {
+              if (up && inside?.slab(z*nx+j,y+1)) return 0;
               if (!has(j, y, z) || (up ? has(j, y + 1, z) : y === 0 || has(j, y - 1, z))) return 0;
               return (up ? at(j, y + 1, z) : at(j, y - 1, z)) & 128 ? 2 : 1;
             };
@@ -181,7 +187,44 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   }
   const top = y0 + floors * FLOOR;
   const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
-  const roofed = (x: number, z: number): boolean => has(clamp(Math.floor((x - x0) / sx), 0, nx - 1), floors - 1, clamp(Math.floor((z - z0) / sz), 0, nz - 1));
+  const roofDamage = inside && b.scars.some((s,i)=>s>1 && !!inside.slab(i%layer,floors));
+  const roofed = (x:number,z:number):boolean => {
+    const i=clamp(Math.floor((x-x0)/sx),0,nx-1), j=clamp(Math.floor((z-z0)/sz),0,nz-1);
+    return has(i,floors-1,j) && !inside?.slab(j*nx+i,floors);
+  };
+  // Keep the undamaged parts of a pitched roof on either side of the ridge.
+  function pitchedRoof(endX:number,endZ:number,rise:number,color:number):void {
+    if (!roofDamage || !inside) {
+      m.gable(x0,top,z0,endX,endZ,rise,color,wall,Mat.Tiles);
+      return;
+    }
+    const alongX=endX-x0>=endZ-z0;
+    const half=(alongX ? endZ-z0 : endX-x0)/2;
+    const height=(x:number,z:number)=>rise*(1-Math.abs((alongX ? z-z0 : x-x0)/half-1));
+    const cols=Math.round((endX-x0)/sx), rows=Math.round((endZ-z0)/sz);
+    for(let z=0;z<rows;z++) for(let x=0;x<cols;x++){
+      const state=inside.slab(z*nx+x,floors);
+      if(!has(x,floors-1,z)) continue;
+      const cuts=state===2 ? 6 : 2;
+      for(let i=0;i<cuts;i++) for(let j=0;j<cuts;j++){
+        const seed=hash(b.seed+z*107+x*983+i*7+j);
+        if(state===2 && i>0 && i<cuts-1 && j>0 && j<cuts-1 && rand(seed)<.94) continue;
+        const point=(u:number,v:number):[number,number,number]=>{
+          const a=x0+(x+u/cuts)*sx, p=z0+(z+v/cuts)*sz;
+          const sag=state*.38*Math.sin(Math.PI*u/cuts)*Math.sin(Math.PI*v/cuts);
+          return [a,top+height(a,p)-sag,p];
+        };
+        const a=point(i,j+1), c=point(i+1,j+1), d=point(i+1,j), e=point(i,j);
+        const nxSlope=(a[1]-c[1])*cuts/sx, nzSlope=(a[1]-e[1])*(-cuts/sz);
+        const len=Math.hypot(nxSlope,1,nzSlope);
+        m.quad(a,c,d,e,[nxSlope/len,1/len,nzSlope/len],state===2 ? CONCRETE : color,Mat.Tiles,[a[0],a[2],d[0],d[2]]);
+        if ((alongX && !x && !i) || (!alongX && !z && !j))
+          m.quad(e,alongX?a:d,alongX?[a[0],top,a[2]]:[d[0],top,d[2]],[e[0],top,e[2]],alongX?[-1,0,0]:[0,0,-1],wall,Mat.Concrete,[0,0,1,1]);
+        if ((alongX && x===cols-1 && i===cuts-1) || (!alongX && z===rows-1 && j===cuts-1))
+          m.quad(c,alongX?d:a,alongX?[d[0],top,d[2]]:[a[0],top,a[2]],[c[0],top,c[2]],alongX?[1,0,0]:[0,0,1],wall,Mat.Concrete,[0,0,1,1]);
+      }
+    }
+  }
   // Entrance.
   const [ex, ez] = [[0, -1], [1, 0], [0, 1], [-1, 0]][b.side];
   const porch = (width: number, height: number): void => {
@@ -213,8 +256,8 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   switch (b.style) {
     case 0: {
       if (solid && !far) {
-        m.gable(x0, top, z0, x1, z1, 2.1, TILE[h % TILE.length], wall, Mat.Tiles);
-        m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
+        pitchedRoof(x1,z1,2.1,TILE[h % TILE.length]);
+        if (roofed(x0+1.2,z0+1.4)) m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
       }
       porch(1.1, 2.1);
       break;
@@ -263,7 +306,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     case 7: {
       const bx = x0 + sx * 2, bz = z0 + sz * 3;
-      if (has(0, 0, 0) && has(1, 0, 2)) m.gable(x0, top, z0, bx, bz, 2.6, rgb(0x5b5f63), wall, Mat.Tiles);
+      if (has(0, 0, 0) && has(1, 0, 2)) pitchedRoof(bx,bz,2.6,rgb(0x5b5f63));
       if (b.integrity > 0.4) {
         m.lathe(bx + 2, y0, z0 + 2, [[1.5, 0], [1.5, 7], [0.9, 8.1], [0, 8.6]], 12, STEEL, Mat.Metal);
         m.lathe(bx + 5.6, y0, z0 + 2, [[1.5, 0], [1.5, 6], [0.9, 7.1], [0, 7.6]], 12, STEEL, Mat.Metal);
@@ -338,7 +381,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       columns(m, b, x0, x1, z0, z1, y0, ex, ez, far);
       break;
     case 17:
-      if (solid) m.gable(x0, top, z0, x1, z1, 2.4, rgb(0x4f5941), wall, Mat.Tiles);
+      if (solid || roofDamage) pitchedRoof(x1,z1,2.4,rgb(0x4f5941));
       porch(2.4, 2.5);
       break;
     case 18: {
@@ -383,7 +426,7 @@ function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number,
   const nx = b.w * 2, nz = b.d * 2, t = 0.22, h = 0.55;
   const has = (x: number, z: number): boolean => (at(x, floors - 1, z) & 1) === 1;
   for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) {
-    if (!has(x, z)) continue;
+    if (!has(x, z) || Interior.of(b)?.slab(z*nx+x,floors)===2) continue;
     const a = x0 + x * sx, c = a + sx, p = z0 + z * sz, q = p + sz;
     if (!has(x, z - 1)) m.box(a, top, p, c, top + h, p + t, color, Mat.Concrete);
     if (!has(x, z + 1)) m.box(a, top, q - t, c, top + h, q, color, Mat.Concrete);
@@ -503,6 +546,7 @@ export function fireVents(b: Building): number[][] {
     for (let side = 0; side < 4; side++) {
       const dx = [0,1,0,-1][side], dz = [-1,0,1,0][side];
       const x = c % nx, z = Math.floor(c / nx);
+      if (inside?.wallDamage(c,y,side) === 'bow') continue;
       const torn = !!(b.scars[i] & (4 << side));
       if (!torn && (!inside?.blown(c, y, side) || inside.present(inside.next(c, side), y))) continue;
       points.push([b.x * CELL + INSET + (x + .5) * sx + dx * (sx / 2 + .28),

@@ -2,7 +2,7 @@ import type { Building } from './buildings';
 import type { MeshWriter } from './mesh';
 import { clamp, hash, rand } from './math';
 import { CELL } from './protocol';
-import { tornPlate, toss, type Box, type Move } from './wreck';
+import { bowedPlate, deflection, slabOpening, tornPlate, toss, type Box, type Move } from './wreck';
 
 /*
  * Interiors are a pure function of the building: kind, seed and planned modules. Nothing is stored,
@@ -208,7 +208,7 @@ export class Interior {
       const solid = f.solids.length;
       this.furnish(f, c, y);
       // What lies about on the floor can be climbed over.
-      if (this.mess(c, y) > 1) f.solids.length = solid;
+      if (this.mess(c, y) > 1 || this.holed(c,y)) f.solids.length = solid;
     }
     return f;
   }
@@ -231,9 +231,58 @@ export class Interior {
     const k = y * this.layer + c;
     return this.mess(c, y) === 3 && ((this.b.scars[k] & 60) !== 0 || (this.b.modules[k] & 6) !== 0);
   }
-  private holed(c: number, y: number): boolean { return y > 0 && c !== this.stairs && (this.scar(c, y) & 128) !== 0; }
+  // One state per horizontal span, including stepped and flat roofs.
+  // A column transfers load vertically; sound adjacent spans can bridge one gap.
+  private spans?: Uint8Array;
+  slab(c: number, y: number): number {
+    if (c < 0 || y < 1 || y > this.b.floors || (c === this.stairs && y <= this.top)) return 0;
+    if (!this.spans) {
+      const spans = this.spans = new Uint8Array((this.b.floors+1)*this.layer);
+      const bearing = new Float32Array(this.layer).fill(1);
+      const local = new Float32Array(this.layer);
+      for (let level=0;level<this.b.floors;level++) {
+        for (let j=0;j<this.layer;j++) {
+          const idx=level*this.layer+j, v=this.b.modules[idx], s=this.b.scars[idx];
+          const wear=(v>>1)&3, width=(v>>3)&15;
+          const capacity=width===15 ? 0 : 1-wear*.18-((s & 64) ? .23 : 0)-((s & 60) ? .16 : 0);
+          local[j]=this.present(j,level) ? Math.max(0,capacity)*bearing[j] : 0;
+        }
+        for (let j=0;j<this.layer;j++) {
+          if (!this.present(j,level)) { bearing[j]=1; continue; }
+          let sides=0;
+          for (let s=0;s<4;s++) sides+=local[this.next(j,s)]||0;
+          const strength=Math.min(1,local[j]+sides*.13);
+          bearing[j]=Math.min(1,strength*1.36);
+          const index=(level+1)*this.layer+j;
+          const roof=!this.planned(j,level+1);
+          const stress=1-strength+(roof ? .09 : 0);
+          if (this.scar(j,level+1)&128) spans[index]=2;
+          else if (stress>.64) spans[index]=2;
+          else if (stress>.32) spans[index]=1;
+        }
+      }
+    }
+    return this.spans[y*this.layer+c];
+  }
+  private holed(c:number,y:number):boolean { return this.slab(c,y)===2; }
+
+  // Both rooms must agree about a shared partition.
+  wallDamage(c:number,y:number,side:number): 'intact'|'bow'|'tear'|'fall' {
+    const n=this.next(c,side), external=!this.planned(n,y);
+    const failed=(j:number)=>((this.b.modules[y*this.layer+j]>>3)&15)===15;
+    if (external) {
+      if (!this.breached(c,y,side)) return 'intact';
+      if (failed(c)) return 'fall';
+      const width=(this.b.modules[y*this.layer+c]>>3)&15;
+      return width<12 && rand(this.b.seed+c*73+y*373+side*11)<.36 ? 'bow':'tear';
+    }
+    if (this.holed(c,y) && this.holed(n,y) || failed(c) && failed(n)) return 'fall';
+    if (!((this.scar(c,y)|this.scar(n,y))&64) && !this.holed(c,y) && !this.holed(n,y)) return 'intact';
+    const roll=rand(this.b.seed+Math.min(c,n)*137+y*97+side%2);
+    return roll<.39 ? 'bow' : roll<.77 ? 'tear':'fall';
+  }
   private wrecked(c: number, y: number): boolean {
-    return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.holed(c, y + 1) || [0, 1, 2, 3].some((s) => this.breached(c, y, s)));
+    return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.slab(c,y)>0 || this.slab(c,y+1)>0 || [0, 1, 2, 3].some((s) => this.breached(c, y, s)));
   }
   /** Whether the real room has to be drawn although nobody is close: it can be seen through holes and empty frames. */
   exposed(c: number, y: number): boolean {
@@ -378,9 +427,22 @@ export class Interior {
       const e = this.edge(f, c, y, s), half = (s % 2 ? this.sz : this.sx) / 2;
       const wall = (u0: number, u1: number, h0: number, h1: number, t: number, solid: boolean): void => this.put(f, c, y, s, Math.min(u0, u1) - 0.006, Math.max(u0, u1) + 0.006, e > 2 ? 0.02 : 0, t, h0, h1, paint, In.Plain, solid);
       if (e === 0) continue;
-      if (this.breached(c, y, s)) continue;
-      const n = this.next(c, s);
-      if (e < 3 && n >= 0 && (this.scar(c, y) | this.scar(n, y)) & 64) { f.tears.push({ cell: c, side: s, color: paint }); continue; }
+      const damage = this.wallDamage(c,y,s);
+      if (damage !== 'intact') {
+        if (damage === 'bow') {
+          // Keep the bent panel solid. Five slices follow its bowed footprint.
+          const [mx,mz]=this.centre(c), [dx,dz]=DIR[s];
+          const offset=(dx ? this.sx : this.sz)/2;
+          for (let j=-2;j<=2;j++) {
+            const u=j*half*.4, depth=offset-(e>2 ? .5 : s<2 ? .32 : -.32)*deflection(j*.4,0);
+            const x=mx+dx*depth-dz*u, z=mz+dz*depth+dx*u;
+            const rx=dx ? .15 : half*.2, rz=dz ? .15 : half*.2;
+            f.solids.push({x0:x-rx,x1:x+rx,z0:z-rz,z1:z+rz});
+          }
+        }
+        if (e<3) f.tears.push({cell:c,side:s,color:paint});
+        continue;
+      }
       if (e === 1) wall(-half, half, 0, FLOOR, WALL, true);
       else if (e === 3 && this.blank(c, y)) wall(-half, half, 0, FLOOR, WALL, true);
       else if (e === 3) {
@@ -420,12 +482,13 @@ export class Interior {
     const [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR;
     const light = SUSPENDED.has(kind);
     if (c === this.stairs && y <= this.top) this.steps(f, y);
-    else if (this.holed(c, y)) f.tears.push({ cell: c, side: -1, color: C.concrete });
+    else if (this.slab(c, y)) f.tears.push({ cell: c, side: -1, color: C.concrete });
     else {
       const mat = TILED.has(kind) ? In.Tiles : BARE.has(kind) ? In.Plain : In.Planks;
       f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base - 0.02, y1: base + 0.02, color: BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.beige : C.pine, mat, cell: c, item: 0 });
     }
-    if (!this.holed(c, y + 1) && (c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
+    if (!this.planned(c,y+1) && this.slab(c,y+1)) f.tears.push({cell:c,side:-2,color:C.concrete});
+    if (!this.slab(c, y + 1) && (c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
       f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base + (light && this.mess(c, y) > 1 ? 2.95 : 2.88), y1: base + 2.96, color: light && this.mess(c, y) > 1 ? C.concrete : C.white, mat: light && this.mess(c, y) < 2 ? In.Tiles : In.Plain, cell: c, item: 0 });
       if (this.mess(c, y) < 2) f.pieces.push({ x0: cx - 0.3, x1: cx + 0.3, z0: cz - 0.3, z1: cz + 0.3, y0: base + 2.8, y1: base + 2.88, color: C.lamp, mat: In.Lamp, cell: c, item: 0 });
     }
@@ -721,7 +784,7 @@ export class Interior {
   // ---- moving about ---------------------------------------------------------------------------------
 
   /** Height of the floor or the stairs under a point close to `y`, or null. */
-  private support(x: number, z: number, y: number): number | null {
+  support(x: number, z: number, y: number): number | null {
     const c = this.cellAt(x, z), rel = y - this.b.y;
     if (c < 0) return null;
     if (c === this.stairs && this.top > 0) {
@@ -736,7 +799,12 @@ export class Interior {
       return best === null ? null : this.b.y + best;
     }
     const k = Math.round(rel / FLOOR), [mx, mz] = this.centre(c);
-    if (this.holed(c, k) && Math.abs(x - mx) < this.sx * 0.28 && Math.abs(z - mz) < this.sz * 0.28) return this.b.y + (k - 1) * FLOOR;
+    if (this.present(c,k) && this.slab(c,k)) {
+      let level=k;
+      while (this.holed(c,level) && slabOpening(hash(this.b.seed+c*31+level),this.sx,this.sz,x-mx,z-mz)) level--;
+      const sag=this.slab(c,level)===1 ? .29*deflection((x-mx)*2/this.sx,(z-mz)*2/this.sz) : 0;
+      return this.b.y + level*FLOOR - sag;
+    }
     return Math.abs(k * FLOOR - rel) < STEP_UP * 1.6 && this.present(c, k) ? this.b.y + k * FLOOR : null;
   }
 
@@ -764,10 +832,10 @@ export class Interior {
     const back = new Map<number, number>([[start, -1]]), queue = [start];
     for (let k = 0; k < queue.length && !back.has(goal); k++) {
       const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.floor(y);
-      const visit = (n: number): void => { if (!back.has(n)) { back.set(n, at); queue.push(n); } };
+      const visit = (n: number): void => { if (!this.holed(n%this.layer, Math.floor(n/this.layer)) && !back.has(n)) { back.set(n, at); queue.push(n); } };
       for (let s = 0; s < 4; s++) {
         const n = this.next(c, s), e = this.edge(f, c, y, s);
-        if ((e === 0 || e === 2) && n !== this.stairs && c !== this.stairs && this.present(n, y)) visit(y * this.layer + n);
+        if ((e === 0 || (e === 2 && this.wallDamage(c,y,s)!=='bow') || this.wallDamage(c,y,s)==='fall') && n !== this.stairs && c !== this.stairs && this.present(n, y)) visit(y * this.layer + n);
       }
       if (c === this.landing) for (const d of [-1, 1]) if (y + d >= 0 && y + d <= this.top && this.present(this.stairs, Math.min(y, y + d))) visit((y + d) * this.layer + c);
     }
@@ -794,7 +862,7 @@ export class Interior {
 
   /** Every place someone can be at, on all floors that can be reached. */
   spots(): Spot[] {
-    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots);
+    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots.filter(p=>!this.holed(p.cell,y)));
       const calm = this.all.filter((s) => this.mess(s.cell, s.floor) < 2);
       if (calm.length) this.all = calm; }
     return this.all;
@@ -852,7 +920,7 @@ export class Interior {
       m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, floor, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
       m.box(x - w, 0, z - w * 0.7, x + w, h, z + w * 0.7, big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
     }
-    if (SUSPENDED.has(kind) && level > 1) {
+    if (SUSPENDED.has(kind) && level > 1 && !this.slab(c,y+1)) {
       const top = floor + 2.84, nx = Math.max(3, Math.round(this.sx / 0.9)), nz = Math.max(3, Math.round(this.sz / 0.9)), w = this.sx / nx, d = this.sz / nz, [cx, cz] = this.centre(c);
       for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
         const k = 500 + (j * nx + i) * 5, x0 = cx - this.sx / 2 + i * w + 0.02, z0 = cz - this.sz / 2 + j * d + 0.02, x1 = x0 + w - 0.04, z1 = z0 + d - 0.04, stays = level === 3 ? 0.15 : 0.5;
@@ -869,16 +937,50 @@ export class Interior {
     m.move = null; m.flags = 0;
   }
 
+  /** Persistent chunks on the first intact surface below the failed panel. */
+  private fragments(m:MeshWriter,c:number,y:number,seed:number,color:number,count=8):void {
+    while (this.holed(c,y)) y--;
+    const room=this.bounds(c), floor=this.b.y+y*FLOOR+.02;
+    for(let j=0;j<count;j++){
+      const k=seed+j*7, x=room.x0+rand(k)*(room.x1-room.x0), z=room.z0+rand(k+1)*(room.z1-room.z0);
+      const a=.12+rand(k+2)*.5, b=a*.62, h=.07+.15*rand(k+3);
+      const box={x0:x-a,x1:x+a,y0:0,y1:h,z0:z-b,z1:z+b};
+      m.move=toss(box,room,floor,rand(k+4)*6.28,rand(k+5)*.85,0,0);
+      m.box(x-a,0,z-b,x+a,h,z+b,j%3 ? C.concrete : color,In.Plain,true);
+      if(j%3===0) m.box(x-a,h,z-.016,x+a,h+.022,z+.016,C.iron,In.Plain,true);
+    }
+    m.move=null;
+  }
+
   private tear(m: MeshWriter, t: Tear, y: number): void {
     const { cell: c, side } = t, [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR, lamp: [number, number] = [cx, cz], core = { color: C.concrete, mat: In.Plain as number, iron: C.iron, ironMat: In.Plain as number };
     m.flags = 8; m.lamp = lamp;
     if (side < 0) {
-      const flat = { color: C.concrete, mat: In.Plain as number, lamp };
-      tornPlate(m, (u, h, v) => [cx + u, base + 0.02 - v, cz + h], this.sx, this.sz, 0.16, hash(this.b.seed + c * 31 + y), { ...flat, normal: [0, 1, 0] }, { ...flat, normal: [0, -1, 0] }, core);
+      const level=y+(side===-2?1:0), seed=hash(this.b.seed+c*31+level);
+      const flat={color:C.concrete,mat:In.Plain as number,lamp};
+      const up={...flat,normal:[0,1,0] as [number,number,number]}, down={...flat,normal:[0,-1,0] as [number,number,number]};
+      const fractured=this.holed(c,level);
+      const at=(u:number,h:number,v:number):[number,number,number]=>{
+        const sag=fractured ? deflection(2*u/this.sx,2*h/this.sz)*(.44+.27*Math.sin(5*u+2*h)) : 0;
+        return [cx+u,this.b.y+level*FLOOR+.02-v-sag,cz+h];
+      };
+      if (!fractured) bowedPlate(m,at,this.sx,this.sz,.16,.29,seed,up,down);
+      else {
+        tornPlate(m,at,this.sx,this.sz,.16,seed,up,down,core);
+        this.fragments(m,c,level-1,seed,C.concrete);
+      }
     } else {
-      // Both rooms draw their own half of the wall around the same hole.
       const [dx, dz] = DIR[side], half = (dx ? this.sx : this.sz) / 2, w = dx ? this.sz : this.sx, id = Math.min(c, this.next(c, side)) * 4 + (side % 2), flip = side > 1 ? -1 : 1;
+      const mode=this.wallDamage(c,y,side), seed=hash(this.b.seed+id*131+y*17);
+      if (mode==='bow') {
+        if (side<2) bowedPlate(m,(u,h,v)=>[cx+dx*(half-WALL+v)-dz*u,base+1.5+h,cz+dz*(half-WALL+v)+dx*u],
+          w,FLOOR,2*WALL,-.32,seed,{color:t.color,mat:In.Plain,lamp,normal:[-dx,0,-dz]},
+          {color:C.concrete,mat:In.Plain,lamp,normal:[dx,0,dz]});
+      } else if (mode==='fall') this.fragments(m,c,y,seed,t.color);
+      else {
+      this.fragments(m,c,y,seed,t.color,3);
       tornPlate(m, (u, h, v) => { const o = half - WALL + v; u *= flip; return [cx + dx * o - dz * u, base + 1.5 + h, cz + dz * o + dx * u]; }, w, FLOOR, WALL, hash(this.b.seed + id * 131 + y * 17), { color: t.color, mat: In.Plain, lamp, normal: [-dx, 0, -dz] }, null, core);
+      }
     }
     m.flags = 0;
   }
@@ -899,6 +1001,13 @@ export class Interior {
         m.flags = this.wrecked(p.cell, y) ? 8 : 0;
         if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
+        if(p.item && this.slab(p.cell,y)){
+          let lower=y;
+          while (this.holed(p.cell,lower)) lower--;
+          const shift=(lower-y)*FLOOR-(this.slab(p.cell,lower)===1 ? .17 : 0);
+          m.move=m.move ? [...m.move] : [1,0,0,0,0,1,0,0,0,0,1,0];
+          m.move[7]+=shift;
+        }
         if (p.mat === In.Soft) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
         else if (!p.item && !m.move && (m.flags & 8) !== 0) {
           // Hide white plaster end caps behind the torn outer skin.

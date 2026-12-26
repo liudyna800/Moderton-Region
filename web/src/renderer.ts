@@ -184,6 +184,7 @@ export class Renderer {
     for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
     this.rooms.clear();
     this.smokers.clear();
+    this.falling.length=0;
     this.cellTex = texture(gl, gl.RGBA8UI, size, size, gl.NEAREST);
     this.heightTex = texture(gl, gl.R32F, size + 1, size + 1, gl.NEAREST);
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
@@ -275,6 +276,30 @@ export class Renderer {
     }
   }
 
+  private falling: {x:number; y:number; z:number; scale:number; start:number; duration:number; spin:number}[] = [];
+
+  /** Compare snapshots, so loading a damaged world does not replay the collapse. */
+  private releaseSlabs(old:Building, b:Building):void {
+    if (old.handle!==b.handle || old.floors!==b.floors || !b.scars.some(v=>v>1)) return;
+    const before=Interior.of(old), after=Interior.of(b);
+    if (!before || !after) return;
+    for(let y=1;y<=b.floors;y++) for(let c=0;c<after.layer;c++){
+      if (this.falling.length>=320) return;
+      if (after.slab(c,y)!==2 || before.slab(c,y)===2) continue;
+      const [cx,cz]=after.centre(c);
+      let below=y-1;
+      while (after.slab(c,below)===2) below--;
+      const duration=Math.sqrt(2*((y-below)*3-.15)/9.81);
+      for(let j=0;j<8;j++){
+        const seed=hash(b.seed+c*4099+y*131+j);
+        const x=cx+(rand(seed)-.5)*after.sx*.5, z=cz+(rand(seed+1)-.5)*after.sz*.5;
+        const start=this.clock+.2*rand(seed+2);
+        this.falling.push({x,z,y:b.y+y*3,scale:.29+rand(seed+3)*.67,start,duration,spin:rand(seed+4)*8-4});
+        if (j%2===0) this.particles.emit(P.Dust,start+duration,x,b.y+below*3+.15,z,0,1,0,1.2,1.1);
+      }
+    }
+  }
+
   private applyBuildings(d: Uint32Array): void {
     const f = new Float32Array(d.buffer);
     let at = 1;
@@ -293,6 +318,7 @@ export class Renderer {
           scars: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4) * 2) * 4, total).slice(),
         };
         at += 16 + Math.ceil(total / 4) * 3;
+        if (old) this.releaseSlabs(old,b);
         this.buildings.set(slot, b);
         const c = this.chunkOf(b);
         c.slots.add(slot);
@@ -624,7 +650,8 @@ export class Renderer {
     const gl = this.gl, f = this.floats, u = this.words, a = this.alpha;
     let at = HEADER + (u[4] + u[5] + u[6] + u[7]) * AGENT_WORDS;
     const shots = u[8], debris = u[9];
-    const need = (shots + debris) * 12;
+    if (this.falling.length) this.falling=this.falling.filter(p=>this.clock-p.start<p.duration);
+    const need = (shots + debris + this.falling.length) * 12;
     if (!need) return;
     if (this.propData.length < need) this.propData = new Float32Array(need * 2);
     const d = this.propData;
@@ -651,7 +678,12 @@ export class Renderer {
       d.set([lerp(f[at], f[at + 3], a), lerp(f[at + 1], f[at + 4], a), lerp(f[at + 2], f[at + 5], a), f[at + 6], f[at + 8], f[at + 9], f[at + 10], f[at + 7], g * 1.1, g, g * 0.92, 1], o * 12);
       o++;
     }
-    lists.push(['chunk', first, debris]);
+    for(const piece of this.falling){
+      const t=Math.max(0,this.clock-piece.start), size=piece.scale;
+      d.set([piece.x,piece.y-4.905*t*t,piece.z,piece.spin*t,size,.17,size*.73,piece.spin*t*.7,.46,.43,.39,1],o*12);
+      o++;
+    }
+    lists.push(['chunk', first, o-first]);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.propVbo);
     gl.bufferData(gl.ARRAY_BUFFER, d, gl.STREAM_DRAW, 0, o * 12);
     p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night).i('u_wind', 0);

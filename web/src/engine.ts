@@ -203,6 +203,13 @@ export class ModertonEngine {
       this.lastSeen = null;
     }
     const b = this.body;
+    // A floor can fail underneath a stationary player.
+    for (const building of this.renderer.buildings.values()) {
+      if (b.x < building.x*CELL || b.z < building.z*CELL || b.x > (building.x+building.w)*CELL || b.z > (building.z+building.d)*CELL) continue;
+      const inside=Interior.of(building);
+      if (inside) b.y=inside.support(b.x,b.z,b.y) ?? b.y;
+      break;
+    }
     const [mx, mz] = k.move(), len = Math.hypot(mx, mz);
     if (len > 0.05) {
       const speed = (k.held('ShiftLeft') || Math.hypot(k.stick.x, k.stick.y) > 0.95 ? 5.2 : 2.4) * Math.min(1, len), s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);

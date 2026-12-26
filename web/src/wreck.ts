@@ -97,3 +97,56 @@ export function toss(b: Box, room: { x0: number; z0: number; x1: number; z1: num
   for (let a = 0; a < 3; a++) out.push(r[a * 3], r[a * 3 + 1], r[a * 3 + 2], o[a] - r[a * 3] * cx - r[a * 3 + 1] * cy - r[a * 3 + 2] * cz);
   return out;
 }
+
+/** Edges stay anchored while the middle of the panel bows. */
+export function deflection(x: number, y: number): number {
+  return Math.max(0, 1 - x*x) * Math.max(0, 1 - y*y);
+}
+
+/** Continuous reinforced panel with a patch of spalled cover. The two
+ * directions of reinforcement follow the curvature of the remaining core. */
+export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thick: number,
+  depth: number, seed: number, front: Skin, back: Skin): void {
+  const prev = m.lamp, uv: [number,number,number,number] = [0,0,1,1];
+  const p = (x: number, y: number, d: number) => at(w*x/2, h*y/2, d + depth*deflection(x,y));
+  const normal = (a: P3, b: P3, c: P3, ref: P3): P3 => {
+    const u = b.map((v,i)=>v-a[i]), v = c.map((q,i)=>q-a[i]);
+    const x=u[1]*v[2]-u[2]*v[1], y=u[2]*v[0]-u[0]*v[2], z=u[0]*v[1]-u[1]*v[0];
+    const scale = (x*ref[0]+y*ref[1]+z*ref[2]<0 ? -1 : 1) / (Math.hypot(x,y,z)||1);
+    return [x*scale,y*scale,z*scale];
+  };
+  const offset = rand(seed+44) > .5 ? 0 : -1;
+  for (let i=-3;i<3;i++) for (let j=-3;j<3;j++) {
+    const x=i/3, y=j/3, X=(i+1)/3, Y=(j+1)/3;
+    const chipped = i>=offset && i<=offset+1 && (j===0 || j===-1 && rand(seed+i+10)>.38);
+    for (const skin of [front,back]) {
+      m.lamp=skin.lamp;
+      const d=skin===front ? 0 : thick;
+      const a=p(x,y,d), b=p(X,y,d), c=p(X,Y,d), e=p(x,Y,d);
+      const n=normal(a,b,e,skin.normal);
+      const color=chipped && skin===front ? 0x514c49 : skin.color;
+      m.quad(a,b,c,e,n,color,skin.mat,[(x+1)/2, .72*(1-Math.abs(y)), (X+1)/2, .72*(1-Math.abs(Y))]);
+      if (!chipped || skin!==front) continue;
+      // Follow the same triangle diagonals as the concrete so bars never float.
+      const point=(u:number,v:number):P3 => a.map((q,k)=>q+(b[k]-q)*Math.max(0,u-v)
+        +(e[k]-q)*Math.max(0,v-u)+(c[k]-q)*Math.min(u,v)+n[k]*.012) as P3;
+      for (const t of [.16,.5,.84]) for (const cross of [true,false]) {
+        const bar=(s:number,r:number)=>cross?point(s,r):point(r,s);
+        for (const [l,r] of [[0,t],[t,1]]) m.quad(bar(l,t-.013),bar(r,t-.013),
+          bar(r,t+.013),bar(l,t+.013),n,0x2c394b,skin.mat===21 ? 6 : skin.mat,uv);
+      }
+    }
+  }
+  m.lamp=prev;
+}
+
+/** Point-in-polygon against the exact opening used to draw a slab. */
+export function slabOpening(seed:number,w:number,h:number,x:number,z:number):boolean {
+  const ring=outline(seed,w,h,true,0);
+  let inside=false;
+  for(let i=0;i<ring.length;i++){
+    const a=ring[i], b=ring[(i+1)%ring.length];
+    if ((a.h>z)!==(b.h>z) && x<a.u+(b.u-a.u)*(z-a.h)/(b.h-a.h)) inside=!inside;
+  }
+  return inside;
+}

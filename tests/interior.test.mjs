@@ -208,3 +208,44 @@ test('a fallen outer wall never turns adjacent rooms into facades', async () => 
   }
   assert.ok(roof);
 });
+
+test('lost support bows, then breaks spans without deleting rooms', () => {
+  const base=buildings.find(b=>b.kind===1 && b.floors>=3);
+  const plan=Interior.of(base), n=plan.layer;
+  const c=[0,plan.nx-1].find(c=>c!==plan.stairs && plan.present(c,1));
+  const [x,z]=plan.centre(c);
+  const damaged=(width,wear,scar)=>{
+    const b={...base,modules:base.modules.slice(),scars:base.scars.slice()};
+    b.modules[c]=1 | wear<<1 | width<<3;
+    b.scars[c]=scar;
+    return Interior.of(b);
+  };
+  const weak=damaged(9,3,7);
+  assert.equal(weak.slab(c,1),1);
+  assert.ok(weak.support(x,z,base.y+3)<base.y+3);
+  const lost=damaged(15,3,7);
+  assert.equal(lost.slab(c,1),2);
+  assert.ok(lost.present(c,1));
+  assert.equal(lost.support(x,z,base.y+3),base.y);
+  assert.equal(lost.support(x+plan.sx*.499,z,base.y+3),base.y+3);
+  assert.equal(lost.slab(c,0),0);
+  assert.equal(plan.slab(c,1),0);
+  const modules=base.modules.slice(),scars=base.scars.slice();
+  const top=(base.floors-1)*n+c;
+  modules[top]=127; scars[top]=7;
+  const roof=Interior.of({...base,modules,scars});
+  assert.equal(roof.slab(c,base.floors),2);
+  assert.ok(roof.floor(base.floors-1).tears.some(t=>t.side===-2 && t.cell===c));
+});
+
+test('a partition and its reverse share the same failure mode',()=>{
+  const base=buildings.find(b=>b.kind===1 && b.floors>=3);
+  const seen=new Set();
+  for(let seed=0;seed<40;seed++){
+    const i=Interior.of({...base,seed,scars:base.modules.map(m=>m&1?71:0)});
+    const state=i.wallDamage(0,0,1);
+    assert.equal(state,i.wallDamage(1,0,3));
+    seen.add(state);
+  }
+  assert.deepEqual(seen,new Set(['bow','tear','fall']));
+});

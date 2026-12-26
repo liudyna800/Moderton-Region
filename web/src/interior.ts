@@ -426,6 +426,13 @@ export class Interior {
     return s === 5 ? 1 : (s === 3 || s === 4) && y === 0 && side === this.b.side ? 2 : 0;
   }
 
+  /** Window of an outer wall as a part of its half-width and half-height, null where there is none. */
+  opening(c: number, y: number, side: number): { x: number; y0: number; y1: number } | null {
+    if (this.blank(c, y) || y === 0 && c === this.entry && side === this.b.side) return null;
+    const [x, lo, hi] = [[0.52, 0.9, 2.46], [0.94, 0.15, 2.79], [0.88, 0.36, 2.28]][this.windowType(y, side)];
+    return { x, y0: 2 * lo / FLOOR - 1, y1: 2 * hi / FLOOR - 1 };
+  }
+
   private walls(f: Floor, c: number, y: number): void {
     const kind = f.rooms[f.room[c]].kind;
     const paint = BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.white : PAPER[this.paper(f.room[c], y)];

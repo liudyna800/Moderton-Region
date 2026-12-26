@@ -218,7 +218,7 @@ export class Interior {
     }
     for (let c = 0; c < layer; c++) if (this.planned(c, y) && f.room[c] < 0) add('storage', 900 + c, [c]);
     this.connect(f, y);
-    for (let c = 0; c < layer; c++) if (this.present(c, y)) { this.walls(f, c, y); this.furnish(f, c, y); }
+    for (let c = 0; c < layer; c++) if (this.present(c, y)) { this.walls(f, c, y); this.tuck(f, c, y); this.furnish(f, c, y); }
     return f;
   }
 
@@ -349,6 +349,15 @@ export class Interior {
     if ((c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
       f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base + 2.88, y1: base + 2.96, color: C.white, mat: In.Plain, cell: c, item: 0 });
       f.pieces.push({ x0: cx - 0.3, x1: cx + 0.3, z0: cz - 0.3, z1: cz + 0.3, y0: base + 2.8, y1: base + 2.88, color: C.lamp, mat: In.Lamp, cell: c, item: 0 });
+    }
+  }
+
+  /** Keeps floors and wall ends behind the outer shell. */
+  private tuck(f: Floor, c: number, y: number): void {
+    const [cx, cz] = this.centre(c), hx = this.sx / 2 - 0.02, hz = this.sz / 2 - 0.02;
+    for (let s = 0; s < 4; s++) if (this.edge(f, c, y, s) >= 3) for (const p of f.pieces) if (p.cell === c) {
+      if (s === 0) p.z0 = Math.max(p.z0, cz - hz); else if (s === 2) p.z1 = Math.min(p.z1, cz + hz);
+      else if (s === 1) p.x1 = Math.min(p.x1, cx + hx); else p.x0 = Math.max(p.x0, cx - hx);
     }
   }
 

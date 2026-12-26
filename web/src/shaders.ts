@@ -199,7 +199,7 @@ void main(){
   if(pane==1)glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),crack(f,lo,hi,id,seed)*.55);
   if(pane==3){glass=lit(cover(f,lo,hi,seed),v_p,n,1.);if(on&&seed<=.4)glass+=lamp*.12*u_night;}
   vec3 mull=v_mat==0&&dist<90.?vec3(step(abs(f.x-.5),.012)):vec3(0);
-  if(mull.x>0.&&pane<2){win*=.0;alb=vec3(.7);}
+  if(mull.x>0.&&win>0.&&pane<2){win*=.0;alb=vec3(.7);}
   vec3 base=lit(alb,v_p,n,1.);
   if(wear>0){float s=ns(q*.9+float(v_slot))*.6+ns(q*2.7)*.4;float w=smoothstep(1.-float(wear)*.24,1.02-float(wear)*.2,s+.25);base*=mix(1.,.28,w);}
   base=mix(base,glass,win);

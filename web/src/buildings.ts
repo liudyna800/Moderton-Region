@@ -364,12 +364,14 @@ function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => bool
 }
 
 function columns(m: MeshWriter, b: Building, x0: number, x1: number, z0: number, z1: number, y0: number, ex: number, ez: number, far: boolean): void {
+  const door = Interior.of(b)?.front();
   if (far || b.integrity < 0.5) return;
   const n = 6, height = Math.min(b.floors, 2) * FLOOR;
   for (let k = 0; k < n; k++) {
     const t = (k + 0.5) / n;
     const x = ez ? x0 + (x1 - x0) * t : ex > 0 ? x1 + 0.45 : x0 - 0.45;
     const z = ez ? (ez > 0 ? z1 + 0.45 : z0 - 0.45) : z0 + (z1 - z0) * t;
+    if (door && Math.hypot(x - door[0], z - door[1]) < 1.9) continue;
     m.lathe(x, y0, z, [[0.38, 0], [0.3, 0.3], [0.26, height - 0.4], [0.4, height]], 8, rgb(0xf3eee2), Mat.Concrete);
   }
 }

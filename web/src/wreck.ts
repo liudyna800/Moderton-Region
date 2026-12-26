@@ -56,7 +56,7 @@ export function tornPlate(m: MeshWriter, at: Surface, w: number, h: number, thic
     // Sparse snapped bars and longer hanging cables. Bend in world Y
     // so gravity still works on horizontal slabs.
     const key = seed + 200 + k * 10;
-    if (rand(key) > .1 + .24 * rand(seed + 99)) continue;
+    if (m.light || rand(key) > .1 + .24 * rand(seed + 99)) continue;
     const cable = rand(key + 1) < .28 && (a.h > 0 || front?.normal[1]);
     const steps = cable ? 5 : 2;
     const length = .13 + rand(key + 2) * (cable ? .68 : .43);
@@ -145,7 +145,7 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
       const n=normal(a,b,e,skin.normal);
       const color=chipped && skin===front ? 0x514c49 : skin.color;
       m.quad(a,b,c,e,n,color,skin.mat,[(x+1)/2, .72*(1-Math.abs(y)), (X+1)/2, .72*(1-Math.abs(Y))]);
-      if (!chipped || skin!==front) continue;
+      if (!chipped || skin!==front || m.light) continue;
       // Follow the same triangle diagonals as the concrete so bars never float.
       const point=(u:number,v:number):P3 => a.map((q,k)=>q+(b[k]-q)*Math.max(0,u-v)
         +(e[k]-q)*Math.max(0,v-u)+(c[k]-q)*Math.min(u,v)+n[k]*.012) as P3;

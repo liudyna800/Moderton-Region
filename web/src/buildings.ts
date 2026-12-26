@@ -17,6 +17,11 @@ export interface Building {
   scars: Uint8Array;
   /** Vertices of the last build, valid while `open` stays the same: near and far. */
   mesh?: { open: boolean; near: Uint8Array; far: Uint8Array };
+  /** Rooms seen through the damage, and whether they were written without the small things. */
+  wreck?: { light: boolean; data: Uint8Array };
+  /** When the damage last changed, on the clock of the renderer. */
+  hurt?: number;
+  coarse?: boolean;
   /** The front door stands open because the camera is close and the rooms are drawn. */
   open?: boolean;
 }
@@ -42,6 +47,13 @@ export function wallColor(style: number, seed: number): number {
   if (style === 1) return PANEL[h % PANEL.length];
   if (style === 2) return TOWER[h % TOWER.length];
   return BASE[style] ?? CONCRETE;
+}
+
+/** Writes the rooms that can be seen through the damage. */
+export function writeWreck(m: MeshWriter, b: Building, light: boolean): void {
+  m.light = light;
+  Interior.of(b)?.write(m, 0, b.floors - 1, true);
+  m.light = false;
 }
 
 /** Writes one building. `far` keeps only the silhouette for distant chunks. */
@@ -186,7 +198,6 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     while (at(x, y + n, z) & 128) n++;
     heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
   }
-  if (inside && b.scars.some((s) => s > 1)) { inside.write(m, 0, floors - 1, true); m.slot = b.slot; }
   if (!built) {
     if (!far && b.floors > 0) {
       // Scaffolding and a crane for tall sites.

@@ -224,6 +224,14 @@ impl World {
                 self.contaminate(f(1), f(2), f(3).clamp(8.0, 1000.0));
                 1.0
             }
+            22 if self.cities.is_empty() && self.countries.is_empty() => {
+                self.frontier = true;
+                self.cfg.max_people = 500_000;
+                1.0
+            }
+            23 if self.frontier => self.pioneers(i(1), i(2), u(3).clamp(4, 100)).map_or(-1.0, |k| k as f64),
+            23 => -1.0,
+            24 => self.starting_site().map_or(-1.0, |i| i as f64),
             // Nearest person outdoors, for picking with the pointer.
             21 => {
                 let best = self

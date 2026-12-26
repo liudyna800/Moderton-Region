@@ -204,7 +204,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       // Scaffolding and a crane for tall sites.
       const top = y0 + (floors + 1) * FLOOR;
       for (const [x, z] of [[x0 - 0.4, z0 - 0.4], [x1 + 0.4, z0 - 0.4], [x0 - 0.4, z1 + 0.4], [x1 + 0.4, z1 + 0.4]]) m.box(x - 0.08, y0, z - 0.08, x + 0.08, top, z + 0.08, STEEL, Mat.Metal);
-      if (b.floors > 3) crane(m, x0 - 1, y0, z0 - 1, b.floors * FLOOR + 10, h);
+      if (b.floors > 3 || b.kind === 22 || b.w >= 3) crane(m, x0 - 1, y0, z0 - 1, b.floors * FLOOR + 10, h);
     }
     return;
   }
@@ -500,6 +500,17 @@ function crane(m: MeshWriter, x: number, y: number, z: number, h: number, seed: 
   const c = rgb(0xe0a82e);
   m.box(x - 0.4, y, z - 0.4, x + 0.4, y + h, z + 0.4, c, Mat.Metal);
   const along = seed % 2 === 0;
+  const point = (offset:number, elevation:number): [number,number,number] =>
+    [x + (along ? offset : 0), y + h + elevation, z + (along ? 0 : offset)];
+  // Boom stays, operator cab, trolley and suspended hook.
+  beam(m, point(0,0), point(0,3.4), .18, c);
+  for (const span of [-3.8,7,13.6]) beam(m, point(0,3.4), point(span,.45), .052, STEEL);
+  const [cx,cy,cz]=point(1.25,-1.5);
+  m.box(cx-.85,cy,cz-.85,cx+.85,cy+1.5,cz+.85,rgb(0x36536a),Mat.Metal);
+  const reach=6+seed%7, drop=-h*.35;
+  beam(m,point(reach,0),point(reach,drop),.055,STEEL);
+  const [hx,hy,hz]=point(reach,drop);
+  m.box(hx-.32,hy-.5,hz-.32,hx+.32,hy+.25,hz+.32,c,Mat.Metal);
   m.box(x - (along ? 4 : 0.3), y + h, z - (along ? 0.3 : 4), x + (along ? 14 : 0.3), y + h + 0.6, z + (along ? 0.3 : 14), c, Mat.Metal, true);
   m.box(x - (along ? 4 : 0.7), y + h - 1, z - (along ? 0.7 : 4), x - (along ? 2.4 : -0.7), y + h, z - (along ? -0.7 : 2.4), CONCRETE, Mat.Concrete, true);
 }

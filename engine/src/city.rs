@@ -183,6 +183,11 @@ impl World {
             supply += def.supply;
             demand += def.demand * 1.4;
         }
+        if self.frontier {
+            if housing < people.min(20.0) { return Some(HOUSE); }
+            if n[FARM as usize] == 0.0 { return Some(FARM); }
+            if n[SHOP as usize] == 0.0 { return Some(SHOP); }
+        }
         if demand > supply * 0.85 {
             return Some(if demand > 14_000.0 { NPP } else { CHP });
         }
@@ -239,6 +244,63 @@ impl World {
         None
     }
 
+    /// Prefer space for several blocks, and fall back to one on small islands.
+    pub fn starting_site(&mut self) -> Option<usize> {
+        let probe = self.rng.clone();
+        let site = self.city_site(0);
+        self.rng = probe;
+        if let Some((x,z)) = site {
+            let i = self.map.idx(x+PX/2,z+PZ/2)?;
+            if !self.map.is_water(i) { return Some(i); }
+        }
+        let n = self.map.n as i32;
+        for z in 1..n-PZ-1 {
+            for x in 1..n-PX-1 {
+                let i = self.map.idx(x+PX/2,z+PZ/2)?;
+                if !self.map.is_water(i) && self.block_ok(x,z,(0,0),0) { return Some(i); }
+            }
+        }
+        None
+    }
+
+    /// A tap inside a town adds residents. Else find a first block containing
+    /// the tap, before issuing a charter so rejected taps leave no empty state.
+    pub fn pioneers(&mut self, x: i32, z: i32, count: u32) -> Option<usize> {
+        let cell = self.map.idx(x, z)?;
+        let id = self.map.city[cell];
+        if self.population.saturating_add(count) > self.cfg.max_people || self.map.is_water(cell) {
+            return None;
+        }
+        if id != 0 {
+            let k = id as usize - 1;
+            if !self.cities.get(k)?.alive { return None; }
+            self.arrivals(k, count);
+            self.refresh_stats();
+            return Some(k);
+        }
+        if self.cities.len() >= 1000 { return None; }
+        let (a, b) = (0..=PX).flat_map(|i| (0..=PZ).map(move |j| (x-i, z-j)))
+            .filter(|&(a,b)| self.block_ok(a,b,(0,0),0))
+            .min_by_key(|&(a,b)| (x-a-PX/2).pow(2) + (z-b-PZ/2).pow(2))?;
+        let owner = self.cities.iter().filter(|c| c.alive && self.countries[c.country as usize].alive)
+            .min_by_key(|c| (c.cx-x).pow(2)+(c.cz-z).pow(2)).map(|c| c.country);
+        let country = match owner { Some(c) => c, None => self.add_country()? };
+        self.found_city(country, a, b, count).map(|id| id as usize - 1)
+    }
+
+    fn arrivals(&mut self, k: usize, count: u32) {
+        for _ in 0..count {
+            let family = self.rng.next();
+            let age = self.rng.range(19.0, 42.0);
+            let Some(i) = self.spawn(k as u16 + 1, age, family & 1 != 0, family) else { break };
+            let c = &self.cities[k];
+            self.people[i].x += (family % PX as u32) as f32 * CELL;
+            self.people[i].money = self.state_pays(c.country, 150.0);
+            self.find_home(i);
+            self.find_job(i);
+        }
+    }
+
     /// Founds a city with streets, buildings, companies and families.
     pub fn found_city(&mut self, country: u16, x: i32, z: i32, people: u32) -> Option<u16> {
         self.countries.get(country as usize).filter(|c| c.alive)?;
@@ -278,6 +340,17 @@ impl World {
         self.cities[k].cash = start * 0.5;
         self.cities[k].market = start * 0.5;
         self.add_block(k, (0, 0));
+        if self.frontier {
+            self.cities[k].stock[MATERIALS] += 1100.0;
+            self.build(k, HOUSE, 0.02);
+            self.build(k, BUILDERS, 0.02);
+            self.roads.rebuild(&self.map);
+            self.join_roads(k);
+            self.arrivals(k, people);
+            self.refresh_stats();
+            self.emit(Event::CityFounded, x as f32 * CELL, level, z as f32 * CELL, k as f32, country as f32, people as f32);
+            return Some(id);
+        }
         for _ in 0..people as usize + 200 {
             let Some(kind) = self.wanted(k, people as f32, people as f32 * 0.6) else { break };
             if self.build(k, kind, 1.0).is_none() {
@@ -515,6 +588,13 @@ impl World {
             for k in 0..self.cities.len() {
                 if self.cities[k].alive {
                     self.construct(k);
+                    if self.frontier && self.cfg.auto_growth && self.tick % 3600 == 0 && self.cities[k].alarm < self.tick {
+                        let s = &self.cities[k].stats;
+                        let space = s.housing.saturating_sub(s.people);
+                        if s.people > 0 && space > 0 && s.jobs > s.adults && !s.open_homes.is_empty() {
+                            self.settle(k, space.min(4 + s.people / 18));
+                        }
+                    }
                 }
             }
         }
@@ -555,6 +635,14 @@ impl World {
         for i in self.cities[k].buildings.clone() {
             let i = i as usize;
             if self.buildings[i].progress < 1.0 {
+                let speed = if self.frontier {
+                    let b = &self.buildings[i];
+                    if self.cities[k].stats.adults == 0 || b.fire > 0.0 || self.cities[k].alarm > self.tick { continue; }
+                    // Local crews do groundwork; people on site accelerate it.
+                    let hours = 2.0 + b.floors as f32 * 0.8 + self.def(b).cost * 0.012;
+                    let crew = 0.65 + b.occupants.min(6) as f32 * 0.25;
+                    speed * 14.0 * crew / hours
+                } else { speed };
                 let before = (self.buildings[i].progress * 8.0) as u32;
                 self.buildings[i].progress = (self.buildings[i].progress + speed).min(1.0);
                 if (self.buildings[i].progress * 8.0) as u32 != before {
@@ -577,13 +665,19 @@ impl World {
         if people < 1.0 {
             return;
         }
+        if self.frontier {
+            // Local gathering supplements materials produced by builders.
+            let stock = &mut self.cities[k].stock[MATERIALS];
+            *stock += (adults * 0.025).min(12.0).min((1800.0 - *stock).max(0.0));
+        }
         let building = self.cities[k].buildings.iter().filter(|&&i| self.buildings[i as usize].progress < 1.0).count();
         if building > 2 + people as usize / 600 {
             return;
         }
         let Some(kind) = self.wanted(k, people * 1.03, adults) else { return };
-        if self.pay_construction(k, self.defs[kind as usize].cost) {
-            self.build(k, kind, 0.02);
+        let cost = self.defs[kind as usize].cost;
+        if self.cities[k].stock[MATERIALS] >= cost && self.build(k, kind, 0.02).is_some() {
+            self.pay_construction(k, cost);
         }
     }
 

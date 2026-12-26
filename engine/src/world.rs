@@ -10,6 +10,9 @@ pub const WHEEL: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct World {
+    // The save header identifies the mode; keep the legacy postcard layout.
+    #[serde(skip)]
+    pub frontier: bool,
     pub cfg: Config,
     pub seed: u32,
     pub tick: u32,
@@ -65,6 +68,7 @@ impl World {
         let mut roads = Roads::default();
         roads.rebuild(&map);
         World {
+            frontier: false,
             cfg: Config::default(),
             seed,
             tick: 14_400 / 24 * 7,
@@ -440,15 +444,17 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = b"MDRE\x05".to_vec();
+        let mut out = (if self.frontier { b"MDRE\x06" } else { b"MDRE\x05" }).to_vec();
         out.extend(postcard::to_allocvec(self).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
-        let body = old.as_deref().or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
+        let frontier = bytes.strip_prefix(b"MDRE\x06");
+        let body = frontier.or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
+        w.frontier = frontier.is_some();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
         w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some()).collect();

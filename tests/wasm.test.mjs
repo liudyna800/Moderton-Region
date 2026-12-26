@@ -89,3 +89,23 @@ test('political map uses the city recorded for each terrain cell', async () => {
   assert.ok(new Set(ids).size >= 3);
   for (let i = 0; i < ids.length; i += 37) assert.equal(ids[i] - 1, sim.describe(6, i).city);
 });
+
+test('empty worlds start on land at every menu size and preserve their mode', async () => {
+  for (const size of [128, 256, 512, 1024]) {
+    const sim = await Simulation.create(wasm, { ...options, size, countries: 0 });
+    assert.equal(sim.command([22]), 1);
+    assert.equal(sim.describe(0, 0).population, 0);
+    const i = sim.command([24]);
+    assert.ok(i >= 0);
+    assert.equal(sim.command([23, i % size, Math.floor(i / size), 24]), 0);
+    assert.equal(sim.describe(3, 0).people, 24);
+    assert.ok(sim.describe(3, 0).sites > 0);
+    if (size === 128) {
+      const saved = sim.save();
+      assert.ok(sim.load(saved));
+      assert.equal(sim.describe(0,0).frontier, true);
+      sim.step(14400);
+      assert.ok(sim.describe(3,0).housing > 0);
+    }
+  }
+});

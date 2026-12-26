@@ -444,6 +444,7 @@ impl World {
             Act::Leisure => self.rng.range(1.0, 2.5),
             Act::Heal => 4.0,
             Act::Shelter => 0.5,
+            Act::Build => 2.0,
             Act::Repair => 1.0,
         };
         (hours * h) as u32
@@ -473,6 +474,10 @@ impl World {
         let (act, place, me_city) = (self.people[i].act, self.people[i].place, self.people[i].city);
         match act {
             Act::Work => self.pay_shift(i, place),
+            Act::Build => {
+                let wage = self.city_pays(me_city, WAGE * 0.25);
+                self.people[i].money += wage;
+            }
             Act::Repair => self.mend_glass(place),
             Act::Eat => {
                 let role = self.b(place).map(|b| self.def(b).role);
@@ -598,6 +603,16 @@ impl World {
             let to = self.pick(city, if money > 60.0 { Role::Meal } else { Role::Shop });
             if to != 0 && age >= 12.0 && money > 5.0 {
                 return self.go(i, to, if money > 60.0 { Act::Eat } else { Act::Shop });
+            }
+        }
+        if self.frontier && (18.0..65.0).contains(&age) && energy > 0.25 && hunger < 1.2
+            && (job == 0 || (self.on_shift(i) && self.b(job).is_some_and(|b| b.kind == kind::BUILDERS))) {
+            if let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) {
+                let site = c.buildings.iter().filter(|&&j| {
+                    let b = &self.buildings[j as usize];
+                    b.progress < 1.0 && b.fire <= 0.0 && b.occupants < 6
+                }).min_by_key(|&&j| (self.buildings[j as usize].occupants, (j ^ i as u32) % 17));
+                if let Some(&j) = site { return self.go(i, self.bh(j as usize), Act::Build); }
             }
         }
         if self.on_shift(i) {

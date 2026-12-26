@@ -1,3 +1,4 @@
+import { CELL } from './protocol';
 import { atlas } from './atlas';
 import { decorate } from './icons';
 /** Moderton Region: the god game on top of Moderton Engine. */
@@ -13,7 +14,7 @@ const percent = (v: number): string => `${Math.round(v * 100)}%`;
 const safe = (s: string): string => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза'];
-const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна' };
+const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит' };
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
 
 interface Tool { name: string; hint: string; drag?: boolean; use: (h: Hit) => Promise<unknown> | void }
@@ -26,6 +27,7 @@ engine.onError = (m) => { clearTimeout(hide); $('#note').textContent = m; $('#no
 
 // ---- tools --------------------------------------------------------------------------------------
 
+let frontier = false;
 let kind = 1, tool = '', from: Hit | null = null, last = 0;
 const land = (type: Terrain) => (h: Hit) => engine.paint(h.x, h.z, 26, type);
 const near = async (h: Hit): Promise<any> => {
@@ -36,19 +38,30 @@ const near = async (h: Hit): Promise<any> => {
 };
 const building = async (h: Hit): Promise<number> => (await engine.describe(Subject.Cell, h.cell))?.building ?? 0;
 const TOOLS: Record<string, Tool> = {
+  pioneers: { name: 'Люди', hint: 'Нажми на сушу, чтобы поселить 24 человека. В городе они присоединятся к жителям.', use: async (h) => {
+    const id = await engine.command(23, Math.floor(h.x/CELL), Math.floor(h.z/CELL), 24);
+    if (id < 0) return say('Нужна свободная суша под квартал или место внутри города');
+    group('');
+    say('Прибыли 24 жителя. Стройка идёт сама. Добавить людей можно через «Стройка».');
+    void map.refresh();
+  } },
   country: { name: 'Страна', hint: 'Нажми на свободную землю: появится страна со столицей', use: async (h) => {
     const c = await engine.addCountry();
     if (c < 0) return say('Больше стран добавить нельзя');
-    if (await engine.foundCity(c, h.x, h.z, 800) < 0) say('Здесь не хватает ровной свободной земли');
+    if (await engine.foundCity(c, h.x, h.z, frontier ? 24 : 800) < 0) say('Здесь не хватает ровной свободной земли');
   } },
   city: { name: 'Город', hint: 'Нажми на землю: город войдёт в ближайшую страну', use: async (h) => {
     const c = await near(h);
     if (!c) return say('Сначала создай страну');
-    if (await engine.foundCity(c.country, h.x, h.z, 600) < 0) say('Здесь не хватает ровной свободной земли');
+    if (await engine.foundCity(c.country, h.x, h.z, frontier ? 24 : 600) < 0) say('Здесь не хватает ровной свободной земли');
   } },
   build: { name: 'Здание', hint: 'Выбери здание и нажми на место', use: async (h) => {
     const c = await near(h);
-    if (!await engine.build(kind, h.x, h.z, c ? c.id : -1, 1)) say('Сюда здание не помещается');
+    if (frontier && !c) return say('Сначала высади жителей через «Стройка → Люди»');
+    const owner = (await engine.describe(Subject.Cell,h.cell))?.city;
+    const id = owner >= 0 ? owner : c?.id ?? -1;
+    if (!await engine.build(kind, h.x, h.z, id, frontier ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
+    else if (frontier) say('Стройплощадка готова. Жители достроят здание.');
   } },
   road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {
     if (!from) { from = h; return say('Теперь нажми на конец дороги'); }
@@ -87,7 +100,8 @@ function group(id: string): void {
   for (const b of all('[data-group]:not(#tray)')) b.setAttribute('aria-pressed', String(!tray.hidden && b.dataset.group === id));
   if (tray.hidden) return;
   $('#card').hidden = true;
-  $('#tools').innerHTML = GROUPS[id].map((k) => `<button data-tool="${k}" aria-pressed="false">${TOOLS[k].name}</button>`).join('');
+  const tools = frontier && id === 'found' ? ['pioneers','build','road','remove','country'] : GROUPS[id];
+  $('#tools').innerHTML = tools.map((k) => `<button data-tool="${k}" aria-pressed="false">${TOOLS[k].name}</button>`).join('');
   all('#tools button').forEach(decorate);
   for (const b of all('#tools button')) b.onclick = () => choose(tool === b.dataset.tool ? '' : b.dataset.tool!);
 }
@@ -122,7 +136,7 @@ async function town(id: number): Promise<void> {
   const c = await engine.describe(Subject.City, id);
   if (!c) return;
   const country = await engine.describe(Subject.Country, c.country);
-  card(c.name, [['Страна', country?.name ?? '—'], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Настроение', percent(c.mood)], ['Электричество', `${num(c.supply)} из ${num(c.demand)} кВт`], ['Бюджет', num(c.cash)]],
+  card(c.name, [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Строится', num(c.sites)], ['Мест в домах', num(c.housing)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Настроение', percent(c.mood)], ['Электричество', `${num(c.supply)} из ${num(c.demand)} кВт`], ['Бюджет', num(c.cash)]],
     [{ label: 'Страна', run: () => state(c.country) }, { label: 'Показать', run: () => look(c.x, c.z) }]);
 }
 async function state(id: number): Promise<void> {
@@ -175,17 +189,31 @@ const store = (type: IDBTransactionMode, act: (s: IDBObjectStore) => IDBRequest)
 async function save(): Promise<void> {
   try { await store('readwrite', (s) => s.put(null, 'probe')); const data = await engine.save(); await store('readwrite', (s) => s.put(data, 'main')); say('Мир сохранён'); } catch { say('Не удалось сохранить: браузер не дал место'); }
 }
-async function world(seed: number, countries: number): Promise<void> {
+async function world(seed: number, countries: number, size?: number): Promise<void> {
   engine.onError('Создаю мир…');
   const opt = (k: string, d: number): number => Number(params.get(k) ?? d);
-  await engine.start({ size: opt('size', 256), seed, countries, cities: opt('cities', 2), people: opt('people', phone ? 900 : 1500) });
+  await engine.start({ size: size ?? opt('size', 256), seed, countries, cities: opt('cities', 2), people: opt('people', phone ? 900 : 1500) });
+  if (size) await engine.command(22);
   await ready();
 }
 async function ready(): Promise<void> {
   $('#note').hidden = true; $('#menu').hidden = true;
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
+  frontier = w.frontier;
+  setup(false);
+  $('#save').hidden=false;
+  engine.setMode(frontier ? 'pixel' : 'iso');
+  engine.camera.zoom=frontier ? 420 : 260;
   if (c) { engine.camera.x = c.x; engine.camera.z = c.z; }
   map.reset(); group(''); $('#card').hidden=true; speed(1); mark();
+  if (frontier && !c) {
+    const cell=await engine.command(24);
+    if (cell>=0) {
+      engine.camera.x=(cell%engine.renderer.size+0.5)*CELL;
+      engine.camera.z=(Math.floor(cell/engine.renderer.size)+0.5)*CELL;
+    }
+    group('found'); choose('pioneers');
+  }
 }
 async function open(): Promise<void> {
   const data = await store('readonly', (s) => s.get('main')).catch(() => null);
@@ -243,7 +271,31 @@ $('#open').onclick = () => { $('#menu').hidden = false; $('#back').hidden = !eng
 $('#back').onclick = () => { $('#menu').hidden = true; };
 $('#save').onclick = () => void save();
 $('#load').onclick = () => void open();
-$('#fresh').onclick = () => void world(Math.floor(Math.random() * 1e6) + 1, Number($<HTMLSelectElement>('#count').value));
+let size=256;
+const seed=$<HTMLInputElement>('#seed');
+const randomSeed=()=>Math.floor(Math.random()*1e6)+1;
+function setup(on:boolean):void {
+  $('#setup').hidden=!on; $('#starts').hidden=on; $('#back').hidden=on || !engine.status.tick;
+}
+function selectSize(n:number):void {
+  size=n;
+  for (const b of all('[data-size]')) b.setAttribute('aria-pressed',String(Number(b.dataset.size)===n));
+  $('#tip').textContent=n>=512 ? 'Большие миры требуют больше памяти. На телефоне лучше начать со средней карты.' : 'Одинаковый размер и код дают тот же рельеф. Изменить его можно в разделе «Земля».';
+}
+for (const b of all('[data-size]')) b.onclick=()=>selectSize(Number(b.dataset.size));
+$('#roll').onclick=()=>{seed.value=String(randomSeed());};
+$('#scratch').onclick=()=>{seed.value=String(randomSeed());selectSize(size);setup(true);};
+$('#cancel').onclick=()=>setup(false);
+async function launch(fresh:boolean):Promise<void> {
+  if(fresh && (!seed.value || !seed.reportValidity())) return say('Введи целый код от 1 до 2147483647');
+  $('#menu').setAttribute('inert','');
+  try {
+    await world(fresh?Number(seed.value):randomSeed(),fresh?0:Number($<HTMLSelectElement>('#count').value),fresh?size:undefined);
+  } catch { say('Не удалось создать мир. Попробуй карту поменьше.'); }
+  finally { $('#menu').removeAttribute('inert'); }
+}
+$('#create').onclick=()=>void launch(true);
+$('#fresh').onclick=()=>void launch(false);
 $<HTMLSelectElement>('#kind').innerHTML = BUILDINGS.map((n, k) => `<option value="${k}"${k === kind ? ' selected' : ''}>${n}</option>`).join('');
 $('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value); };
 

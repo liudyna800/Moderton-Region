@@ -26,7 +26,7 @@ const paths: Record<string,string> = {
   free:'M2 7l10-5 10 5v10l-10 5-10-5ZM2 7l10 5 10-5M12 12v10',
   person:'M17 7a5 5 0 1 1-10 0 5 5 0 1 1 10 0M3 22q1-8 9-8t9 8Z'
 };
-paths.city=paths.found;paths.iso=paths.layer;
+paths.pioneers=paths.person;paths.city=paths.found;paths.iso=paths.layer;
 export function decorate(b:HTMLButtonElement) {
   const key=b.dataset.group||b.dataset.tool||b.dataset.mode||b.id;
   b.insertAdjacentHTML('afterbegin',`<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[key]}"/></svg>`);

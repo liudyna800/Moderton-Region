@@ -51,7 +51,21 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 <div class="set" id="modes" hidden><button data-mode="pixel">Пиксели</button><button data-mode="iso">2.5D</button><button data-mode="free">3D</button><button data-mode="person">Житель</button></div>
 <button id="layer" aria-pressed="false" aria-label="Границы стран и городов" title="Границы стран и городов"></button>
 <section id="atlas" hidden><div id="sheet"><div id="map"><canvas id="geo"></canvas></div><aside><button id="dismiss" aria-label="Закрыть карту">×</button><h2>Страны и города</h2><div id="key">━ Страна　<span style="color:#92ffff">━ Город</span></div><div id="places"></div><button id="show">Границы в мире</button></aside></div></section>
-<div id="menu"><article><div id="sky"></div><h2>Moderton <em>Region</em></h2><p>Альфа %REGION_VERSION%</p><button id="back" hidden>Продолжить игру</button><button id="fresh">Новый мир</button><label>Стран в новом мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label><button id="load">Загрузить сохранённый мир</button><button id="save">Сохранить мир</button></article></div>
+<div id="menu"><article><div id="sky"></div><h2>Moderton <em>Region</em></h2><p>Альфа %REGION_VERSION%</p><button id="back" hidden>Продолжить игру</button><div id="starts">
+<button id="fresh">Быстрый старт</button><label>Стран в мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+<button id="scratch">С нуля <small>Пустая карта и первые поселенцы</small></button>
+<button id="load">Загрузить сохранённый мир</button><button id="save" hidden>Сохранить мир</button></div>
+<div id="setup" hidden>
+<strong>Мир с нуля</strong>
+<div id="sizes" aria-label="Размер карты">
+<button data-size="128">Маленькая<small>128 × 128</small></button>
+<button data-size="256" aria-pressed="true">Средняя<small>256 × 256</small></button>
+<button data-size="512">Большая<small>512 × 512</small></button>
+<button data-size="1024">Огромная<small>1024 × 1024</small></button>
+</div>
+<label>Код карты <input id="seed" type="number" min="1" max="2147483647" inputmode="numeric"><button id="roll" aria-label="Случайный код">↻</button></label>
+<small id="tip"></small>
+<button id="create">Создать карту</button><button id="cancel">К выбору режима</button></div></article></div>
 <script type="module" src="./src/game.ts"></script>
 </body>
 </html>

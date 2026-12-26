@@ -70,6 +70,7 @@ pub enum Act {
     Shelter,
     /// On site, boarding up or glazing windows.
     Repair,
+    Build,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

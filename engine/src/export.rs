@@ -257,7 +257,8 @@ impl World {
                 };
                 write!(
                     s,
-                    r#"{{"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}]}}"#,
+                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}]}}"#,
+                    self.frontier,
                     self.tick,
                     self.day(),
                     self.hour(),
@@ -334,7 +335,9 @@ impl World {
                     let list = |v: &[f32; GOOD_COUNT]| v.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(",");
                     write!(
                         s,
-                        r#"{{"id":{id},"name":"{}","country":{},"x":{},"z":{},"mayor":{},"mayorName":"{}","people":{},"adults":{},"jobless":{},"homeless":{},"mood":{:.3},"housing":{},"jobs":{},"demand":{:.0},"supply":{:.0},"dark":{},"buildings":{},"cash":{:.2},"market":{:.2},"stock":[{}],"price":[{}],"alarm":{},"capture":{:.2}}}"#,
+                        r#"{{"id":{id},"blocks":{},"sites":{},"name":"{}","country":{},"x":{},"z":{},"mayor":{},"mayorName":"{}","people":{},"adults":{},"jobless":{},"homeless":{},"mood":{:.3},"housing":{},"jobs":{},"demand":{:.0},"supply":{:.0},"dark":{},"buildings":{},"cash":{:.2},"market":{:.2},"stock":[{}],"price":[{}],"alarm":{},"capture":{:.2}}}"#,
+                        c.blocks.len(),
+                        c.buildings.iter().filter(|&&j| self.buildings[j as usize].progress < 1.0).count(),
                         names::city(c.seed),
                         c.country,
                         c.cx * CELL as i32,

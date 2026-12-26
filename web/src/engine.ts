@@ -1,4 +1,5 @@
 import { Camera, type CameraMode } from './camera';
+import { Interior } from './interior';
 import { Controls } from './controls';
 import { clamp, lerp, norm, type Vec3 } from './math';
 import { CELL, FRAME_MS, HEADER, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
@@ -48,10 +49,10 @@ export class ModertonEngine {
   private speedValue = 1;
   private followId = 0;
   private possessed = false;
-  /** Building whose window is being looked through, plus one. */
-  private window = 0;
   private heading = 0;
-  private body: { x: number; z: number; bob: number } | null = null;
+  private body: { x: number; y: number; z: number; bob: number; eye: number } | null = null;
+  /** Last place of the followed person inside a building. */
+  private lastSeen: { id: number; x: number; y: number; z: number } | null = null;
 
   constructor(readonly canvas: HTMLCanvasElement) {
     this.renderer = new Renderer(canvas);
@@ -156,7 +157,7 @@ export class ModertonEngine {
     this.body = null;
     this.followId = id;
     this.followed = null;
-    this.window = 0;
+    this.lastSeen = null;
     this.lastView = 0;
   }
 
@@ -198,30 +199,40 @@ export class ModertonEngine {
   }
 
   private walk(dt: number): void {
-    const f = this.followed!, c = this.camera, k = this.controls;
-    this.body ??= { x: f.x, z: f.z, bob: 0 };
+    const f = this.followed!, c = this.camera, k = this.controls, ground = this.renderer.ground;
+    if (!this.body) {
+      // Taken over indoors, the person stays in the room they were in.
+      const p = this.lastSeen?.id === this.followId ? this.lastSeen : null;
+      this.body = { x: p?.x ?? f.x, y: p?.y ?? ground(f.x, f.z), z: p?.z ?? f.z, bob: 0, eye: 0 };
+      this.lastSeen = null;
+    }
     const b = this.body;
-    const [mx, mz] = k.move();
-    const len = Math.hypot(mx, mz);
+    const [mx, mz] = k.move(), len = Math.hypot(mx, mz);
     if (len > 0.05) {
-      const speed = (k.held('ShiftLeft') ? 5.2 : 2.4) * Math.min(1, len);
-      const s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);
-      const dx = ((s * mz - q * mx) / len) * speed * dt, dz = ((q * mz + s * mx) / len) * speed * dt;
-      const free = (x: number, z: number): boolean => {
-        const y = this.renderer.ground(x, z);
-        if (y < -0.9) return false;
-        for (const [ox, oz] of [[0.35, 0], [-0.35, 0], [0, 0.35], [0, -0.35]]) if (this.blocked(x + ox, z + oz, y + 1)) return false;
-        return true;
-      };
-      // Someone who starts inside a wall may always walk out.
-      const stuck = !free(b.x, b.z);
-      if (stuck || free(b.x + dx, b.z)) b.x += dx;
-      if (stuck || free(b.x, b.z + dz)) b.z += dz;
+      const speed = (k.held('ShiftLeft') ? 5.2 : 2.4) * Math.min(1, len), s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);
+      const near: Interior[] = [];
+      for (const o of this.renderer.buildings.values()) {
+        if (b.x < o.x * CELL - 3 || b.z < o.z * CELL - 3 || b.x > (o.x + o.w) * CELL + 3 || b.z > (o.z + o.d) * CELL + 3) continue;
+        const i = Interior.of(o);
+        if (i) near.push(i);
+      }
+      const at = (x: number, z: number): number | null => (this.blocked(x, z, b.y + 1) && !near.some((i) => i.cellAt(x, z) >= 0) ? null : Interior.step(near, x, z, b.y, ground));
+      // Someone who starts inside a wall or furniture may always walk out.
+      const stuck = at(b.x, b.z) === null;
+      const steps = Math.ceil((speed * dt) / 0.1), d = (speed * dt) / steps / len;
+      const dx = (s * mz - q * mx) * d, dz = (q * mz + s * mx) * d;
+      for (let n = 0; n < steps; n++) {
+        const y = at(b.x + dx, b.z);
+        if (y !== null || stuck) { b.x += dx; b.y = y ?? b.y; }
+        const y2 = at(b.x, b.z + dz);
+        if (y2 !== null || stuck) { b.z += dz; b.y = y2 ?? b.y; }
+      }
       b.bob += speed * dt * 2.6;
     }
     const limit = this.renderer.size * CELL - 1;
     b.x = clamp(b.x, 1, limit); b.z = clamp(b.z, 1, limit);
-    c.eye = [b.x, Math.max(this.renderer.ground(b.x, b.z), -0.9) + 1.62 + Math.sin(b.bob) * 0.03, b.z];
+    b.eye = b.eye ? lerp(b.eye, b.y, 1 - Math.exp(-dt * 14)) : b.y;
+    c.eye = [b.x, b.eye + 1.62 + Math.sin(b.bob) * 0.03, b.z];
   }
 
   private personCamera(dt: number): void {
@@ -238,24 +249,21 @@ export class ModertonEngine {
     let turn = f[18] - this.heading;
     turn = Math.atan2(Math.sin(turn), Math.cos(turn));
     if (!prev || !inside && Math.hypot(f[16] - c.eye[0], f[17] - c.eye[2]) > 40) { c.eye = [f[16], 0, f[17]]; c.lookYaw = this.heading = f[18]; turn = 0; }
-    // Indoors the view belongs to the window, not to the way the person came in.
-    if (!inside) {
-      this.window = 0;
-      this.heading += turn * t;
-      c.lookYaw += turn * t;
-    }
     if (inside) {
-      // From a window of the flat or office, looking at the street.
-      const b = this.renderer.buildings.get(u[21] - 1);
-      if (b) {
-        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][u[23]];
-        const w = b.w * CELL, d = b.d * CELL;
-        const x = b.x * CELL + w / 2 + dx * (w / 2 - 0.75) + (dz ? w * 0.2 : 0), z = b.z * CELL + d / 2 + dz * (d / 2 - 0.75) + (dx ? d * 0.2 : 0);
-        if (this.window !== u[21]) { this.window = u[21]; c.lookYaw = this.heading = Math.atan2(dx, dz); }
-        c.eye = [x, b.y + u[22] * 3 + 1.6, z];
-      }
+      const p = this.renderer.occupants.people.get(this.followId);
+      if (!p) return;
+      const fresh = this.lastSeen?.id !== this.followId;
+      turn = Math.atan2(Math.sin(p.heading - this.heading), Math.cos(p.heading - this.heading));
+      const t = fresh ? 1 : 1 - Math.exp(-dt * 4), q = fresh ? 1 : 1 - Math.exp(-dt * 10);
+      this.heading += turn * t; c.lookYaw += turn * t;
+      const height = p.pose === 5 ? 0.35 : p.pose === 7 ? 1.18 : 1.6;
+      c.eye = [lerp(c.eye[0], p.x, q), lerp(c.eye[1], p.y + height, q), lerp(c.eye[2], p.z, q)];
+      this.lastSeen = { id: this.followId, x: p.x, y: p.y, z: p.z };
       return;
     }
+    this.lastSeen = null;
+    this.heading += turn * t;
+    c.lookYaw += turn * t;
     const x = lerp(c.eye[0], f[16], t), z = lerp(c.eye[2], f[17], t);
     c.eye = [x, this.renderer.ground(x, z) + (u[15] === 5 ? 0.5 : u[19] ? 1.35 : 1.62), z];
   }
@@ -267,6 +275,8 @@ export class ModertonEngine {
     if (this.current) this.recycle(this.current);
     this.current = f;
     r.apply(f);
+    const at = f.length - f.words[26] * 3;
+    r.occupants.sync(r.buildings.get(f.words[25] - 1), f.words.subarray(at, f.length), performance.now() / 1000);
     for (const e of r.readEvents(f)) { r.effect(e); this.sound.event(e, this.camera); this.onEvent(e); }
     const s = this.status, u = f.words, v = new Float32Array(u.buffer, 0, HEADER);
     s.tick = u[0]; s.day = u[1]; s.hour = v[2]; s.people = u[3]; s.outdoors = u[11]; s.births = u[13]; s.deaths = u[14];
@@ -300,6 +310,7 @@ export class ModertonEngine {
     }
     const alpha = clamp(this.alpha, 0, 1);
     this.controls.update(dt);
+    if (this.speedValue) this.renderer.occupants.update(dt);
     if (this.camera.mode === 'person') this.personCamera(dt);
     this.view(now);
     this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? this.followId : 0);

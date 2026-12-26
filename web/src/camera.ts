@@ -4,6 +4,8 @@ import { clamp, lookTo, mul, norm, perspective, type Mat4, type Vec3 } from './m
 export type CameraMode = 'pixel' | 'iso' | 'free' | 'person';
 
 export class Camera {
+  /** Set while rooms are being drawn, so walls next to the eye are not cut away. */
+  close = false;
   mode: CameraMode = 'iso';
   /** Point of interest for the pixel and iso views. */
   x = 0; z = 0;
@@ -35,7 +37,7 @@ export class Camera {
       this.dir = [Math.sin(this.lookYaw) * c, Math.sin(this.lookPitch), Math.cos(this.lookYaw) * c];
       if (this.mode === 'free') { this.x = this.eye[0]; this.z = this.eye[2]; }
     }
-    const near = this.mode === 'person' ? 0.08 : this.mode === 'iso' ? Math.max(1, this.zoom * 0.1) : 0.4;
+    const near = this.mode === 'person' || this.close ? 0.08 : this.mode === 'iso' ? Math.max(1, this.zoom * 0.1) : 0.4;
     this.far = this.mode === 'iso' ? this.zoom * 4 + 1500 : 7000;
     this.vp = mul(perspective(this.fov, this.aspect, near, this.far), lookTo(this.eye, this.dir));
     this.right = norm([-this.dir[2], 0, this.dir[0]]);

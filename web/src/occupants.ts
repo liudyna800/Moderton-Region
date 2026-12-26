@@ -1,0 +1,93 @@
+import { Interior, type Spot, type Use } from './interior';
+import type { Building } from './buildings';
+import { hash } from './math';
+
+const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair }
+const WANTS: Record<number, Use[]> = {
+  [Act.Home]: ['sit', 'eat', 'work'], [Act.Sleep]: ['sleep', 'sit'], [Act.Work]: ['work', 'stand'], [Act.Eat]: ['eat', 'sit'], [Act.Shop]: ['browse', 'eat', 'stand'],
+  [Act.Leisure]: ['eat', 'sit', 'browse'], [Act.Study]: ['study', 'sit'], [Act.Heal]: ['sleep', 'sit'], [Act.Shelter]: ['stand', 'sit'], [Act.Repair]: ['stand', 'work'],
+};
+const WALK = 1, SLEEP = 5, SIT = 7, STAND = 0;
+
+export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: [number, number, number][]; next: number; seen: number }
+
+/** People inside the building the camera is in: the core says who and why, this finds them a place and walks them there. */
+export class Occupants {
+  readonly people = new Map<number, Person>();
+  /** Instance data for the renderer: x, z, x, z, id, info, y. */
+  readonly words = new Uint32Array(400 * 7);
+  private readonly floats = new Float32Array(this.words.buffer);
+  count = 0;
+  private slot = -1;
+  private inside: Interior | null = null;
+  private stamp = 0;
+  private readonly taken = new Map<Spot, number>();
+
+  clear(): void { this.people.clear(); this.taken.clear(); this.slot = -1; this.inside = null; this.count = 0; }
+
+  sync(b: Building | undefined, list: Uint32Array, clock: number): void {
+    const inside = b ? Interior.of(b) : null;
+    if (!b || !inside) return this.clear();
+    const moved = this.slot !== b.slot, changed = this.inside !== inside;
+    if (moved) this.clear();
+    this.slot = b.slot; this.inside = inside;
+    if (changed && !moved) {
+      // The building was hit or repaired: same rooms, but some places are gone.
+      this.taken.clear();
+      for (const [id, p] of this.people) { p.spot = this.choose(id, p.act, 0) ?? p.spot; p.path = []; p.x = p.spot.x; p.y = p.spot.y; p.z = p.spot.z; }
+    }
+    this.stamp++;
+    for (let k = 0; k < list.length; k += 3) {
+      const id = list[k], act = list[k + 1], info = list[k + 2];
+      let p = this.people.get(id);
+      if (!p) {
+        const spot = this.choose(id, act, 0);
+        if (!spot) continue;
+        p = { x: spot.x, y: spot.y, z: spot.z, heading: spot.heading, pose: STAND, info, act, spot, path: [], next: clock + 15 + (hash(id) % 60), seen: 0 };
+        if (!moved) {
+          const [x, z] = inside.front();
+          p.x = x; p.z = z; p.y = b.y;
+          p.path = [...inside.route({ cell: inside.entry, floor: 0 }, spot), [spot.x, spot.y, spot.z]];
+        }
+        this.people.set(id, p);
+      } else if (p.act !== act || (clock > p.next && act !== Act.Sleep && act !== Act.Heal && !p.path.length)) {
+        const spot = this.choose(id, act, Math.floor(clock));
+        p.act = act; p.next = clock + 20 + (hash(id + Math.floor(clock)) % 70);
+        if (spot && spot !== p.spot) { p.path = [...inside.route(p.spot, spot), [spot.x, spot.y, spot.z]]; p.spot = spot; }
+      }
+      p.info = info; p.seen = this.stamp;
+    }
+    for (const [id, p] of this.people) if (p.seen !== this.stamp) { this.people.delete(id); if (this.taken.get(p.spot) === id) this.taken.delete(p.spot); }
+  }
+
+  private choose(id: number, act: number, salt: number): Spot | null {
+    const all = this.inside!.spots();
+    for (const [s, who] of this.taken) if (who === id) this.taken.delete(s);
+    for (const use of [...(WANTS[act] ?? []), null]) {
+      const list = use ? all.filter((s) => s.use === use) : all;
+      const h = hash(id + salt * 977);
+      for (let k = 0; k < list.length; k++) { const s = list[(h + k) % list.length]; if (!this.taken.has(s)) { this.taken.set(s, id); return s; } }
+    }
+    return all.length ? all[hash(id) % all.length] : null;
+  }
+
+  update(dt: number): void {
+    this.count = 0;
+    for (const [id, p] of this.people) {
+      let left = dt * 1.35;
+      while (left > 0 && p.path.length) {
+        const [x, y, z] = p.path[0], d = Math.hypot(x - p.x, y - p.y, z - p.z);
+        if (Math.hypot(x - p.x, z - p.z) > 0.01) p.heading = Math.atan2(x - p.x, z - p.z);
+        if (d <= left) { [p.x, p.y, p.z] = p.path.shift()!; left -= d; }
+        else { const t = left / d; p.x += (x - p.x) * t; p.y += (y - p.y) * t; p.z += (z - p.z) * t; left = 0; }
+      }
+      const walking = p.path.length > 0;
+      if (!walking) p.heading = p.spot.heading;
+      p.pose = walking ? WALK : p.spot.use === 'sleep' ? SLEEP : p.spot.seated ? SIT : STAND;
+      if ((this.count + 1) * 7 > this.words.length) continue;
+      const o = this.count++ * 7, step = walking ? 0.006 : 0, turn = Math.round((p.heading / 6.2831853) * 256) & 255;
+      this.floats[o] = p.x; this.floats[o + 1] = p.z; this.floats[o + 2] = p.x + Math.sin(p.heading) * step; this.floats[o + 3] = p.z + Math.cos(p.heading) * step;
+      this.words[o + 4] = id; this.words[o + 5] = (p.info & ~0xfff) | turn | p.pose << 8; this.floats[o + 6] = p.y;
+    }
+  }
+}

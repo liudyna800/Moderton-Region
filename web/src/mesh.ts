@@ -11,6 +11,8 @@ export class MeshWriter {
   count = 0;
   slot = 0;
   flags = 0;
+  /** Indoors the texture coordinates carry the way to the lamp of the room instead. */
+  lamp: [number, number] | null = null;
 
   reset(): void { this.count = 0; }
   data(): Uint8Array { return new Uint8Array(this.buffer, 0, this.count * MeshWriter.STRIDE); }
@@ -27,7 +29,8 @@ export class MeshWriter {
     this.f[w] = p[0]; this.f[w + 1] = p[1]; this.f[w + 2] = p[2];
     this.i8[at + 12] = n[0] * 127; this.i8[at + 13] = n[1] * 127; this.i8[at + 14] = n[2] * 127; this.i8[at + 15] = this.flags;
     this.u32[w + 4] = (color & 0xffffff) | (mat << 24);
-    this.f[w + 5] = u; this.f[w + 6] = v;
+    const l = this.lamp;
+    this.f[w + 5] = l ? l[0] - p[0] : u; this.f[w + 6] = l ? l[1] - p[2] : v;
     this.u32[w + 7] = this.slot;
   }
 

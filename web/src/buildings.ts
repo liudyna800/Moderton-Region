@@ -1,9 +1,8 @@
 import { CELL } from './protocol';
 import { clamp, hash, rand } from './math';
+import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
 
-const INSET = 0.9;
-const FLOOR = 3;
 
 export interface Building {
   slot: number; handle: number; kind: number; style: number;
@@ -13,6 +12,8 @@ export interface Building {
   modules: Uint8Array;
   /** Two bits per side N, E, S, W: whole, cracked, broken, boarded. */
   glass: Uint8Array;
+  /** The front door stands open because the camera is close and the rooms are drawn. */
+  open?: boolean;
 }
 
 export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow }
@@ -23,7 +24,7 @@ const TILE = [0x8f3f32, 0x6b4a3c, 0x54606b, 0xa1583c, 0x4b5548].map(rgb);
 const PANEL = [0xcfc8ba, 0xbfc7cc, 0xd8c6a8, 0xc8b7a6, 0xb7c0b0, 0xd5cfc6].map(rgb);
 const TOWER = [0xb8c0c8, 0xd2cdc4, 0x9fa9b3, 0xc8bca9].map(rgb);
 const AWNING = [0xb8433a, 0x2f7d6b, 0x2d5f9a, 0xd08a2e, 0x7a4a8c].map(rgb);
-const DARK = rgb(0x3b4046), CONCRETE = rgb(0xa8a59d), STEEL = rgb(0x8b949c), WHITE = rgb(0xe9e9e4), RED = rgb(0xc23b32);
+const CONCRETE = rgb(0xa8a59d), STEEL = rgb(0x8b949c), WHITE = rgb(0xe9e9e4), RED = rgb(0xc23b32);
 const BASE: Record<number, number> = {
   3: rgb(0xd9d2c3), 4: rgb(0xcfae8c), 5: rgb(0x7f99ad), 6: rgb(0x9a9f9a), 7: rgb(0x9c4236), 8: rgb(0x7d776d), 9: rgb(0xb5aa98),
   10: rgb(0xd4d7d6), 11: rgb(0xeceeec), 12: rgb(0xd7b36c), 13: rgb(0xb5483d), 14: rgb(0x8fa3ba), 15: rgb(0xe3d7bd), 16: rgb(0xf0ebdf),
@@ -55,6 +56,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const solid = b.integrity > 0.55 && built;
 
   const wallMat = !built ? Mat.Concrete : b.style === 5 ? Mat.Curtain : Mat.Wall;
+  const inside = far ? null : Interior.of(b);
   const front = b.style === 3 || b.style === 4;
 
   if (far) {
@@ -88,12 +90,14 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const v = at(x, y, z);
               if (!(v & 1) || has(x + dx, y, z + dz)) return -1;
               const open = at(x + dx, y, z + dz) & 128;
+              if (y === 0 && side === b.side && inside?.entry === z * nx + x) return 32;
               return ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
             };
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
-            if (v >= 0) {
+            if (v === 32) doorway(m, inside!, wall, y0);
+            else if (v >= 0) {
               m.flags = v & 15;
               const mat = v & 16 ? Mat.Interior : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
               const n: [number, number, number] = [dx, 0, dz];
@@ -146,15 +150,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const roofed = (x: number, z: number): boolean => has(clamp(Math.floor((x - x0) / sx), 0, nx - 1), floors - 1, clamp(Math.floor((z - z0) / sz), 0, nz - 1));
   // Entrance.
   const [ex, ez] = [[0, -1], [1, 0], [0, 1], [-1, 0]][b.side];
-  const door = (color: number, width: number, height: number): void => {
+  const porch = (width: number, height: number): void => {
     if (far) return;
-    const len = (b.side % 2 === 0 ? b.w : b.d);
-    const k = (Math.floor(len / 2) + 0.5) * CELL;
-    const px = b.side % 2 === 0 ? b.x * CELL + k : ex > 0 ? x1 : x0;
-    const pz = b.side % 2 === 0 ? (ez > 0 ? z1 : z0) : b.z * CELL + k;
+    if (!inside) return;
+    const [px, pz] = inside.front();
     if (!roofless(px - ex, pz - ez)) return;
     const hx = b.side % 2 === 0 ? width / 2 : 0.08, hz = b.side % 2 === 0 ? 0.08 : width / 2;
-    m.box(px - hx, y0, pz - hz, px + hx, y0 + height, pz + hz, color, Mat.Wood);
     m.box(px - hx * (b.side % 2 === 0 ? 1.4 : 1) + (ex < 0 ? -1.1 : 0), y0 + height + 0.15, pz - hz * (b.side % 2 ? 1.4 : 1) + (ez < 0 ? -1.1 : 0),
       px + hx * (b.side % 2 === 0 ? 1.4 : 1) + (ex > 0 ? 1.1 : 0), y0 + height + 0.3, pz + hz * (b.side % 2 ? 1.4 : 1) + (ez > 0 ? 1.1 : 0), CONCRETE, Mat.Concrete, true);
   };
@@ -172,7 +173,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         m.gable(x0, top, z0, x1, z1, 2.1, TILE[h % TILE.length], wall, Mat.Tiles);
         m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
       }
-      door(rgb([0x6e4630, 0x2f4f46, 0x7b2f2a, 0x33475e][h % 4]), 1.1, 2.1);
+      porch(1.1, 2.1);
       break;
     }
     case 1: case 2: {
@@ -182,7 +183,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         balconies(m, has, b, nx, nz, floors, x0, z0, sx, sz, y0);
       }
       units(3);
-      door(DARK, 1.8, 2.3);
+      porch(1.8, 2.3);
       break;
     }
     case 3: case 4: {
@@ -200,7 +201,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     case 5:
       units(4);
       if (roofed(cx, cz)) m.lathe(cx, top, cz, [[0.25, 0], [0.12, 9], [0, 9.2]], 6, STEEL, Mat.Metal);
-      door(DARK, 2.6, 2.6);
+      porch(2.6, 2.6);
       break;
     case 6: case 20: {
       if (solid) {
@@ -214,7 +215,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         }
         for (const k of [0, 1]) m.lathe(x1 - 2 - k * 3.4, y0, z0 + 2, [[0.9, 0], [0.7, 18], [0.55, 18]], 10, RED, Mat.Stripes);
       }
-      door(DARK, 3, 2.7);
+      porch(3, 2.7);
       break;
     }
     case 7: {
@@ -261,11 +262,11 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         m.box(x0 + 2.25, top, cz + 0.9, x0 + 3.15, top + 0.52, cz + 3.8, RED, Mat.Sign);
       }
       units(3);
-      door(rgb(0x3d7f9c), 3, 2.5);
+      porch(3, 2.5);
       break;
     case 12:
       parapetIf(!far);
-      door(rgb(0x6e4630), 2.4, 2.4);
+      porch(2.4, 2.4);
       if (!far) flag(m, x0 - 0.2, y0, z1 + 0.3, 8, rgb(0x3f79b5));
       break;
     case 13:
@@ -275,7 +276,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     case 14:
       parapetIf(!far);
       if (solid) m.box(cx - 1.2, top, cz - 0.3, cx + 1.2, top + 0.45, cz + 0.3, rgb(0x2b5fd0), Mat.Glow);
-      door(DARK, 1.8, 2.3);
+      porch(1.8, 2.3);
       break;
     case 15:
       if (solid) {
@@ -284,7 +285,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         if (!far) m.box(cx - 1, top + 3.4, cz - 2.06, cx + 1, top + 5.4, cz + 2.06, WHITE, Mat.Glow);
       }
       columns(m, b, x0, x1, z0, z1, y0, ex, ez, far);
-      door(rgb(0x6e4630), 2.4, 2.6);
+      porch(2.4, 2.6);
       break;
     case 16:
       if (solid) {
@@ -295,7 +296,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       break;
     case 17:
       if (solid) m.gable(x0, top, z0, x1, z1, 2.4, rgb(0x4f5941), wall, Mat.Tiles);
-      door(rgb(0x3f4a34), 2.4, 2.5);
+      porch(2.4, 2.5);
       break;
     case 18: {
       const px = x1 - 2, pz = z1 - 2;
@@ -424,3 +425,20 @@ export function smokeSources(b: Building): [number, number, number, number][] {
   if (b.style === 6 || b.style === 20) return [[x0 + w - 2, b.y + 18, z0 + 2, 0.7]];
   return [];
 }
+
+/** Front wall of the entrance module with a hole for the door, and the leaf while nobody is near. */
+function doorway(m: MeshWriter, i: Interior, wall: number, y: number): void {
+  const [x, z] = i.front(), s = i.b.side, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s], half = (s % 2 ? i.sz : i.sx) / 2;
+  const n: [number, number, number] = [dx, 0, dz];
+  const part = (u0: number, u1: number, h0: number, h1: number, off: number, color: number, mat: number): void => {
+    const p = (u: number, h: number): [number, number, number] => [x + dz * u + dx * off, y + h, z - dx * u + dz * off];
+    m.quad(p(u0, h0), p(u1, h0), p(u1, h1), p(u0, h1), n, color, mat, [u0, h0, u1, h1]);
+  };
+  part(-half, -DOOR, 0, FLOOR, 0, wall, Mat.Concrete); part(DOOR, half, 0, FLOOR, 0, wall, Mat.Concrete); part(-DOOR, DOOR, DOOR_H, FLOOR, 0, wall, Mat.Concrete);
+  for (const k of [-1, 1]) part(k * DOOR - 0.05, k * DOOR + 0.05, 0, DOOR_H + 0.05, 0.02, WHITE, Mat.Wood);
+  if (i.b.open) return;
+  const leaf = [0x6e4630, 0x2f4f46, 0x7b2f2a, 0x33475e][hash(i.b.seed) % 4];
+  part(-DOOR, DOOR, 0, DOOR_H, -0.05, rgb(leaf), Mat.Wood);
+  part(DOOR - 0.2, DOOR - 0.14, 0.95, 1.15, -0.03, rgb(0xc9a14e), Mat.Wood);
+}
+const DOOR = 0.68, DOOR_H = 2.3;

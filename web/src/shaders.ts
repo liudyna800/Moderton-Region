@@ -128,9 +128,19 @@ uniform mat4 u_vp;out vec3 v_p;out vec3 v_n;out vec3 v_c;out vec2 v_uv;flat out 
 void main(){v_p=a_p;v_n=a_n.xyz;v_c=a_c.rgb;v_uv=a_uv;v_mat=int(a_c.a*255.+.5);v_dmg=int(a_n.w*127.+.5);v_slot=a_slot;gl_Position=u_vp*vec4(a_p,1.);}`;
 export const BUILDING_FS = `
 in vec3 v_p;in vec3 v_n;in vec3 v_c;in vec2 v_uv;flat in int v_mat;flat in int v_dmg;flat in uint v_slot;out vec4 o;
-uniform highp usampler2D u_flags;
+uniform highp usampler2D u_flags;uniform ivec4 u_open;
 ${NOISE}${LIGHT}
+float crack(vec2 f,vec2 lo,vec2 hi,vec2 id,float seed){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.-(vec2(h21(id+seed),h21(id+seed+4.))-.5);float a=atan(s.y,s.x)*1.6+ns(s*3.+seed*40.)*.7,l=length(s);
+ float ray=abs(fract(a+seed)-.5)*l,ring=abs(fract(l*2.4+floor(a+seed)*.37)-.5),w=max(fwidth(l)*1.2,.02);
+ return max(1.-smoothstep(w*.4,w*1.2,ray),(1.-smoothstep(w*.6,w*2.,ring))*.6*step(l,1.1));}
+vec3 cover(vec2 f,vec2 lo,vec2 hi,float seed){vec2 s=(f-lo)/(hi-lo);
+ if(seed>.4){float gx=s.x*3.,grain=ns(vec2(gx,s.y*26.)+seed*50.);return vec3(.46,.31,.16)*(.72+.45*grain)*(.85+.3*h21(vec2(floor(gx),seed)))*smoothstep(0.,.05,min(fract(gx),1.-fract(gx)));}
+ float fold=ns(s*vec2(5.,3.)+seed*30.),tape=step(min(min(s.x,1.-s.x),min(s.y,1.-s.y)),.05);return mix(mix(vec3(.42,.47,.5),vec3(.68,.72,.74),fold),vec3(.5,.42,.2),tape);}
+bool shard(vec2 f,vec2 lo,vec2 hi,float seed){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.;float a=atan(s.y,s.x);return max(abs(s.x),abs(s.y))>.45+.5*h21(vec2(floor(a*4.),seed*99.));}
 void main(){
+ bool opened=any(equal(ivec4(int(v_slot)),u_open));
+ // From the rooms the outer shell is only in the way.
+ if(opened&&v_mat<12&&!gl_FrontFacing)discard;
  uint fl=texelFetch(u_flags,ivec2(int(v_slot&1023u),int(v_slot>>10)),0).r;
  bool power=(fl&1u)!=0u;float busy=float(fl>>4)/15.;
  vec3 n=normalize(v_n);vec3 alb=pow(v_c,vec3(2.2));float ao=1.,rough=1.;vec3 glow=vec3(0);
@@ -138,6 +148,25 @@ void main(){
  vec2 q=abs(n.y)>.5?v_p.xz:vec2(abs(n.x)>.5?v_p.z:v_p.x,v_p.y);
  int wear=(v_dmg>>2)&3,pane=v_dmg&3;bool broken=pane==2;
  vec3 v=normalize(v_p-u_eye);
+ if(v_mat==15){int type=v_dmg>>2;vec2 id=floor(v_uv),f=fract(v_uv);
+  vec2 lo=type==0?vec2(.24,.3):type==1?vec2(.03,.05):vec2(.06,.12),hi=type==0?vec2(.76,.82):type==1?vec2(.97,.93):vec2(.94,.76);
+  if(any(lessThan(f,lo))||any(greaterThan(f,hi)))discard;
+  float seed=h21(id+float(v_slot)*1.37+n.xz*9.);vec3 c=(u_skyCol+u_sunCol*.2)*.55;
+  if(pane==1){if(crack(f,lo,hi,id,seed)<.4)discard;}
+  else if(pane==2){if(!shard(f,lo,hi,seed)||h21(floor(gl_FragCoord.xy))>.35)discard;}
+  else c=cover(f,lo,hi,seed)*(u_skyCol*.4+(power?vec3(.5,.43,.32):vec3(.02)));
+  o=vec4(finish(c,v_p),1.);return;}
+ if(v_mat>=12){
+  if(v_mat==13){float row=floor(v_p.x/.16);alb*=(.78+.3*h21(vec2(row,floor(v_p.z/1.3+h21(vec2(row))*3.))))*(.88+.2*ns(vec2(v_p.x*14.,v_p.z*1.6)))*smoothstep(0.,.06,min(fract(v_p.x/.16),1.-fract(v_p.x/.16))+.03);}
+  else if(v_mat==14){vec2 t=v_p.xz/.45;alb*=(.92+.1*h21(floor(t)))*mix(.72,1.,smoothstep(0.,.035,min(min(fract(t.x),1.-fract(t.x)),min(fract(t.y),1.-fract(t.y)))));}
+  else alb*=.95+.07*ns(q*3.);
+  vec3 to=vec3(v_uv.x,1.7,v_uv.y);float reach=dot(v_uv,v_uv);
+  vec3 l=mix(u_groundCol,u_skyCol,.55)*(.42+.12*n.x+.08*n.z);
+  float day=1.-u_night;
+  if(power)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
+  for(int k=0;k<6;k++){vec3 w=u_flash[k].xyz-v_p;float r=u_flash[k].w;if(r>0.)l+=vec3(1.,.55,.22)*r*r*.5/(dot(w,w)+r*2.);}
+  vec3 c=alb*l;if(power&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(power&&v_mat==17)c=alb*1.7;
+  o=vec4(finish(c,v_p),1.);return;}
  if(v_mat==0||v_mat==7||v_mat==8){
   vec2 id=floor(v_uv),f=fract(v_uv);
   vec2 lo=v_mat==0?vec2(.24,.3):v_mat==7?vec2(.03,.05):vec2(.06,.12),hi=v_mat==0?vec2(.76,.82):v_mat==7?vec2(.97,.93):vec2(.94,.76);
@@ -165,16 +194,10 @@ void main(){
   vec3 r=reflect(v,n);
   vec3 sky=mix(u_fogCol,u_skyCol*1.3,clamp(r.y*1.4+.1,0.,1.));sky+=u_sunCol*pow(max(dot(r,u_sunDir),0.),90.)*2.;
   if(v_mat==7)glass=mix(glass,alb*(u_skyCol+u_sunCol*.3)*.6,.45);
-  if(broken){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.;float a=atan(s.y,s.x);float shard=max(abs(s.x),abs(s.y))-(.45+.5*h21(vec2(floor(a*4.),seed*99.)));
-   if(shard<0.)glass=room*.35*u_skyCol;else glass=mix(glass,sky,.35);}
+  if(broken){if(!shard(f,lo,hi,seed))glass=room*.35*u_skyCol;else glass=mix(glass,sky,.35);}
   else glass=mix(glass,sky,clamp(fr*1.5+.08,0.,.85));
-  if(pane==1){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.-(vec2(h21(id+seed),h21(id+seed+4.))-.5);float a=atan(s.y,s.x)*1.6+ns(s*3.+seed*40.)*.7,l=length(s);
-   float ray=abs(fract(a+seed)-.5)*l,ring=abs(fract(l*2.4+floor(a+seed)*.37)-.5);
-   float w=max(fwidth(l)*1.2,.02);float c=max(1.-smoothstep(w*.6,w*1.6,ray),(1.-smoothstep(w,w*3.,ring))*.6*step(l,1.1));glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),c*.75);}
-  if(pane==3){vec2 s=(f-lo)/(hi-lo);vec3 cover;
-   if(seed>.4){vec2 g=vec2(s.x*3.,s.y);float grain=ns(vec2(s.x*3.,s.y*26.)+seed*50.);cover=vec3(.46,.31,.16)*(.72+.45*grain)*(.85+.3*h21(vec2(floor(g.x),seed)));cover*=smoothstep(0.,.05,min(fract(g.x),1.-fract(g.x)));}
-   else{float fold=ns(s*vec2(5.,3.)+seed*30.);cover=mix(vec3(.42,.47,.5),vec3(.68,.72,.74),fold);float tape=step(min(min(s.x,1.-s.x),min(s.y,1.-s.y)),.05);cover=mix(cover,vec3(.5,.42,.2),tape);}
-   glass=lit(cover,v_p,n,1.);if(on&&seed<=.4)glass+=lamp*.12*u_night;}
+  if(pane==1)glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),crack(f,lo,hi,id,seed)*.55);
+  if(pane==3){glass=lit(cover(f,lo,hi,seed),v_p,n,1.);if(on&&seed<=.4)glass+=lamp*.12*u_night;}
   vec3 mull=v_mat==0&&dist<90.?vec3(step(abs(f.x-.5),.012)):vec3(0);
   if(mull.x>0.&&pane<2){win*=.0;alb=vec3(.7);}
   vec3 base=lit(alb,v_p,n,1.);
@@ -199,7 +222,7 @@ void main(){vec3 n=normalize(v_n);vec3 a=pow(v_c,vec3(2.2));o=vec4(finish(lit(a,
 /** People and vehicles, animated entirely on the GPU between two simulation frames. */
 export const AGENT_VS = `
 layout(location=0) in vec3 a_p;layout(location=1) in vec3 a_n;layout(location=2) in vec2 a_tag;
-layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;
+layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;layout(location=5) in float a_y;uniform float u_lamp;
 uniform mat4 u_vp;uniform float u_alpha,u_clock;uniform int u_class;uniform uint u_hide;uniform float u_nightV;uniform vec3 u_uniform[64];
 out vec3 v_p;out vec3 v_n;out vec3 v_c;flat out float v_glow;
 ${WORLD}
@@ -211,16 +234,19 @@ void main(){
  if(a_info.x==u_hide){gl_Position=vec4(2,2,2,1);return;}
  vec2 w=mix(a_move.xy,a_move.zw,u_alpha);
  float ang=float(i&255u)/256.*6.2831853;vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5),limb=int(a_tag.y+.5);
- float y=ground(w);v_glow=0.;
+ bool indoors=a_y>-900.;float y=indoors?a_y:ground(w);v_glow=0.;
  bool army=anim==3||anim==6;
  if(u_class<2){
-  float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&anim!=4;
+  if(indoors)v_glow=u_lamp;
+  float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&anim!=4&&anim!=5;
   float run=anim==2?1.:0.,sp=run>0.?11.:8.;
   float ph=u_clock*sp+float(seed);float s=walk?sin(ph):0.,amp=run>0.?.85:.55;
   if(limb==10){if(!army){gl_Position=vec4(2,2,2,1);return;}rx(p,n,1.25,.1,anim==3?0.:.7);}
   if(fem&&slot==1)p.xz*=1.1,p.y=p.y<1.7?p.y-.12:p.y;
   if(u_class==0){
    if(limb==8||limb==9){float k=limb==8?s:-s;rx(p,n,.5,0.,walk?max(0.,-cos(ph)*(limb==8?1.:-1.))*(.7+run*.7):0.);}
+   if(anim==7&&(limb==8||limb==9))rx(p,n,.5,0.,1.5);
+   if(anim==7&&limb>=6&&limb<=9)rx(p,n,.9,0.,-1.5);
    if(limb>=6&&limb<=9){rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);}
    if(limb==4||limb==5)rx(p,n,1.14,0.,anim==3||army?-1.1:-.25-run*1.1);
    if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,army?-.55:k*-amp*.8);}
@@ -229,7 +255,8 @@ void main(){
   if(run>0.)rx(p,n,0.,0.,.14);
   float h=child?.68:(fem?.94:1.)*(.96+r1(seed,9u)*.09);p*=h;
   if(child&&limb==1)p.xz*=1.12;
-  if(anim==4){p=vec3(p.x,p.z+.14,-p.y+.9);n=vec3(n.x,n.z,-n.y);}
+  if(anim==7)p.y-=.4;
+  if(anim==4||anim==5){p=vec3(p.x,p.z+.14,-p.y+.9);n=vec3(n.x,n.z,-n.y);}
   // Pavements are slightly above the asphalt.
   vec3 skin=mix(vec3(.93,.76,.64),vec3(.55,.38,.28),r1(seed,1u)*r1(seed,1u));
   vec3 hair=mix(vec3(.13,.09,.07),vec3(.62,.45,.24),r1(seed,2u)*r1(seed,2u));

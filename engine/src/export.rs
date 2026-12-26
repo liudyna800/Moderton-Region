@@ -2,6 +2,7 @@ use crate::catalog::GOOD_COUNT;
 use crate::destruction::shape;
 use crate::map::{terrain, CHUNK};
 use crate::names;
+use crate::map::CELL;
 use crate::types::*;
 use crate::world::World;
 use std::fmt::Write;
@@ -94,6 +95,25 @@ impl World {
         for e in &self.events {
             out.extend(e.iter().map(|&v| bits(v)));
         }
+        // Who is in the building the viewer stands in: id, activity, look.
+        let looked = match self.p(v.follow) {
+            Some(c) if c.state == State::Inside => slot(c.place) as u32 + 1,
+            Some(c) => self.map.idx((c.x / CELL) as i32, (c.z / CELL) as i32).map_or(0, |i| self.map.building[i]),
+            None => self.map.idx((v.x / CELL) as i32, (v.z / CELL) as i32).filter(|_| v.near > 0.0).map_or(0, |i| self.map.building[i]),
+        };
+        let mut guests = 0;
+        if let Some(b) = self.buildings.get(looked.wrapping_sub(1) as usize).filter(|b| b.occupants > 0) {
+            let place = handle(looked as usize - 1, b.gen);
+            for (i, c) in self.people.iter().enumerate() {
+                if c.alive && c.state == State::Inside && c.place == place && guests < 380 {
+                    let child = ((self.age(c) < 14.0) as u32) << 30;
+                    out.extend([handle(i, c.gen), c.act as u32, (c.seed & 0xfff) << 12 | child | (!c.male as u32) << 31]);
+                    guests += 1;
+                }
+            }
+        }
+        out[25] = looked;
+        out[26] = guests;
         out[0] = tick;
         out[1] = self.day() as u32;
         out[2] = bits(self.hour());

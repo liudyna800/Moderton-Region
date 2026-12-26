@@ -1,3 +1,5 @@
+import { Interior } from './interior';
+import { Occupants } from './occupants';
 import { SOUND } from './protocol';
 import { SpriteAtlas } from './atlas';
 import { smokeSources, writeBuilding, type Building } from './buildings';
@@ -39,6 +41,12 @@ export class Renderer {
   /** Lets the renderer lower `quality` when a smaller resolution is not enough. */
   adaptive = true;
   politics = 0;
+  readonly occupants = new Occupants();
+  private occupantVbo: WebGLBuffer | null = null;
+  private occupantVao: WebGLVertexArrayObject | null = null;
+  /** Rooms of the buildings next to the camera. */
+  private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number }>();
+  private readonly open = new Int32Array(4).fill(-1);
   /** Pressure fronts on screen: centre and radius, zero when idle. */
   private readonly waves = new Float32Array(16);
   private readonly waveReach = new Float32Array(4);
@@ -192,6 +200,9 @@ export class Renderer {
     this.heights = new Float32Array((size + 1) * (size + 1));
     this.cells = new Uint32Array(size * size);
     this.buildings.clear();
+    this.occupants.clear();
+    for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
+    this.rooms.clear();
     this.smokers.clear();
     this.cellTex = texture(gl, gl.RGBA8UI, size, size, gl.NEAREST);
     this.heightTex = texture(gl, gl.R32F, size + 1, size + 1, gl.NEAREST);
@@ -375,6 +386,7 @@ export class Renderer {
     this.smoke();
     this.particles.flush();
     if (!this.size) { gl.clearColor(0.05, 0.08, 0.12, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
+    this.enter(cam);
     this.rebuild(cam);
     if (cam.mode === 'pixel') this.renderPixel(cam);
     else this.render3d(cam, hide);
@@ -396,6 +408,78 @@ export class Renderer {
     }
   }
 
+  /** Opens the buildings within reach of the camera: doors ajar, rooms and furniture drawn. */
+  private enter(cam: Camera): void {
+    const gl = this.gl, near: [number, Building][] = [];
+    if (cam.mode === 'person' || cam.mode === 'free') {
+      const [x, y, z] = cam.eye;
+      for (const b of this.buildings.values()) {
+        const d = Math.hypot(Math.max(b.x * CELL - x, 0, x - (b.x + b.w) * CELL), Math.max(b.z * CELL - z, 0, z - (b.z + b.d) * CELL));
+        if (d < 13 && y < b.y + b.floors * 3 + 4 && Interior.of(b)) near.push([d, b]);
+      }
+      near.sort((a, b) => a[0] - b[0]);
+      near.length = Math.min(near.length, 3);
+    }
+    cam.close = near.length > 0;
+    this.open.fill(-1);
+    near.forEach(([, b], k) => { this.open[k] = b.slot; });
+    for (const [slot, r] of this.rooms) if (!this.open.includes(slot)) {
+      const b = this.buildings.get(slot);
+      if (b?.open) { b.open = false; this.chunkOf(b).dirty = true; }
+      gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao);
+      this.rooms.delete(slot);
+    }
+    for (const [, b] of near) {
+      if (!b.open) { b.open = true; this.chunkOf(b).dirty = true; }
+      const from = clamp(Math.floor((cam.eye[1] - b.y) / 3), 0, b.floors - 1) - 1;
+      let r = this.rooms.get(b.slot);
+      if (r && r.b === b && r.from === from) continue;
+      const vbo = r?.vbo ?? gl.createBuffer()!, vao = r?.vao ?? this.buildingVao(vbo);
+      this.writer.reset();
+      Interior.of(b)!.write(this.writer, from, from + 2);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, this.writer.data(), gl.DYNAMIC_DRAW);
+      this.rooms.set(b.slot, (r = { b, from, vao, vbo, count: this.writer.count }));
+    }
+  }
+
+  private drawOccupants(p: Program, vp: Mat4, hide: number): void {
+    const o = this.occupants, gl = this.gl;
+    if (!o.count) return;
+    const powered = (this.flags[this.open[0]] ?? 0) & 1;
+    p.use().m('u_vp', vp).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
+    if (!this.occupantVao) {
+      this.occupantVbo = gl.createBuffer()!;
+      this.occupantVao = gl.createVertexArray()!;
+      gl.bindVertexArray(this.occupantVao);
+      this.modelAttribs(this.models.person.vbo);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
+      for (const a of [3, 4, 5]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
+      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 0);
+      gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, 28, 16);
+      gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 28, 24);
+    }
+    gl.bindVertexArray(this.occupantVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, this.models.person.count, o.count);
+    this.hud.draws++; this.hud.triangles += (this.models.person.count / 3) * o.count;
+  }
+
+  private buildingVao(vbo: WebGLBuffer): WebGLVertexArrayObject {
+    const gl = this.gl, vao = gl.createVertexArray()!, s = MeshWriter.STRIDE;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    for (let k = 0; k < 5; k++) gl.enableVertexAttribArray(k);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, s, 0);
+    gl.vertexAttribPointer(1, 4, gl.BYTE, true, s, 12);
+    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, s, 16);
+    gl.vertexAttribPointer(3, 2, gl.FLOAT, false, s, 20);
+    gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, s, 28);
+    gl.bindVertexArray(null);
+    return vao;
+  }
+
   private rebuild(cam: Camera): void {
     const gl = this.gl, start = performance.now();
     const order = this.chunks.filter((c) => c.dirty);
@@ -410,17 +494,7 @@ export class Renderer {
       for (const s of c.slots) writeBuilding(m, this.buildings.get(s)!, true);
       c.farAt = c.count; c.farCount = m.count - c.count;
       if (!c.vao) {
-        c.vao = gl.createVertexArray()!; c.vbo = gl.createBuffer()!;
-        gl.bindVertexArray(c.vao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, c.vbo);
-        const s = MeshWriter.STRIDE;
-        for (let k = 0; k < 5; k++) gl.enableVertexAttribArray(k);
-        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, s, 0);
-        gl.vertexAttribPointer(1, 4, gl.BYTE, true, s, 12);
-        gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, s, 16);
-        gl.vertexAttribPointer(3, 2, gl.FLOAT, false, s, 20);
-        gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, s, 28);
-        gl.bindVertexArray(null);
+        c.vbo = gl.createBuffer()!; c.vao = this.buildingVao(c.vbo);
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, c.vbo);
       gl.bufferData(gl.ARRAY_BUFFER, m.data(), gl.DYNAMIC_DRAW);
@@ -494,6 +568,7 @@ export class Renderer {
     p.use().m('u_vp', vp).f('u_alpha', this.alpha).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night);
     this.bindWorld(p);
     gl.uniform3fv(p.loc('u_uniform'), this.uniforms);
+    gl.vertexAttrib1f(5, -999);
     const names = ['person', 'personFar', 'car', 'tank'];
     let offset = 0;
     for (let k = 0; k < 4; k++) {
@@ -659,9 +734,16 @@ export class Renderer {
       return p;
     };
     const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);
-    build(seen, common(this.programs.building), cam.vp);
+    gl.uniform4iv(common(this.programs.building).loc('u_open'), this.open);
+    build(seen, this.programs.building, cam.vp);
+    for (const r of this.rooms.values()) {
+      gl.bindVertexArray(r.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, r.count);
+      this.hud.draws++; this.hud.triangles += r.count / 3;
+    }
     common(this.programs.agent);
     this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
+    this.drawOccupants(this.programs.agent, cam.vp, hide);
     common(this.programs.prop);
     this.looseObjects(this.programs.prop, cam.vp);
     props(seen, common(this.programs.prop), cam.vp, iso ? profile.trees * 1.7 : profile.trees, 60);

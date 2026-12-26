@@ -1,3 +1,4 @@
+use crate::map::CELL;
 use crate::types::*;
 use crate::world::World;
 
@@ -187,7 +188,7 @@ impl World {
         self.cities[k].invader = 0;
         self.cities[k].election = self.day() + 1;
         for (cx, cz) in [(self.cities[k].cx, self.cities[k].cz)] {
-            self.emit(Event::CityCaptured, cx as f32 * 8.0, 0.0, cz as f32 * 8.0, k as f32, by as f32, old as f32);
+            self.emit(Event::CityCaptured, cx as f32 * CELL, 0.0, cz as f32 * CELL, k as f32, by as f32, old as f32);
         }
         self.map.touch_all();
         let id = k as u16 + 1;

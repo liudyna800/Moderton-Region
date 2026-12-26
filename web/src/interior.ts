@@ -8,7 +8,7 @@ import { CELL } from './protocol';
  * so every building of any size can be entered and always looks the same.
  */
 
-export const INSET = 0.9;
+export const INSET = 2.5;
 export const FLOOR = 3;
 const DIR = [[0, -1], [1, 0], [0, 1], [-1, 0]] as const;
 const WALL = 0.07, OUTER = 0.18, DOOR = 0.52, DOOR_H = 2.15, FRONT_DOOR = 0.68, LANDING = 1.15, FIRST_STEP = 0.25, RADIUS = 0.26;

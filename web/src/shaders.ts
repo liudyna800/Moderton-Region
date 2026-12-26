@@ -1,8 +1,9 @@
+import { CELL } from './protocol';
 /** World data shared by every 3D material. */
 export const WORLD = `
 uniform highp usampler2D u_cells;uniform sampler2D u_heights;uniform float u_n;
 float vh(ivec2 p){return texelFetch(u_heights,clamp(p,ivec2(0),ivec2(int(u_n))),0).r;}
-float ground(vec2 w){vec2 g=clamp(w/8.,vec2(0),vec2(u_n-.001));ivec2 i=ivec2(g);vec2 f=g-vec2(i);
+float ground(vec2 w){vec2 g=clamp(w/${CELL}.,vec2(0),vec2(u_n-.001));ivec2 i=ivec2(g);vec2 f=g-vec2(i);
  float a=vh(i),b=vh(i+ivec2(1,0)),c=vh(i+ivec2(0,1)),d=vh(i+1);
  return f.x>=f.y?a+(b-a)*f.x+(d-b)*f.y:a+(d-c)*f.x+(c-a)*f.y;}
 `;
@@ -40,8 +41,8 @@ uniform mat4 u_vp;uniform vec2 u_origin;out vec3 v_p;out vec3 v_n;
 ${WORLD}
 void main(){vec2 g=u_origin+a_grid.xy;ivec2 i=ivec2(g);
  float h=vh(i);
- v_n=normalize(vec3(vh(i-ivec2(1,0))-vh(i+ivec2(1,0)),16.,vh(i-ivec2(0,1))-vh(i+ivec2(0,1))));
- v_p=vec3(g.x*8.,h-a_grid.z*14.,g.y*8.);gl_Position=u_vp*vec4(v_p,1.);}`;
+ v_n=normalize(vec3(vh(i-ivec2(1,0))-vh(i+ivec2(1,0)),${2 * CELL}.,vh(i-ivec2(0,1))-vh(i+ivec2(0,1))));
+ v_p=vec3(g.x*${CELL}.,h-a_grid.z*14.,g.y*${CELL}.);gl_Position=u_vp*vec4(v_p,1.);}`;
 
 export const TERRAIN_FS = `
 in vec3 v_p;in vec3 v_n;out vec4 o;
@@ -64,20 +65,20 @@ vec3 kindCol(uint k,vec2 w,float big){
  else if(k==10u){float r=smoothstep(.25,.6,abs(fract(w.x*.55)-.5)*2.);c=mix(vec3(.24,.16,.08),mix(vec3(.36,.38,.08),vec3(.55,.44,.13),big),r);}
  return c*(.82+.36*fine);}
 void main(){
- vec2 w=v_p.xz;ivec2 c=ivec2(floor(w/8.));uvec4 d=cell(c);uint f=d.g;
+ vec2 w=v_p.xz;ivec2 c=ivec2(floor(w/${CELL}.));uvec4 d=cell(c);uint f=d.g;
  float dist=length(v_p-u_eye);vec3 n=normalize(v_n);
  float big=ns(w*.045)*.6+ns(w*.013)*.4;
  // Jittered lookup gives natural borders between surfaces.
  vec2 j=(vec2(ns(w*.31),ns(w*.31+37.))-.5)*7.;
- uvec4 e=cell(ivec2(floor((w+j)/8.)));
+ uvec4 e=cell(ivec2(floor((w+j)/${CELL}.)));
  uint k=(f&64u)!=0u||(e.g&80u)!=0u?d.r:e.r;
  vec3 alb=kindCol(k,w,big);
  float slope=1.-n.y;if(k>=3u&&k<=5u)alb=mix(alb,vec3(.30,.27,.22)*(.8+.4*ns(w*.6)),smoothstep(.12,.3,slope));
  vec3 glow=vec3(0);
  if((f&16u)!=0u){
-  vec2 q=w-(vec2(c)+.5)*8.;vec2 a=abs(q);
+  vec2 q=w-(vec2(c)+.5)*${CELL}.;vec2 a=abs(q);
   bool N=(f&1u)!=0u,E=(f&2u)!=0u,S=(f&4u)!=0u,W=(f&8u)!=0u;
-  bool road=a.x<2.6&&a.y<2.6||a.x<2.6&&(q.y<0.?N:S)||a.y<2.6&&(q.x>0.?E:W);
+  bool road=a.x<3.6&&a.y<3.6||a.x<3.6&&(q.y<0.?N:S)||a.y<3.6&&(q.x>0.?E:W);
   int arms=int(N)+int(E)+int(S)+int(W);
   if(road){alb=vec3(.085,.088,.095)*(.85+.3*ns(w*2.3))*(.92+.16*h21(floor(w*9.)));
    if(dist<420.){
@@ -85,13 +86,13 @@ void main(){
     float mid=ns_?a.x:ew?a.y:9.,along=ns_?w.y:w.x;
     if(mid<.075&&fract(along/4.)<.55)alb=vec3(.62);
     if(arms>=3){vec2 s=q.x*q.x>q.y*q.y?q.xy:q.yx;bool arm=abs(q.x)>abs(q.y)?(q.x>0.?E:W):(q.y<0.?N:S);
-     if(arm&&abs(s.x)>2.7&&abs(s.x)<3.9&&abs(s.y)<2.4&&fract(s.y*1.05+.25)<.5)alb=vec3(.6);}
+     if(arm&&abs(s.x)>3.8&&abs(s.x)<5.4&&abs(s.y)<3.4&&fract(s.y*1.05+.25)<.5)alb=vec3(.6);}
    }
   }else{vec2 t=fract(w*1.2);alb=vec3(.40,.385,.36)*(.9+.2*h21(floor(w*1.2)));
    if(dist<140.&&min(t.x,t.y)<.05)alb*=.78;
-   float edge=min(abs(a.x-2.6),abs(a.y-2.6));if(edge<.13)alb=vec3(.5,.49,.46);}
-  if(u_night>.02&&(f&32u)!=0u){vec2 l=q-vec2(2.2,2.2)*((c.x+c.y)%2==0?1.:-1.);glow=alb*vec3(1.,.72,.38)*2.6*u_night/(1.+dot(l,l)*.13);}
- }else if((f&64u)!=0u&&k!=10u&&k!=8u){vec2 q=abs(w-(vec2(c)+.5)*8.);alb=mix(alb,vec3(.33,.32,.29)*(.9+.2*ns(w*3.)),.35);}
+   float edge=min(abs(a.x-3.6),abs(a.y-3.6));if(edge<.13)alb=vec3(.5,.49,.46);}
+  if(u_night>.02&&(f&32u)!=0u){vec2 l=q-vec2(3.,3.)*((c.x+c.y)%2==0?1.:-1.);glow=alb*vec3(1.,.72,.38)*2.6*u_night/(1.+dot(l,l)*.13);}
+ }else if((f&64u)!=0u&&k!=10u&&k!=8u){vec2 q=abs(w-(vec2(c)+.5)*${CELL}.);alb=mix(alb,vec3(.33,.32,.29)*(.9+.2*ns(w*3.)),.5);}
  if(d.a>8u){float r=float(d.a)/255.;alb=mix(alb,vec3(.30,.33,.10),r*.6);glow+=vec3(.05,.16,.02)*r*u_night;}
  if(u_politics>0.&&d.b>0u){alb=mix(alb,u_country[int(d.b-1u)%64],u_politics*.55);}
  float wet=smoothstep(.55,-.1,v_p.y);alb*=1.-wet*.45;
@@ -103,7 +104,7 @@ void main(){vec2 c=vec2(u_n*4.);v_p=vec3(c+a_p*u_n*20.,0.);v_p=vec3(v_p.x,0.,v_p
 export const WATER_FS = `
 in vec3 v_p;out vec4 o;
 ${WORLD}${NOISE}${LIGHT}
-void main(){vec2 w=v_p.xz;bool in_=all(greaterThan(w,vec2(0)))&&all(lessThan(w,vec2(u_n*8.)));
+void main(){vec2 w=v_p.xz;bool in_=all(greaterThan(w,vec2(0)))&&all(lessThan(w,vec2(u_n*${CELL}.)));
  float depth=in_?max(-ground(w),0.):18.;
  float t=u_time,dist=length(v_p-u_eye);
  float fade=1./(1.+dist*.006);

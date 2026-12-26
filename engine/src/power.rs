@@ -1,3 +1,4 @@
+use crate::map::CELL;
 use crate::catalog::*;
 use crate::rng::hash;
 use crate::types::*;
@@ -90,7 +91,7 @@ impl World {
         for (k, was) in was.into_iter().enumerate() {
             let c = &self.cities[k];
             let (dark, n) = (c.stats.dark, c.buildings.len() as u32);
-            let (x, z) = (c.cx as f32 * 8.0, c.cz as f32 * 8.0);
+            let (x, z) = (c.cx as f32 * CELL, c.cz as f32 * CELL);
             if n > 8 && dark * 4 > n && was * 4 <= n {
                 self.emit(Event::Blackout, x, 0.0, z, k as f32, dark as f32, n as f32);
             } else if was * 4 > n && dark * 4 <= n {
@@ -192,8 +193,8 @@ impl World {
     }
 
     pub fn contaminate(&mut self, x: f32, z: f32, radius: f32) {
-        let r = (radius / 8.0) as i32;
-        let (cx, cz) = ((x / 8.0) as i32, (z / 8.0) as i32);
+        let r = (radius / CELL) as i32;
+        let (cx, cz) = ((x / CELL) as i32, (z / CELL) as i32);
         for dz in -r..=r {
             for dx in -r..=r {
                 let d = ((dx * dx + dz * dz) as f32).sqrt() / r.max(1) as f32;

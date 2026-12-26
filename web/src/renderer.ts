@@ -488,12 +488,12 @@ export class Renderer {
       const v = this.cells[z * n + x], kind = v & 255, f = (v >> 8) & 255;
       if (f & 16) {
         if ((x + z) % 2 === 0 || x % 3 === 0 && z % 3 === 0) {
-          const s = (x + z) % 2 === 0 ? 1 : -1, px = (x + 0.5) * CELL + 3.3 * s, pz = (z + 0.5) * CELL + 3.3 * s;
+          const s = (x + z) % 2 === 0 ? 1 : -1, px = (x + 0.5) * CELL + 3.95 * s, pz = (z + 0.5) * CELL + 3.95 * s;
           lists.lamp.push(px, this.ground(px, pz), pz, s > 0 ? -2.36 : 0.78, 1, 1, 1, 0, 0, 0, 0, 1);
         }
         continue;
       }
-      const wild = kind === 4 ? 2 + (hash(x * 31 + z * 977) % 2) : (kind === 3 || kind === 5) && !(f & 64) && rand(x * 733 + z * 91) < 0.05 ? 1 : 0;
+      const wild = kind === 4 ? 3 + (hash(x * 31 + z * 977) % 2) : (kind === 3 || kind === 5) && !(f & 64) && rand(x * 733 + z * 91) < 0.05 ? 1 : 0;
       const park = f & 64 ? 0 : wild;
       for (let k = 0; k < park; k++) {
         const s = x * 7919 + z * 104729 + k * 31337;

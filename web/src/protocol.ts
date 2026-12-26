@@ -1,5 +1,5 @@
 /** Metres per map cell and cells per streamed chunk; mirror `engine/src/map.rs`. */
-export const CELL = 8;
+export const CELL = 12;
 export const CHUNK = 32;
 
 export const HEADER = 32;

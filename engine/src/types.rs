@@ -37,6 +37,12 @@ pub enum State {
     Army,
     Possessed,
     Corpse,
+    /// Riding in a service vehicle or busy inside a site.
+    Transit,
+    /// At work outdoors as part of a crew.
+    Duty,
+    /// Lies on the ground waiting for an ambulance.
+    Hurt,
 }
 
 /// State of one window.

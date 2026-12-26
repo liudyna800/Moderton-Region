@@ -21,15 +21,17 @@ pub enum Role {
     AirDefense,
     DroneBase,
     Park,
+    /// Works for the city crews only: landfill, cemetery, undertaker, warehouse.
+    Depot,
 }
 impl Role {
     pub fn from(v: u8) -> Role {
         use Role::*;
-        const ALL: [Role; 16] = [
+        const ALL: [Role; 17] = [
             Home, Shop, Meal, Producer, ThermalPower, NuclearPower, Hospital, School, Fire, Police, CityHall, Government,
-            Barracks, AirDefense, DroneBase, Park,
+            Barracks, AirDefense, DroneBase, Park, Depot,
         ];
-        ALL[(v as usize).min(15)]
+        ALL[(v as usize).min(16)]
     }
 }
 
@@ -128,11 +130,15 @@ pub mod kind {
     pub const ARMS_FACTORY: u8 = 20;
     pub const PARK: u8 = 21;
     pub const BUILDERS: u8 = 22;
+    pub const DUMP: u8 = 23;
+    pub const CEMETERY: u8 = 24;
+    pub const FUNERAL: u8 = 25;
+    pub const WAREHOUSE: u8 = 26;
 }
 
 pub fn defaults() -> Vec<Def> {
     #[rustfmt::skip]
-    let rows: [[f32; DEF_FIELDS]; 23] = [
+    let rows: [[f32; DEF_FIELDS]; 27] = [
         // role sty w  d  fl hous jobs pub 24h  kW     supply  out rate in in/u  str  range cost
         [0., 0., 1.,1.,2.,  5.,  0., 0.,0.,   3.,     0., 0., 0., 0.,0.,  0.7,   0.,  20.],
         [0., 1., 2.,2.,5., 48.,  0., 0.,0.,  40.,     0., 0., 0., 0.,0.,  1.0,   0., 120.],
@@ -147,7 +153,7 @@ pub fn defaults() -> Vec<Def> {
         [5.,10., 4.,4.,4.,  0., 30., 1.,1.,   0., 40000., 0., 0., 3.,0.,  3.0,   0.,1500.],
         [6.,11., 3.,2.,4.,  0., 24., 1.,1., 120.,     0., 0., 0., 0.,0.,  1.0,   0., 200.],
         [7.,12., 3.,2.,2.,  0., 14., 1.,0.,  50.,     0., 0., 0., 0.,0.,  1.0,   0., 120.],
-        [8.,13., 2.,1.,2.,  0.,  9., 1.,1.,  20.,     0., 0., 0., 0.,0.,  1.0,   0.,  60.],
+        [8.,13., 2.,1.,2.,  0., 16., 1.,1.,  20.,     0., 0., 0., 0.,0.,  1.0,   0.,  60.],
         [9.,14., 2.,1.,2.,  0.,  9., 1.,1.,  20.,     0., 0., 0., 0.,0.,  1.0,   0.,  60.],
         [10.,15.,2.,2.,3.,  0., 12., 1.,0.,  40.,     0., 0., 0., 0.,0.,  1.2,   0., 120.],
         [11.,16.,3.,2.,3.,  0., 20., 1.,0.,  60.,     0., 0., 0., 0.,0.,  1.5,   0., 250.],
@@ -157,6 +163,10 @@ pub fn defaults() -> Vec<Def> {
         [3., 20.,3.,2.,2.,  0., 24., 0.,0., 300.,     0., 4., 1.4,2.,1.0, 1.2,   0., 220.],
         [15.,21.,2.,2.,0.,  0.,  0., 1.,0.,   2.,     0., 0., 0., 0.,0.,  1.0,   0.,  15.],
         [3., 22.,2.,2.,2.,  0., 16., 0.,0.,  90.,     0., 2.,15., 0.,0.,  1.0,   0.,  80.],
+        [16.,23.,3.,3.,0., 0., 24., 1.,1.,  8., 0.,0.,0.,0.,0.,1.,0.,45.],
+        [16.,24.,3.,3.,0., 0., 2., 1.,0.,  2., 0.,0.,0.,0.,0.,1.,0.,25.],
+        [16.,25.,2.,1.,1., 0., 8., 1.,1.,  6., 0.,0.,0.,0.,0.,1.,0.,40.],
+        [16.,26.,3.,2.,1., 0., 16., 1.,1., 12., 0.,2.,0.,0.,0.,1.,0.,60.],
     ];
     rows.iter().map(|r| Def::from_fields(r).expect("built-in definition")).collect()
 }

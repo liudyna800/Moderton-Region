@@ -69,6 +69,8 @@ const LAYOUTS: Record<number, Layout> = {
   19: { ground: [['garage', 2], ['armory', 1], ['control', 2], ['bath', 1]], upper: [['control', 1], ['bunks', 2], ['bath', 1]] },
   20: { ground: [['machines', 2], ['armory', 2], ['control', 1], ['bath', 1]], upper: [['office', 2], ['storage', 2], ['canteen', 1], ['bath', 1]] },
   22: { ground: [['garage', 1], ['storage', 1], ['office', 1], ['storage', 1]], upper: [['hall', 1], ['office', 1], ['canteen', 1], ['bath', 1]] },
+  25: { ground: [['reception',1],['hall',2],['office',1]], upper: OFFICES },
+  26: { ground: [['storage',3],['garage',2],['office',1]], upper: OFFICES },
 };
 const FALLBACK: Layout = { ground: OFFICES, upper: OFFICES };
 const TILED = new Set<RoomKind>(['bath', 'kitchen', 'surgery', 'ward', 'corridor', 'shop', 'canteen', 'reception', 'cell']);
@@ -902,6 +904,8 @@ export class Interior {
     for (const [key, o] of boxes) {
       const level = this.mess(o.cell, y), seed = hash(this.b.seed + key * 7919 + y * 101), r = (k: number): number => rand(seed + k), s = (k: number): number => r(k) * 2 - 1;
       const room = this.bounds(o.cell);
+      // Builders put the furniture back before they touch the walls.
+      if (key > 0 && r(77) < (this.b.tidy ?? 0)) continue;
       if (key < 0) {
         const side = -key % 8 - 1;
         if (level < 2 || ((this.b.glass[y * this.layer + o.cell] >> (side * 2)) & 3) !== 2) continue;
@@ -927,6 +931,7 @@ export class Interior {
     m.lamp = this.centre(c); m.flags = 8;
     const open = [0, 1, 2, 3].filter((s) => this.breached(c, y, s)), many = [0, 4, 9, 14][level] + open.length * 9;
     for (let k = 0; k < many; k++) {
+      if (r(1000 + k) < (this.b.cleared ?? 0)) continue;
       const big = k < open.length * 9, w = big ? 0.1 + r(k * 9) * 0.32 : 0.05 + r(k * 9) * 0.16, h = big ? w * 0.6 : 0.012;
       let x = room.x0 + r(k * 9 + 1) * (room.x1 - room.x0), z = room.z0 + r(k * 9 + 2) * (room.z1 - room.z0);
       if (big) { const [dx, dz] = DIR[open[k % open.length]], near = r(k * 9 + 3) ** 2 * 1.6; if (dx) x = dx > 0 ? room.x1 - near : room.x0 + near; else z = dz > 0 ? room.z1 - near : room.z0 + near; }
@@ -941,7 +946,8 @@ export class Interior {
         m.move = null;
         if (r(k) > stays) {
           if (r(k + 1) < 0.2) { const a = 0.7 + r(k + 2) * 0.6, q = Math.cos(a), s = Math.sin(a); m.move = [1, 0, 0, 0, 0, q, -s, top - top * q + z0 * s, 0, s, q, z0 - top * s - z0 * q]; }
-          else if (r(k + 1) < 0.65) m.move = toss(box, room, floor, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
+          // Fallen tiles are swept up, but the ceiling stays open until it is repaired.
+          else if (r(k + 1) < 0.65 && r(k + 9) >= (this.b.cleared ?? 0)) m.move = toss(box, room, floor, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
           else continue;
         }
         m.box(x0, top, z0, x1, top + 0.03, z1, C.white, In.Plain, true);
@@ -956,6 +962,7 @@ export class Interior {
     while (this.holed(c,y)) y--;
     const room=this.bounds(c), floor=this.b.y+y*FLOOR+.02;
     for(let j=0;j<count;j++){
+      if (rand(seed + j * 7 + 20) < (this.b.cleared ?? 0)) continue;
       const k=seed+j*7, x=room.x0+rand(k)*(room.x1-room.x0), z=room.z0+rand(k+1)*(room.z1-room.z0);
       const a=.12+rand(k+2)*.5, b=a*.62, h=.07+.15*rand(k+3);
       const box={x0:x-a,x1:x+a,y0:0,y1:h,z0:z-b,z1:z+b};

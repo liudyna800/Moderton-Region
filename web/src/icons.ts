@@ -1,5 +1,6 @@
 // All dock glyphs use a 24-unit grid.
 const paths: Record<string,string> = {
+  dispatch:"M2 5h12v13H9m-6 0H2V5m12 4h5l3 5v4h-2m-6 0h2M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0m11 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0M6 10h4M8 8v4",
   hand:'M5 13V8a2 2 0 0 1 4 0v4-8a2 2 0 0 1 4 0v8-6a2 2 0 0 1 4 0v6-3a2 2 0 0 1 4 0v6q0 7-7 7h-3q-3 0-5-3l-4-6q0-3 3 0Z',
   found:'M3 21V9h8v12M11 21V3h10v18ZM6 13h2m-2 4h2m7-10h2m-2 4h2m-2 4h2',
   land:'M2 20 10 4l5 10 3-5 5 11ZM6 12l4-2 3 2',

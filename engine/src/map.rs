@@ -158,7 +158,7 @@ impl Map {
         self.kind[i] <= SHALLOW
     }
     pub fn buildable(&self, i: usize) -> bool {
-        !self.is_water(i) && !self.road[i] && self.building[i] == 0 && !matches!(self.kind[i], ROCK | SNOW)
+        !self.is_water(i) && !self.road[i] && self.building[i] == 0 && !matches!(self.kind[i], ROCK | SNOW | RUBBLE)
     }
     pub fn road_mask(&self, i: usize) -> u8 {
         (0..4).filter(|&d| self.step(i, d).is_some_and(|j| self.road[j])).fold(0, |m, d| m | 1 << d)

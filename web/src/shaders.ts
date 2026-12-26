@@ -347,10 +347,10 @@ void main(){
  vec2 w=mix(a_move.xy,a_move.zw,u_alpha);
  float ang=float(i&255u)/256.*6.2831853;vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5),limb=int(a_tag.y+.5);
  bool indoors=a_y>-900.;float y=indoors?a_y:ground(w)+kerb(w);v_glow=0.;
- bool army=anim==3||anim==6;
+ bool army=anim==3||anim==6,duty=anim>=8&&anim<12,held=anim==12,down=anim==4||anim==5||held;
  if(u_class<2){
   v_glow=indoors?u_lamp:u_big>1.?.55:0.;
-  float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&anim!=4&&anim!=5;
+  float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&!down;
   float run=anim==2?1.:0.,sp=run>0.?11.:8.;
   float ph=u_clock*sp+float(seed);float s=walk?sin(ph):0.,amp=run>0.?.85:.55;
   if(limb==10){if(!army){gl_Position=vec4(2,2,2,1);return;}rx(p,n,1.25,.1,anim==3?0.:.7);}
@@ -360,8 +360,9 @@ void main(){
    if(anim==7&&(limb==8||limb==9))rx(p,n,.5,0.,1.5);
    if(anim==7&&limb>=6&&limb<=9)rx(p,n,.9,0.,-1.5);
    if(limb>=6&&limb<=9){rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);}
-   if(limb==4||limb==5)rx(p,n,1.14,0.,anim==3||army?-1.1:-.25-run*1.1);
-   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,army?-.55:k*-amp*.8);}
+   if(limb==4||limb==5)rx(p,n,1.14,0.,anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):-.25-run*1.1);
+   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,army||anim==11?-.55:anim==9?-.4:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):k*-amp*.8);}
+   if(anim==10&&limb<6)rx(p,n,.9,0.,.38);
   }else if(limb==6||limb==7)rx(p,n,.9,0.,(limb==6?s:-s)*-amp);
   p.y+=walk?abs(cos(ph))*.035:sin(u_clock*1.6+float(seed))*.004;
   if(run>0.)rx(p,n,0.,0.,.14);
@@ -369,12 +370,18 @@ void main(){
   if(child&&limb==1)p.xz*=1.12;
   p*=u_big;
   if(anim==7)p.y-=.4;
-  if(anim==4||anim==5){p=vec3(p.x,p.z+.14,-p.y+.9);n=vec3(n.x,n.z,-n.y);}
+  if(down){p=vec3(p.x,p.z+.14+(held?.78:0.),-p.y+.9);n=vec3(n.x,n.z,-n.y);}
   vec3 skin=mix(vec3(.93,.76,.64),vec3(.55,.38,.28),r1(seed,1u)*r1(seed,1u));
   vec3 hair=mix(vec3(.13,.09,.07),vec3(.62,.45,.24),r1(seed,2u)*r1(seed,2u));
   float t=r1(seed,3u)*6.283;vec3 top=.5+.27*cos(t+vec3(0,2.1,4.2));if(r1(seed,4u)>.6)top=vec3(.25+.6*r1(seed,5u));
   vec3 tr=mix(vec3(.16,.19,.27),vec3(.45,.40,.33),r1(seed,6u));
   if(army){top=u_uniform[int(ctry)];tr=top*.8;hair=top*.7;}
+  if(duty){int d=int(ctry);
+   top=d==0?vec3(.13,.14,.19):d<3?vec3(.75,.08,.06):d==3?vec3(.06,.09,.2):d==9?vec3(.05):vec3(.95,.42,.05);
+   tr=d==0?vec3(.13,.14,.19):d<3?vec3(.7,.08,.06):d==3?vec3(.06,.08,.16):d==9?vec3(.05):vec3(.12,.17,.28);
+   hair=d==0?vec3(.85,.68,.08):d>3&&d<9?vec3(.92,.9,.82):d==3?vec3(.05,.07,.15):hair;
+   if(slot==1&&d!=1&&d!=2&&d!=9){p.xz*=1.14;p.y+=.02;}
+   if((d==0||d>3&&d<9)&&slot==2&&a_p.y>1.13&&a_p.y<1.24)top=vec3(.85,.87,.6);}
   v_c=slot==0?skin:slot==1?hair:slot==2?top:slot==3?tr:slot==4?vec3(.15,.12,.1):slot==5?vec3(.08):vec3(.2);
  }else if(u_class==2){
   float t=r1(seed,3u);v_c=slot==2?(t<.25?vec3(.86):t<.45?vec3(.13,.14,.16):t<.6?vec3(.5,.53,.56):t<.72?vec3(.62,.13,.11):t<.84?vec3(.14,.27,.5):t<.93?vec3(.24,.38,.27):vec3(.8,.6,.2)):slot==5?vec3(.07):slot==6?vec3(.10,.13,.16):slot==7?vec3(1.,.95,.8):vec3(.7,.06,.04);
@@ -397,6 +404,10 @@ void main(){vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5);v_glow=0.;
  c=cos(a_pos.w);s=sin(a_pos.w);p.xz=vec2(p.x*c+p.z*s,-p.x*s+p.z*c);n.xz=vec2(n.x*c+n.z*s,-n.x*s+n.z*c);
  if(u_wind==1&&slot==1){float k=p.y*.02;p.x+=sin(u_clock*1.3+a_pos.x*.3+p.y)*k;p.z+=cos(u_clock*1.1+a_pos.z*.3)*k;}
  v_c=u_wind==1?(slot==0?vec3(.36,.26,.19):a_col.rgb*(.75+.25*clamp(p.y*.25,0.,1.))):slot==2?a_col.rgb:slot==10?vec3(.85):slot==9?vec3(.27,.29,.31):slot==7?vec3(1.,.8,.5):vec3(.1);
+ if(slot==13)v_c=vec3(.08,.18,.25);
+ if(slot==14)v_c=vec3(.93,.02,.025);
+ if(slot==15||slot==16){v_c=slot==15?vec3(.06,.25,.8):vec3(.9,.42,.03);if(a_col.a>1.5)v_glow=step(.0,sin(u_clock*13.+a_p.x*3.))*3.5;}
+ if(slot==17)v_c=vec3(.82,.8,.1);if(slot==18)v_c=vec3(.6,.05,.04);
  if(slot==7&&a_col.a>.5&&(a_col.a<1.5||(street(ivec2(a_pos.xz/${CELL}.))&32u)!=0u))v_glow=u_nightV*6.;
  v_n=n;v_p=a_pos.xyz+p;gl_Position=u_vp*vec4(v_p,1.);}`;
 

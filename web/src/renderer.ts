@@ -1,3 +1,4 @@
+import { Fleet, serviceModels } from './fleet';
 import { Interior } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
@@ -33,6 +34,7 @@ export interface Hud { fps: number; draws: number; triangles: number; scale: num
 export class Renderer {
   readonly gl: GL;
   readonly particles: Particles;
+  readonly fleet = new Fleet();
   size = 0;
   heights = new Float32Array(0);
   cells = new Uint32Array(0);
@@ -114,7 +116,7 @@ export class Renderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     for (const step of [1, 2, 4]) this.grids.push(this.grid(step));
-    const build = { person: models.person(), personFar: models.personFar(), car: models.car(), tank: models.tank(), drone: models.drone(), missile: models.missile(), chunk: models.chunk(), broadleaf: models.broadleaf(), conifer: models.conifer(), broadleafFar: models.broadleafFar(), coniferFar: models.coniferFar(), lamp: models.lamp() };
+    const build = { ...serviceModels(), person: models.person(), personFar: models.personFar(), car: models.car(), tank: models.tank(), drone: models.drone(), missile: models.missile(), chunk: models.chunk(), broadleaf: models.broadleaf(), conifer: models.conifer(), broadleafFar: models.broadleafFar(), coniferFar: models.coniferFar(), lamp: models.lamp() };
     for (const [name, m] of Object.entries(build)) {
       const vbo = gl.createBuffer()!, data = new Float32Array(m.data);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -182,6 +184,7 @@ export class Renderer {
     const gl = this.gl;
     for (const c of this.chunks) this.freeChunk(c);
     for (const t of [this.cellTex, this.heightTex, this.flagTex, this.territory]) if (t) gl.deleteTexture(t);
+    this.fleet.apply(new Float32Array(0));
     this.size = size;
     this.per = Math.ceil(size / CHUNK);
     this.heights = new Float32Array((size + 1) * (size + 1));
@@ -232,6 +235,7 @@ export class Renderer {
 
   apply(f: Frame): void {
     const gl = this.gl;
+    this.fleet.apply(f.fleet);
     this.words = f.words;
     this.floats = new Float32Array(f.words.buffer);
     this.hour = this.floats[2];
@@ -318,14 +322,21 @@ export class Renderer {
       const alive = d[at + 1] === 1;
       if (alive) {
         const total = d[at + 6] * 2 * d[at + 7] * 2 * d[at + 8];
+        const extra = d[at + 16];
         const b: Building = {
-          slot, kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9],
+          slot, level: extra & 31, cleared: Math.min(1, (extra & 31) / 28), tidy: ((extra >>> 5) & 7) / 4, kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9],
           seed: d[at + 10], y: f[at + 11], progress: f[at + 12], handle: d[at + 14], integrity: f[at + 15],
-          modules: new Uint8Array(d.buffer, (at + 16) * 4, total).slice(),
-          glass: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4)) * 4, total).slice(),
-          scars: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4) * 2) * 4, total).slice(),
+          modules: new Uint8Array(d.buffer, (at + 17) * 4, total).slice(),
+          glass: new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4)) * 4, total).slice(),
+          scars: new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4) * 2) * 4, total).slice(),
         };
-        at += 16 + Math.ceil(total / 4) * 3;
+        const removed = extra >>> 8;
+        if(removed){
+          b.floors=Math.max(1,b.floors-removed);
+          const keep=b.w*b.d*4*b.floors;
+          for(const key of ['modules','glass','scars'] as const) b[key]=b[key].subarray(0,keep);
+        }
+        at += 17 + Math.ceil(total / 4) * 3;
         if (old) this.releaseSlabs(old,b);
         if (b.scars.some((s) => s > 1)) { b.hurt = true; b.coarse = old?.coarse; }
         this.buildings.set(slot, b);
@@ -334,7 +345,7 @@ export class Renderer {
         c.dirty = true;
         const smoke = smokeSources(b);
         if (smoke.length) this.smokers.set(slot, smoke);
-      } else at += 16;
+      } else at += 17;
     }
   }
   private chunkOf(b: Building): Chunk { return this.chunks[Math.floor(b.z / CHUNK) * this.per + Math.floor(b.x / CHUNK)]; }
@@ -681,7 +692,9 @@ export class Renderer {
     let at = HEADER + (u[4] + u[5] + u[6] + u[7]) * AGENT_WORDS;
     const shots = u[8], debris = u[9];
     if (this.falling.length) this.falling=this.falling.filter(p=>this.clock-p.start<p.duration);
-    const need = (shots + debris + this.falling.length) * 12;
+    const batches = this.fleet.instances(this.ground, a, this.clock);
+    let need = (shots + debris + this.falling.length) * 12;
+    for(const values of batches.values()) need+=values.length;
     if (!need) return;
     if (this.propData.length < need) this.propData = new Float32Array(need * 2);
     const d = this.propData;
@@ -714,6 +727,10 @@ export class Renderer {
       o++;
     }
     lists.push(['chunk', first, o-first]);
+    for(const [name,values] of batches){
+      lists.push([name,o,values.length/12]);
+      d.set(values,o*12);o+=values.length/12;
+    }
     gl.bindBuffer(gl.ARRAY_BUFFER, this.propVbo);
     gl.bufferData(gl.ARRAY_BUFFER, d, gl.STREAM_DRAW, 0, o * 12);
     p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night).i('u_wind', 0);

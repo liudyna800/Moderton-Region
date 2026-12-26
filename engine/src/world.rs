@@ -13,6 +13,8 @@ pub struct World {
     // The save header identifies the mode; keep the legacy postcard layout.
     #[serde(skip)]
     pub frontier: bool,
+    #[serde(skip)]
+    pub services: crate::services::Dispatch,
     pub cfg: Config,
     pub seed: u32,
     pub tick: u32,
@@ -69,6 +71,7 @@ impl World {
         roads.rebuild(&map);
         World {
             frontier: false,
+            services: Default::default(),
             cfg: Config::default(),
             seed,
             tick: 14_400 / 24 * 7,
@@ -139,6 +142,7 @@ impl World {
         self.update_combat();
         self.update_projectiles();
         self.update_destruction();
+        self.update_services();
         if self.tick % 10 == 0 {
             self.update_power();
         }
@@ -180,6 +184,7 @@ impl World {
     // ---- roads and terrain ---------------------------------------------------------------
 
     pub fn set_road(&mut self, i: usize, on: bool) -> bool {
+        if on && self.map.kind.get(i)==Some(&terrain::RUBBLE) {return false;}
         if self.map.road[i] == on || (on && self.map.building[i] != 0) {
             return false;
         }
@@ -389,6 +394,7 @@ impl World {
             return;
         }
         let h = self.bh(i);
+        self.record_demolition(i, rubble);
         self.evict(i);
         let b = self.buildings[i].clone();
         let b_def = self.def(&b).clone();
@@ -432,6 +438,7 @@ impl World {
                 c.path.clear();
                 c.state = State::Moving;
                 self.movers.push(k as u32);
+                self.collapse_person(k);
             }
         }
     }
@@ -444,17 +451,27 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x06" } else { b"MDRE\x05" }).to_vec();
-        out.extend(postcard::to_allocvec(self).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x0a" } else { b"MDRE\x09" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services)).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
-        let body = frontier.or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
-        let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
-        w.frontier = frontier.is_some();
+        let modern = bytes.strip_prefix(b"MDRE\x09").or_else(|| bytes.strip_prefix(b"MDRE\x0a"));
+        let body = modern.or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
+        let mut w: World = if let Some(data) = modern {
+            let (mut world, services): (World, crate::services::Dispatch) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
+            world.services = services;
+            world
+        } else {
+            let mut world: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
+            if world.defs.len() == 23 { world.defs.extend(catalog::defaults().into_iter().skip(23)); }
+            world.restore_sites();
+            world
+        };
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a");
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
         w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some()).collect();

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 /// Gap between the wall and the edge of the lot, metres.
 pub const INSET: f32 = 2.5;
 pub const FLOOR: f32 = 3.0;
-// Disabled until player-directed repairs are available.
+// Repairs never happen on a timer: crews drive to the address, see `services`.
 pub const AUTO_REPAIR: bool = false;
 const MAX_DEBRIS: usize = 900;
 
@@ -126,6 +126,8 @@ impl World {
                 self.people[i].health -= (1.0 - d / (radius * 1.5)) * power / 160.0 * armour;
                 if self.people[i].health <= 0.0 {
                     self.kill(i);
+                } else {
+                    self.collapse_person(i);
                 }
             }
         }
@@ -294,6 +296,7 @@ impl World {
         if touched {
             self.changed.insert(i as u32);
         }
+        self.add_waste(i, lost);
         if lost > 0 {
             self.hurt_occupants(i, lost);
             self.ignite(i, 48.0);
@@ -435,7 +438,6 @@ impl World {
     /// One hour of a glazier: first everything open is covered, days later new glass goes in.
     pub fn mend_glass(&mut self, h: Handle) {
         let Some(b) = self.b(h) else { return };
-        if !AUTO_REPAIR { return; }
         let (i, k) = (slot(h), b.city.wrapping_sub(1) as usize);
         let Some(mut d) = self.buildings[i].damage.take() else { return };
         let mut left = 24;
@@ -448,7 +450,7 @@ impl World {
             }
         }
         if left < 24 {
-            d.glaze = self.tick + self.cfg.day_ticks * 2;
+            d.glaze = self.tick + self.hour_ticks() * 6;
         } else if self.tick >= d.glaze && k < self.cities.len() && self.pay_construction(k, 1.0) {
             for g in d.glass.iter_mut() {
                 for s in (0..8).step_by(2) {
@@ -632,6 +634,7 @@ impl World {
             self.emit(Event::Collapse, x, y0, z, lost as f32, i as f32, 0.0);
             self.changed.insert(i as u32);
             self.hurt_occupants(i, lost);
+            self.add_waste(i, lost);
         }
         if dead {
             self.remove_building(i, true);
@@ -660,19 +663,10 @@ impl World {
     }
 
     fn burn(&mut self, i: usize) {
-        let city = self.buildings[i].city;
-        let brigades = self.cities.get(city.wrapping_sub(1) as usize).map_or(0, |c| {
-            c.buildings
-                .iter()
-                .filter(|&&k| {
-                    let b = &self.buildings[k as usize];
-                    self.def(b).role == Role::Fire && b.progress >= 1.0 && b.on_duty > 0
-                })
-                .count()
-        });
+        let brigades = self.services.hoses(self.bh(i));
         self.open_damage(i);
         let b = &mut self.buildings[i];
-        b.fire -= 2.0 + brigades.min(3) as f32 * 3.0;
+        b.fire -= 2.0 + brigades.min(5) as f32 * 3.0;
         let out = b.fire <= 0.0;
         let d = b.damage.as_mut().expect("opened");
         // Keep the fire around damaged rooms while any remain.
@@ -701,11 +695,25 @@ impl World {
                 self.ignite(j as usize - 1, 40.0);
             }
         }
-        if failed { self.drop_facade(i, k, true); }
+        if failed {
+            self.drop_facade(i, k, true);
+            self.add_waste(i, 1);
+        }
+        if self.buildings[i].occupants > 0 {
+            let h = self.bh(i);
+            for j in 0..self.people.len() {
+                if self.people[j].alive && self.people[j].state == State::Inside && self.people[j].place == h && self.rng.chance(0.12) {
+                    self.people[j].health -= 0.06;
+                    if self.people[j].health <= 0.0 {
+                        self.kill(j);
+                    }
+                }
+            }
+        }
     }
 
     /// Rebuilds a few walls, bottom storeys first.
-    pub fn repair(&mut self, k: usize, i: usize) {
+    pub fn repair(&mut self, k: usize, i: usize, most: usize) {
         if self.cities[k].stock[MATERIALS] < 3.0 {
             return;
         }
@@ -723,14 +731,17 @@ impl World {
                 }
                 d.hp[j] = 255;
                 fixed += 1;
-                if fixed == 3 {
+                if fixed == most {
                     break;
                 }
             }
         }
         // Then the holes are bricked up and the rooms put in order.
         if let Some(scar) = self.scars.get_mut(&(i as u32)) {
-            for s in scar.iter_mut().filter(|s| **s != 0).take(3 - fixed) {
+            for (j, s) in scar.iter_mut().enumerate().filter(|(_, s)| **s != 0).take(most - fixed) {
+                if let Some(w) = self.openings.get_mut(&(i as u32)) {
+                    w[j] = 0;
+                }
                 *s = 0;
                 fixed += 1;
             }
@@ -740,7 +751,7 @@ impl World {
             }
         }
         self.changed.insert(i as u32);
-        if fixed == 3 || d.glass.iter().any(|&g| g != 0) {
+        if fixed == most || d.glass.iter().any(|&g| g != 0) {
             self.buildings[i].damage = Some(d);
         }
         self.pay_construction(k, fixed as f32);

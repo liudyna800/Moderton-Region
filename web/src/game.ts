@@ -1,3 +1,4 @@
+import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
 import { decorate } from './icons';
@@ -13,7 +14,7 @@ const num = (v: number): string => Math.round(v).toLocaleString('ru');
 const percent = (v: number): string => `${Math.round(v * 100)}%`;
 const safe = (s: string): string => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
-const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза'];
+const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов'];
 const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит' };
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
 
@@ -60,8 +61,8 @@ const TOOLS: Record<string, Tool> = {
     if (frontier && !c) return say('Сначала высади жителей через «Стройка → Люди»');
     const owner = (await engine.describe(Subject.Cell,h.cell))?.city;
     const id = owner >= 0 ? owner : c?.id ?? -1;
-    if (!await engine.build(kind, h.x, h.z, id, frontier ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
-    else if (frontier) say('Стройплощадка готова. Жители достроят здание.');
+    if (!await engine.build(kind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
+    else if (id>=0) say('Стройплощадка готова. Жители достроят здание.');
   } },
   road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {
     if (!from) { from = h; return say('Теперь нажми на конец дороги'); }
@@ -91,6 +92,7 @@ function choose(id: string): void {
   if (t) say(t.hint);
 }
 function group(id: string): void {
+  stopTracking();
   const tray = $('#tray'), open = tray.dataset.group === id && !tray.hidden;
   choose('');
   $('#modes').hidden=true;
@@ -111,12 +113,45 @@ function group(id: string): void {
 type Row = [string, string];
 interface Action { label: string; run: () => unknown }
 function card(title: string, rows: Row[], actions: Action[] = []): void {
+  $('#card').dataset.list='false';
   $('#title').textContent = title;
   $('#rows').innerHTML = rows.map(([a, b]) => `<dt>${safe(a)}</dt><dd>${safe(b)}</dd>`).join('');
   const box = $('#actions');
   box.replaceChildren(...actions.map((a) => { const b = document.createElement('button'); b.textContent = a.label; b.onclick = () => void a.run(); return b; }));
   $('#card').hidden = false;
 }
+let tracking = 0;
+const trips = () => listTrips(engine.renderer.fleet.data);
+function stopTracking(): void { tracking = 0; $('#tracking').hidden = true; }
+/** Keeps the camera over one vehicle until its trip is over. */
+function followTrip(id: number): void {
+  if (!trips().some((v) => v.id === id)) return say('Этот рейс уже закончился');
+  group(''); $('#card').hidden = true; $('#note').hidden = true;
+  engine.setMode('iso'); mark(); engine.camera.zoom = 49; engine.camera.pitch = 1.04;
+  tracking = id; $('#tracking').hidden = false;
+  const frame = (): void => {
+    if (tracking !== id) return;
+    const t = trips().find((v) => v.id === id);
+    if (!t) { stopTracking(); say('Рейс закончился'); return; }
+    engine.camera.x += (t.x - engine.camera.x) * 0.2; engine.camera.z += (t.z - engine.camera.z) * 0.2;
+    $('#tracking').textContent = t.label + '　×';
+    requestAnimationFrame(frame);
+  };
+  frame();
+}
+async function dispatcher(): Promise<void> {
+  group('');
+  const s = await engine.describe(Subject.Services), list = trips().sort((a, b) => a.duty - b.duty);
+  card('Службы города', [
+    ['Машин на выезде', num(list.length)], ['Завалов осталось', num(s.rubble)], ['Вывезено на свалку', num(s.dumped)], ['Спасено людей', num(s.rescued)],
+    ['Получили помощь врачей', num(s.treated)], ['Похоронено', num(s.buried)], ['Разобрано домов', num(s.demolished)], ['Рейсов с материалами', num(s.shipments)],
+  ], [{ label: 'Обновить', run: dispatcher }, ...list.slice(0, 40).map((t) => ({ label: t.label, run: () => followTrip(t.id) }))]);
+  $('#card').dataset.list = 'true'; $('#card').scrollTop = 0;
+}
+$('#tracking').onclick=stopTracking;
+$('#dispatch').onclick=()=>void dispatcher();
+$('#view').addEventListener('pointerdown',stopTracking);
+
 async function citizen(id: number): Promise<void> {
   const p = await engine.describe(Subject.Citizen, id);
   if (!p) return say('Этого жителя больше нет');
@@ -128,6 +163,10 @@ async function house(id: number): Promise<void> {
   const b = await engine.describe(Subject.Building, id);
   if (!b) return;
   const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Работает', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет'], ['Целостность', percent(b.integrity)]];
+  if(b.condemned) rows.unshift(['Состояние','Опасный, под снос']);
+  if(b.rubble) rows.unshift(['Завалы', num(b.rubble) + ' (кузов вмещает 10)']);
+  else if(b.cleared) rows.unshift(['Завалы','Убраны']);
+  if(b.wiring) rows.unshift(['Проводка','Нужен ремонт']);
   if (b.progress < 1) rows.unshift(['Построено', percent(b.progress)]);
   if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);
   card(BUILDINGS[b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
@@ -241,6 +280,8 @@ engine.controls.onTap = async (u, v) => {
   if (!h) return;
   if (TOOLS[tool]) return void TOOLS[tool].use(h);
   if (engine.controlling) return;
+  const unit=trips().find(t=>Math.hypot(t.x-h.x,t.z-h.z)<4);
+  if(unit) return followTrip(unit.id);
   if (engine.renderer.politics) {
     const cell = await engine.describe(Subject.Cell, h.cell);
     if (cell?.city >= 0) return town(cell.city);
@@ -256,7 +297,7 @@ for (const b of all('[data-mode]')) b.onclick = () => { group(''); void mode(b.d
 for (const b of all('[data-speed]')) b.onclick = () => speed(Number(b.dataset.speed));
 for (const b of all('[data-group]')) b.onclick = () => group(b.dataset.group!);
 $('#body').onclick = async () => { await engine.control(!engine.controlling); mark(); };
-all('#groups button, #modes button, #layer, #open').forEach(decorate);
+all('#groups button, #modes button, #layer, #dispatch, #open').forEach(decorate);
 $('#states').onclick = () => { group(''); $('#card').hidden=true; map.open(); };
 $('#views').onclick = () => {
   const open = $('#modes').hidden;
@@ -267,7 +308,7 @@ $('#views').onclick = () => {
 $('#hand').onclick = () => { group(''); $('#card').hidden=true; $('#note').hidden=true; };
 
 $('#close').onclick = () => { $('#card').hidden = true; };
-$('#open').onclick = () => { $('#menu').hidden = false; $('#back').hidden = !engine.status.tick; };
+$('#open').onclick = () => { stopTracking(); $('#menu').hidden = false; $('#back').hidden = !engine.status.tick; };
 $('#back').onclick = () => { $('#menu').hidden = true; };
 $('#save').onclick = () => void save();
 $('#load').onclick = () => void open();
@@ -314,6 +355,7 @@ for (const e of ['gesturestart', 'dblclick']) document.addEventListener(e, (x) =
 
 setInterval(() => {
   const s = engine.status, m = Math.floor((s.hour % 1) * 60);
+  $('#fleetCount').textContent=String(trips().length);
   if (s.tick) $('#stat').textContent = `День ${s.day}, ${String(Math.floor(s.hour)).padStart(2, '0')}:${String(m).padStart(2, '0')} · жителей ${num(s.people)} · ${Math.round(s.fps)} FPS`;
 }, 400);
 

@@ -6,6 +6,11 @@ import { bowedPlate, heap, tornPlate } from './wreck';
 
 
 export interface Building {
+  /** Share of the rubble already taken away, and of the rooms put in order. */
+  cleared?: number;
+  tidy?: number;
+  /** How full a landfill or a cemetery is, 0-31. */
+  level?: number;
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
   y: number; progress: number; integrity: number;
@@ -39,6 +44,7 @@ const CONCRETE = rgb(0xa8a59d), STEEL = rgb(0x8b949c), WHITE = rgb(0xe9e9e4), RE
 const BASE: Record<number, number> = {
   3: rgb(0xd9d2c3), 4: rgb(0xcfae8c), 5: rgb(0x7f99ad), 6: rgb(0x9a9f9a), 7: rgb(0x9c4236), 8: rgb(0x7d776d), 9: rgb(0xb5aa98),
   10: rgb(0xd4d7d6), 11: rgb(0xeceeec), 12: rgb(0xd7b36c), 13: rgb(0xb5483d), 14: rgb(0x8fa3ba), 15: rgb(0xe3d7bd), 16: rgb(0xf0ebdf),
+  25: rgb(0xb9b2a6), 26: rgb(0x8798a3),
   17: rgb(0x7c8464), 18: rgb(0x6c7556), 19: rgb(0x6f785a), 20: rgb(0x6d7276), 22: rgb(0xc9a14e),
 };
 
@@ -132,7 +138,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const span = alongX ? sx : sz, seed = hash(b.seed + (y * layer + z * nx + x) * 4 + side);
               const halfX = alongX ? span / 2 : .12, halfZ = alongX ? .12 : span / 2;
               m.box(px-halfX, hi-.14, pz-halfZ, px+halfX, hi, pz+halfZ, rgb(0x625b54), Mat.Concrete, true);
-              for (let j = 0; j < 9; j++) {
+              for (let j = 0; j < Math.ceil(9*(1-(b.cleared??0))); j++) {
                 const n = seed + j * 5, u = (rand(n) - .5) * span, out = .32 + rand(n+1) * 1.65;
                 const size = .09 + rand(n+2) * .24, cx = px + dx*out - dz*u, cz = pz + dz*out + dx*u;
                 const angle = rand(n+3) * 6.28, c = Math.cos(angle), s = Math.sin(angle);
@@ -197,7 +203,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     if (!(at(x, y, z) & 128) || (y > 0 && !has(x, y - 1, z))) continue;
     let n = 1;
     while (at(x, y + n, z) & 128) n++;
-    heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
+    if ((b.cleared??0)<1 && rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
   }
   if (!built) {
     if (!far && b.floors > 0) {
@@ -433,6 +439,55 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       m.lathe(cx, y0, cz, [[2.4, 0], [2.4, 0.6], [2.1, 0.6], [2.1, 0.35], [0.3, 0.35], [0.25, 1.5], [0.9, 1.7], [0, 1.75]], 16, WHITE, Mat.Concrete);
       break;
     }
+    case 23: {
+      // Landfill: the drive runs in from the gate, heaps grow on both sides of it with every load.
+      const along = b.side % 2 === 0, L = (across: number, deep: number): [number, number] => along ? [cx + across, b.side === 2 ? z1 - deep : z0 + deep] : [b.side === 1 ? x1 - deep : x0 + deep, cz + across];
+      const span = (along ? z1 - z0 : x1 - x0), wide = (along ? x1 - x0 : z1 - z0) / 2;
+      const slab = (a0: number, d0: number, a1: number, d1: number, y: number, h2: number, c: number, mat: Mat): void => { const [p, q] = L(a0, d0), [r, s] = L(a1, d1); m.box(Math.min(p, r), y0 + y, Math.min(q, s), Math.max(p, r), y0 + y + h2, Math.max(q, s), c, mat); };
+      slab(-3.4, 0, 3.4, span * 0.82, 0, 0.06, CONCRETE, Mat.Paving);
+      const spots = 6 + Math.min(26, b.level ?? 0);
+      for (let k = 0; k < spots; k++) {
+        const s = hash(h + k * 131), deep = 5 + rand(s) * (span - 8), side = k % 7 === 6 ? 0 : k % 2 ? 1 : -1;
+        const [x, z] = side ? L(side * (6.2 + rand(s + 1) * (wide - 8)), deep) : L((rand(s + 1) - 0.5) * 8, span - 2.5);
+        const r = 1.6 + rand(s + 2) * 1.7 + (b.level ?? 0) * 0.03, tall = r * (0.45 + rand(s + 3) * 0.25);
+        m.lathe(x, y0 - 0.1, z, [[r, 0], [r * 0.82, tall * 0.42], [r * 0.4, tall * 0.85], [0, tall]], 7, [rgb(0x837a6d), rgb(0x756d63), rgb(0x8a6f5e)][s % 3], Mat.Concrete);
+      }
+      for (const a of [-wide + 0.1, wide - 0.2]) for (let k = 0; k < span; k += 3) slab(a, k, a + 0.08, k + 0.08, 0, 1.9, STEEL, Mat.Metal);
+      for (const a of [-wide + 0.1, wide - 0.2]) for (const y of [0.5, 1.2, 1.8]) slab(a + 0.02, 0, a + 0.05, span, y, 0.04, STEEL, Mat.Metal);
+      slab(4.2, 0.6, 7.4, 3.2, 0, 2.6, rgb(0xd8d2c4), Mat.Render); slab(4.0, 0.4, 7.6, 3.4, 2.6, 0.15, rgb(0x4d565e), Mat.Metal); slab(5.0, 0.57, 6.6, 0.62, 1.1, 0.9, rgb(0x2c3a44), Mat.Metal);
+      break;
+    }
+    case 24: {
+      const along = b.side % 2 === 0, L = (across: number, deep: number): [number, number] => along ? [cx + across, b.side === 2 ? z1 - deep : z0 + deep] : [b.side === 1 ? x1 - deep : x0 + deep, cz + across];
+      const span = (along ? z1 - z0 : x1 - x0), wide = (along ? x1 - x0 : z1 - z0) / 2;
+      const slab = (a: number, d: number, w: number, l: number, y: number, h2: number, c: number, mat: Mat): void => { const [p, q] = L(a - w / 2, d), [r, s] = L(a + w / 2, d + l); m.box(Math.min(p, r), y0 + y, Math.min(q, s), Math.max(p, r), y0 + y + h2, Math.max(q, s), c, mat); };
+      slab(0, 0, 4, span * 0.6, 0, 0.05, rgb(0xb4a990), Mat.Paving); slab(0, span * 0.6, 1.6, span * 0.3, 0, 0.05, rgb(0xb4a990), Mat.Paving);
+      const graves = 6 + (b.level ?? 0) * 2;
+      for (let k = 0, made = 0; made < graves && k < 120; k++) {
+        const col = k % 8, a = (col < 4 ? -1 : 1) * (4 + (col % 4) * 2.4), d = 3 + Math.floor(k / 8) * 3.6;
+        if (d > span - 4 || Math.abs(a) > wide - 1) continue;
+        made++;
+        const s = hash(h + k * 17), stone = [rgb(0x565b61), rgb(0x8c8a84), rgb(0x3d4146)][s % 3];
+        slab(a, d, 1.0, 2.1, 0, 0.16, rgb(0x6d6250), Mat.Concrete);
+        if (s % 4) slab(a, d + 1.95, 0.75, 0.16, 0, 0.75 + rand(s) * 0.4, stone, Mat.Concrete);
+        else { slab(a, d + 2.0, 0.1, 0.1, 0, 1.3, stone, Mat.Concrete); slab(a, d + 2.0, 0.6, 0.1, 0.85, 0.1, stone, Mat.Concrete); }
+      }
+      for (const a of [-wide + 0.4, wide - 0.4]) slab(a, 0, 0.7, span, 0, 1.0, rgb(0x3f5a34), Mat.Render);
+      for (const a of [-2.6, 2.6]) slab(a, 0.1, 0.55, 0.55, 0, 2.3, rgb(0x9b9489), Mat.Concrete);
+      break;
+    }
+    case 25:
+      if(solid) pitchedRoof(x1,z1,2.1,rgb(0x3f4554));
+      columns(m,b,x0,x1,z0,z1,y0,ex,ez,far);porch(2,2.5);
+      break;
+    case 26:
+      if(solid) pitchedRoof(x1,z1,1.6,rgb(0x567488));
+      if(!far) for(let j=0;j<6;j++){
+        const x=x0+2+j*4.5;
+        m.box(x-1.25,y0,z0-1.6,x+1.25,y0+1.2,z0-.2,rgb(0xb58952),Mat.Wood);
+        m.box(x-1.25,y0+1.2,z0-1.6,x+1.25,y0+1.3,z0-.2,STEEL,Mat.Metal);
+      }
+      break;
     case 22:
       if (b.integrity > 0.3) crane(m, x1 - 2, y0, z1 - 2, 17, h);
       break;

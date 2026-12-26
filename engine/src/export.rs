@@ -43,13 +43,14 @@ impl World {
             let d2 = rx * rx + rz * rz;
             let follow = h == v.follow;
             let behind = d2 > 900.0 && rx * v.dx + rz * v.dz < -0.1 * d2.sqrt();
-            if !c.alive || c.state == State::Inside || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
+            if !c.alive || matches!(c.state, State::Inside | State::Transit) || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
                 continue;
             }
             total += 1;
             let age = self.age(c);
             let anim = match c.state {
-                State::Corpse => 4,
+                State::Corpse | State::Hurt => self.services.poses.get(&(i as u32)).map_or(4, |p| p.0 as u32),
+                State::Duty => self.services.poses.get(&(i as u32)).map_or(8, |p| p.0 as u32),
                 State::Army if c.firing => 3,
                 State::Army => 6,
                 State::Possessed => 0,
@@ -57,7 +58,11 @@ impl World {
                 _ if c.act == Act::Shelter => 2,
                 _ => 1,
             };
-            let country = self.country_of(c.city).unwrap_or(0) as u32 & 63;
+            // People on duty wear the clothes of their trade instead of a flag.
+            let country = match c.state {
+                State::Duty => self.services.poses.get(&(i as u32)).map_or(0, |p| p.1 as u32),
+                _ => self.country_of(c.city).unwrap_or(0) as u32 & 63,
+            };
             let turn = (c.heading / std::f32::consts::TAU).rem_euclid(1.0);
             let packed = (turn * 256.0) as u32 & 255
                 | anim << 8
@@ -207,6 +212,7 @@ impl World {
                 b.city as u32,
                 self.bh(slot as usize),
                 bits(b.integrity()),
+                self.services.flags(self.bh(slot as usize), b),
             ]);
             if !b.alive {
                 continue;
@@ -311,7 +317,10 @@ impl World {
                     });
                     write!(
                         s,
-                        r#"{{"id":{id},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
+                        self.services.cleared(id),
+                        b.fault==u32::MAX,
                         b.kind,
                         self.def(b).role,
                         b.city.wrapping_sub(1) as i16,
@@ -399,6 +408,11 @@ impl World {
                 ),
                 None => write!(s, "null"),
             },
+            8 => {
+                let v = &self.services;
+                let left: u32 = v.waste.values().map(|w| w.left).sum();
+                write!(s, r#"{{"trips":{},"rubble":{left},"demolished":{},"dumped":{},"treated":{},"rescued":{},"buried":{},"shipments":{}}}"#, v.fleet.len(), v.demolished, v.dumped, v.treated, v.rescued, v.buried, v.shipments)
+            }
             7 => write!(s, "{:?}", self.map.city),
             6 => match self.map.kind.get(k) {
                 Some(kind) => write!(

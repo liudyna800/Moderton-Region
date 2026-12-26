@@ -3,7 +3,7 @@ use crate::map::{CELL, DIRS};
 use crate::types::*;
 use crate::world::{World, WHEEL};
 
-const WALK: f32 = 0.2;
+pub(crate) const WALK: f32 = 0.2;
 const CAR: f32 = 1.3;
 pub const WAGE: f64 = 60.0;
 
@@ -160,6 +160,7 @@ impl World {
         }
         let (x, z, me) = (self.people[i].x, self.people[i].z, self.ph(i));
         let outdoors = self.people[i].state != State::Inside;
+        self.report_death(i);
         self.leave(i);
         self.quit_job(i);
         self.leave_home(i);
@@ -187,7 +188,7 @@ impl World {
         if outdoors {
             c.state = State::Corpse;
             c.ride = Ride::Foot;
-            c.wake = self.tick + 1200;
+            c.wake = self.tick + 6000;
         } else {
             self.bury(i);
         }
@@ -235,6 +236,17 @@ impl World {
                     self.bury(i);
                     false
                 }
+                (true, State::Hurt) if self.people[i].wake <= self.tick => {
+                    self.people[i].state = State::Moving;
+                    true
+                }
+                (true, State::Hurt) if (self.tick + i as u32) % 100 == 0 => {
+                    self.people[i].health -= 0.008;
+                    if self.people[i].health <= 0.0 {
+                        self.kill(i);
+                    }
+                    true
+                }
                 (true, State::Inside) | (false, _) => false,
                 (true, State::Possessed) if (self.tick + i as u32) % 600 == 0 => {
                     self.update_needs(i);
@@ -264,7 +276,9 @@ impl World {
 
     /// Point of the lane or pavement for a leg of the route.
     fn waypoint(&self, i: usize, leg: usize, offset: f32) -> (f32, f32) {
-        let path = &self.people[i].path;
+        self.corner(&self.people[i].path, leg, offset)
+    }
+    pub(crate) fn corner(&self, path: &[u32], leg: usize, offset: f32) -> (f32, f32) {
         let here = self.map.xz(path[leg] as usize);
         let before = (leg > 0).then(|| sign_dir(self.map.xz(path[leg - 1] as usize), here));
         let after = path.get(leg + 1).map(|&n| sign_dir(here, self.map.xz(n as usize)));
@@ -281,7 +295,7 @@ impl World {
         (x + ox, z + oz)
     }
 
-    fn release_lane(&mut self, i: usize) {
+    pub(crate) fn release_lane(&mut self, i: usize) {
         let lane = std::mem::take(&mut self.people[i].lane);
         if lane != 0 && self.lanes[lane as usize - 1] == i as u32 + 1 {
             self.lanes[lane as usize - 1] = 0;
@@ -836,7 +850,7 @@ impl World {
 
     pub fn possess(&mut self, h: Handle) -> bool {
         let Some(c) = self.p(h) else { return false };
-        if c.state == State::Corpse {
+        if matches!(c.state, State::Corpse | State::Transit | State::Duty | State::Hurt) {
             return false;
         }
         let i = slot(h);

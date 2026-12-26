@@ -204,9 +204,10 @@ export function coniferFar(): ModelWriter {
 }
 export function lamp(): ModelWriter {
   const m = new ModelWriter();
-  m.slot = 9; m.loft(0, 0, [[0.09, 0.09, 0], [0.05, 0.05, 4.6]], 6);
-  m.box(-0.04, 4.5, 0, 0.04, 4.58, 1.3);
-  m.slot = 7; m.box(-0.12, 4.42, 0.9, 0.12, 4.5, 1.4);
+  m.slot = 9; m.loft(0, 0, [[0.16, 0.16, 0], [0.16, 0.16, 0.5], [0.08, 0.08, 0.6], [0.055, 0.055, 6.2]], 8);
+  m.box(-0.04, 6.12, 0, 0.04, 6.2, 1.5);
+  m.box(-0.13, 6.1, 1.05, 0.13, 6.2, 1.75);
+  m.slot = 7; m.box(-0.1, 6.06, 1.1, 0.1, 6.1, 1.7);
   return m;
 }
 export const treeKind = (x: number, z: number): number => hash(x * 7919 + z * 104729);

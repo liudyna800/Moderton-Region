@@ -1,0 +1,67 @@
+import { CELL } from './protocol';
+
+/** Half width of the carriageway, height of the pavement and radius of the rounded corners, metres. */
+export const ROAD = 3.6, KERB = 0.15, ROUND = 1.6;
+const HALF = CELL / 2;
+const N = 1, E = 2, S = 4, W = 8;
+type Cell = (x: number, z: number) => number;
+
+/** Whether a point of a street cell, relative to its middle, belongs to the carriageway. */
+export function carriageway(f: number, x: number, z: number): boolean {
+  const a = Math.abs(x), b = Math.abs(z), h = (f & (x > 0 ? E : W)) !== 0, v = (f & (z > 0 ? S : N)) !== 0, c = ROAD + ROUND;
+  if (a < ROAD && b < ROAD) return true;
+  if (a < ROAD) return v;
+  if (b < ROAD) return h;
+  return h && v && a < c && b < c && Math.hypot(a - c, b - c) > ROUND;
+}
+
+/** Street lamps stand on straight stretches, by turns on both sides; same rule as `lampAt` in the shaders. */
+export function lampAt(f: number, x: number, z: number): { x: number; z: number; yaw: number } | null {
+  const arms = f & 15;
+  if (!(f & 16) || (arms !== (N | S) && arms !== (E | W))) return null;
+  const along = arms === (N | S) ? z : x;
+  if (along % 2) return null;
+  const s = along % 4 ? 1 : -1, cx = (x + 0.5) * CELL, cz = (z + 0.5) * CELL;
+  return arms === (N | S) ? { x: cx + s * 3.95, z: cz, yaw: -s * Math.PI / 2 } : { x: cx, z: cz + s * 3.95, yaw: s > 0 ? Math.PI : 0 };
+}
+
+/** Raised pavements with kerbs for a square of cells: position and normal per vertex. */
+export function writeStreets(cell: Cell, ground: (x: number, z: number) => number, x0: number, z0: number, size: number): Float32Array {
+  const out: number[] = [];
+  for (let z = z0; z < z0 + size; z++) for (let x = x0; x < x0 + size; x++) {
+    const f = (cell(x, z) >> 8) & 255;
+    if (!(f & 16)) continue;
+    const cx = (x + 0.5) * CELL, cz = (z + 0.5) * CELL;
+    // Just inside the cell, so that heights come from its own two triangles.
+    const y = (px: number, pz: number): number => ground(cx + px * 0.9999, cz + pz * 0.9999);
+    const top = (...p: [number, number][]): void => {
+      for (let k = 1; k + 1 < p.length; k++) for (const [px, pz] of [p[0], p[k], p[k + 1]]) out.push(cx + px, y(px, pz) + KERB, cz + pz, 0, 1, 0);
+    };
+    const side = (ax: number, az: number, bx: number, bz: number, nx: number, nz: number): void => {
+      const a = y(ax, az), b = y(bx, bz);
+      const v = (px: number, h: number, pz: number): void => { out.push(cx + px, h, cz + pz, nx, 0, nz); };
+      v(ax, a - 0.1, az); v(bx, b - 0.1, bz); v(bx, b + KERB, bz);
+      v(ax, a - 0.1, az); v(bx, b + KERB, bz); v(ax, a + KERB, az);
+    };
+    for (const [bit, dx, dz] of [[N, 0, -1], [E, 1, 0], [S, 0, 1], [W, -1, 0]]) {
+      const p = (u: number, v: number): [number, number] => [dx * v - dz * u, dz * v + dx * u];
+      const lip = (v: number, u: number, s: number): void => { const a = p(-u, v), b = p(u, v); side(a[0], a[1], b[0], b[1], dx * s, dz * s); };
+      if (!(f & bit)) { top(p(-ROAD, ROAD), p(ROAD, ROAD), p(ROAD, HALF), p(-ROAD, HALF)); lip(ROAD, ROAD, -1); }
+      if (!((cell(x + dx, z + dz) >> 8) & 16)) lip(HALF, HALF, 1);
+    }
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const h = (f & (sx > 0 ? E : W)) !== 0, v = (f & (sz > 0 ? S : N)) !== 0;
+      const inner = h && v ? ROAD + ROUND : ROAD;
+      const arc: [number, number][] = [[sx * inner, sz * ROAD]];
+      if (h && v) {
+        for (let k = 1; k <= 6; k++) { const a = (k / 6) * Math.PI / 2; arc.push([sx * (inner - ROUND * Math.sin(a)), sz * (inner - ROUND * Math.cos(a))]); }
+        for (let k = 0; k < 6; k++) { const a = ((k + 0.5) / 6) * Math.PI / 2; side(...arc[k], ...arc[k + 1], -sx * Math.sin(a), -sz * Math.cos(a)); }
+      }
+      // The fan starts in the outer corner: its middle edge lies on the diagonal of the terrain cell.
+      top([sx * HALF, sz * HALF], [sx * HALF, sz * ROAD], ...arc, [sx * ROAD, sz * HALF]);
+      if (h) side(sx * inner, sz * ROAD, sx * HALF, sz * ROAD, 0, -sz);
+      if (v) side(sx * ROAD, sz * inner, sx * ROAD, sz * HALF, -sx, 0);
+    }
+  }
+  return new Float32Array(out);
+}

@@ -71,6 +71,13 @@ const FALLBACK: Layout = { ground: OFFICES, upper: OFFICES };
 const TILED = new Set<RoomKind>(['bath', 'kitchen', 'surgery', 'ward', 'corridor', 'shop', 'canteen', 'reception', 'cell']);
 const BARE = new Set<RoomKind>(['machines', 'storage', 'garage', 'armory', 'barn', 'stairs', 'control']);
 
+const CURTAINED = new Set<RoomKind>(['living', 'bedroom', 'boss']);
+/** Furniture seen from the street: 1 sofa or bed, 2 desk, 3 shelves, 4 machine. */
+const LOOK: Partial<Record<RoomKind, number>> = {
+  living: 1, bedroom: 1, ward: 1, bunks: 1, cell: 1, office: 2, meeting: 2, boss: 2, reception: 2, class: 2, canteen: 2, dining: 2, council: 2, control: 2,
+  kitchen: 3, shop: 3, storage: 3, armory: 3, machines: 4, garage: 4,
+};
+
 /** Height a person can stand at, or null where there is nothing under the feet. */
 export type Ground = (x: number, z: number) => number;
 
@@ -93,6 +100,7 @@ export class Interior {
   private lobby = new Set<number>();
   private alongX = true;
   private readonly floors: (Floor | undefined)[] = [];
+  private readonly outlines: (Floor | undefined)[] = [];
 
   constructor(readonly b: Building) {
     this.nx = b.w * 2; this.nz = b.d * 2; this.layer = this.nx * this.nz;
@@ -188,6 +196,28 @@ export class Interior {
   }
 
   private plan(y: number): Floor {
+    const f = this.outline(y);
+    for (let c = 0; c < this.layer; c++) if (this.present(c, y)) { this.walls(f, c, y); this.tuck(f, c, y); this.furnish(f, c, y); }
+    return f;
+  }
+
+  /** Outer walls by the staircase have no windows: the flights would cross them. */
+  blank(c: number, y: number): boolean { return c === this.stairs && y <= this.top; }
+
+  /** What the facade shows behind a window, packed for the shader; cheap, needs no furniture. */
+  behind(c: number, y: number, side: number): number {
+    const f = this.outline(y), room = f.room[c], kind = f.rooms[room]?.kind;
+    if (!kind) return 0;
+    const cloth = this.windowType(y, side) === 0 && CURTAINED.has(kind) ? 1 + hash(this.b.seed + room) % FABRIC.length : 0;
+    const paint = BARE.has(kind) ? 6 : TILED.has(kind) ? 7 : this.paper(room, y);
+    return (BARE.has(kind) ? 2 : TILED.has(kind) ? 1 : 0) | paint << 2 | cloth << 5 | Math.min(15, side % 2 ? this.nz : this.nx) << 8 | (LOOK[kind] ?? 0) << 12;
+  }
+  private paper(room: number, y: number): number { return hash(this.b.seed + room * 7 + y * 131) % PAPER.length; }
+
+  /** Rooms and doors of a floor, without walls and furniture. */
+  private outline(y: number): Floor {
+    const known = this.outlines[y];
+    if (known) return known;
     const { b, layer } = this;
     const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], spots: [] };
     const layout = LAYOUTS[b.kind] ?? LAYOUTS[b.style] ?? FALLBACK;
@@ -218,8 +248,7 @@ export class Interior {
     }
     for (let c = 0; c < layer; c++) if (this.planned(c, y) && f.room[c] < 0) add('storage', 900 + c, [c]);
     this.connect(f, y);
-    for (let c = 0; c < layer; c++) if (this.present(c, y)) { this.walls(f, c, y); this.tuck(f, c, y); this.furnish(f, c, y); }
-    return f;
+    return (this.outlines[y] = f);
   }
 
   private fillSides(y: number, program: Program, homes: boolean, add: (kind: RoomKind, unit: number, cells: number[]) => void, f: Floor): void {
@@ -302,12 +331,13 @@ export class Interior {
 
   private walls(f: Floor, c: number, y: number): void {
     const kind = f.rooms[f.room[c]].kind;
-    const paint = BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.white : PAPER[hash(this.b.seed + f.room[c] * 7 + y * 131) % PAPER.length];
+    const paint = BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.white : PAPER[this.paper(f.room[c], y)];
     for (let s = 0; s < 4; s++) {
       const e = this.edge(f, c, y, s), half = (s % 2 ? this.sz : this.sx) / 2;
       const wall = (u0: number, u1: number, h0: number, h1: number, t: number, solid: boolean): void => this.put(f, c, y, s, Math.min(u0, u1) - 0.006, Math.max(u0, u1) + 0.006, e > 2 ? 0.02 : 0, t, h0, h1, paint, In.Plain, solid);
       if (e === 0) continue;
       if (e === 1) wall(-half, half, 0, FLOOR, WALL, true);
+      else if (e === 3 && this.blank(c, y)) wall(-half, half, 0, FLOOR, WALL, true);
       else if (e === 3) {
         const type = this.windowType(y, s), w = half * [0.52, 0.94, 0.88][type], [lo, hi] = [[0.9, 2.46], [0.15, 2.79], [0.36, 2.28]][type];
         wall(-half, half, 0, lo, OUTER, true); wall(-half, half, hi, FLOOR, OUTER, false);
@@ -319,7 +349,7 @@ export class Interior {
         if (type !== 2) this.put(f, c, y, s, -0.025, 0.025, 0.06, 0.12, lo + 0.05, hi - 0.05, frame);
         if (type === 0) {
           this.put(f, c, y, s, -w - 0.08, w + 0.08, OUTER, OUTER + 0.1, lo - 0.05, lo, C.white);
-          if (kind === 'living' || kind === 'bedroom' || kind === 'boss') {
+          if (CURTAINED.has(kind)) {
             const cloth = FABRIC[hash(this.b.seed + f.room[c]) % FABRIC.length];
             for (const k of [-1, 1]) for (let q = 0; q < 4; q++) this.put(f, c, y, s, k * (w + 0.12 - q * 0.07), k * (w + 0.05 - q * 0.07), OUTER + 0.01, OUTER + (q % 2 ? 0.05 : 0.08), 1, 2.6, cloth);
             this.put(f, c, y, s, -w - 0.2, w + 0.2, OUTER + 0.02, OUTER + 0.05, 2.6, 2.63, C.steel);

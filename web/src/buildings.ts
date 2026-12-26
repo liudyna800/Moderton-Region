@@ -16,7 +16,7 @@ export interface Building {
   open?: boolean;
 }
 
-export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow }
+export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow, Render = 19, Paving }
 
 const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
 const HOUSE = [0xe8d8bd, 0xd9b99b, 0xc9d6d2, 0xe6e2da, 0xd6c3a5, 0xb9c4b2, 0xdcb7a6, 0xc4cbd6].map(rgb);
@@ -91,22 +91,25 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               if (!(v & 1) || has(x + dx, y, z + dz)) return -1;
               const open = at(x + dx, y, z + dz) & 128;
               if (y === 0 && side === b.side && inside?.entry === z * nx + x) return 32;
-              return ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
+              const c = z * nx + x;
+              if (inside?.blank(c, y)) return 64 | (open ? 16 : 0);
+              return (inside?.behind(c, y, side) ?? 0) << 8 | ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
             };
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
             if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
-              m.flags = v & 15;
-              const mat = v & 16 ? Mat.Interior : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+              m.flags = v & 15; m.info = v >>> 8;
+              const mat = v & 16 ? Mat.Interior : v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
               const n: [number, number, number] = [dx, 0, dz];
-              const uv: [number, number, number, number] = [k, y, e, y + 1];
+              const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, y + 1];
+              const uv: [number, number, number, number] = [k, v0, e, v1];
               if (side === 2) { const z = z0 + (line + 1) * sz; m.quad([x0 + k * sx, lo, z], [x0 + e * sx, lo, z], [x0 + e * sx, hi, z], [x0 + k * sx, hi, z], n, wall, mat, uv); }
-              if (side === 0) { const z = z0 + line * sz; m.quad([x0 + e * sx, lo, z], [x0 + k * sx, lo, z], [x0 + k * sx, hi, z], [x0 + e * sx, hi, z], n, wall, mat, [e, y, k, y + 1]); }
-              if (side === 1) { const x = x0 + (line + 1) * sx; m.quad([x, lo, z0 + e * sz], [x, lo, z0 + k * sz], [x, hi, z0 + k * sz], [x, hi, z0 + e * sz], n, wall, mat, [e, y, k, y + 1]); }
+              if (side === 0) { const z = z0 + line * sz; m.quad([x0 + e * sx, lo, z], [x0 + k * sx, lo, z], [x0 + k * sx, hi, z], [x0 + e * sx, hi, z], n, wall, mat, [e, v0, k, v1]); }
+              if (side === 1) { const x = x0 + (line + 1) * sx; m.quad([x, lo, z0 + e * sz], [x, lo, z0 + k * sz], [x, hi, z0 + k * sz], [x, hi, z0 + e * sz], n, wall, mat, [e, v0, k, v1]); }
               if (side === 3) { const x = x0 + line * sx; m.quad([x, lo, z0 + k * sz], [x, lo, z0 + e * sz], [x, hi, z0 + e * sz], [x, hi, z0 + k * sz], n, wall, mat, uv); }
-              m.flags = 0;
+              m.flags = 0; m.info = 0;
             }
             k = e;
           }
@@ -167,6 +170,15 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
   };
 
+  if (inside) {
+    // Paved strip around the walls and the path from the pavement to the door.
+    const [px, pz] = inside.front(), out = 1.1, half = 0.95, stone = rgb(0xa39d92);
+    if (b.integrity > 0.3 && b.style !== 7) for (const [ax, az, bx, bz] of [[x0 - out, z0 - out, x1 + out, z0], [x0 - out, z1, x1 + out, z1 + out], [x0 - out, z0, x0, z1], [x1, z0, x1 + out, z1]])
+      m.box(ax, y0 - 0.3, az, bx, y0 + 0.05, bz, stone, Mat.Paving);
+    const edge = [b.z * CELL, (b.x + b.w) * CELL, (b.z + b.d) * CELL, b.x * CELL][b.side];
+    if (ez) m.box(px - half, y0 - 0.3, Math.min(pz, edge), px + half, y0 + 0.09, Math.max(pz, edge), stone, Mat.Paving);
+    else m.box(Math.min(px, edge), y0 - 0.3, pz - half, Math.max(px, edge), y0 + 0.09, pz + half, stone, Mat.Paving);
+  }
   switch (b.style) {
     case 0: {
       if (solid && !far) {
@@ -354,7 +366,7 @@ function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => bool
   const alongX = side % 2 === 0;
   for (let y = 1; y < floors; y++) for (let k = 0; k < (alongX ? nx : nz); k += 3) {
     const x = alongX ? k : side === 1 ? nx - 1 : 0, z = alongX ? (side === 2 ? nz - 1 : 0) : k;
-    if (!has(x, y, z)) continue;
+    if (!has(x, y, z) || Interior.of(b)?.blank(z * nx + x, y)) continue;
     const lo = y0 + y * FLOOR + 0.05;
     const a = x0 + x * sx, p = z0 + z * sz;
     const q: [number, number, number, number] = side === 2 ? [a + 0.5, p + sz, a + sx - 0.5, p + sz + 1]
@@ -436,7 +448,7 @@ function doorway(m: MeshWriter, i: Interior, wall: number, y: number): void {
     const p = (u: number, h: number): [number, number, number] => [x + dz * u + dx * off, y + h, z - dx * u + dz * off];
     m.quad(p(u0, h0), p(u1, h0), p(u1, h1), p(u0, h1), n, color, mat, [u0, h0, u1, h1]);
   };
-  part(-half, -DOOR, 0, FLOOR, 0, wall, Mat.Concrete); part(DOOR, half, 0, FLOOR, 0, wall, Mat.Concrete); part(-DOOR, DOOR, DOOR_H, FLOOR, 0, wall, Mat.Concrete);
+  part(-half, -DOOR, 0, FLOOR, 0, wall, Mat.Render); part(DOOR, half, 0, FLOOR, 0, wall, Mat.Render); part(-DOOR, DOOR, DOOR_H, FLOOR, 0, wall, Mat.Render);
   for (const k of [-1, 1]) part(k * DOOR - 0.05, k * DOOR + 0.05, 0, DOOR_H + 0.05, 0.02, WHITE, Mat.Wood);
   if (i.b.open) return;
   const leaf = [0x6e4630, 0x2f4f46, 0x7b2f2a, 0x33475e][hash(i.b.seed) % 4];

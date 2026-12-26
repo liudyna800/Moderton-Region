@@ -1,6 +1,7 @@
 import { Interior } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
+import { carriageway, KERB, lampAt, writeStreets } from './street';
 import { smokeSources, writeBuilding, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
@@ -13,9 +14,9 @@ import * as S from './shaders';
 
 export type Quality = 'low' | 'medium' | 'high';
 const PROFILE = {
-  low: { shadows: false, trees: 260, near: 45, scale: 0.75, detail: 420 },
-  medium: { shadows: true, trees: 480, near: 80, scale: 1, detail: 700 },
-  high: { shadows: true, trees: 900, near: 130, scale: 1.5, detail: 1100 },
+  low: { shadows: false, trees: 260, near: 45, scale: 1, detail: 420 },
+  medium: { shadows: true, trees: 480, near: 80, scale: 1.5, detail: 700 },
+  high: { shadows: true, trees: 900, near: 130, scale: 2, detail: 1100 },
 };
 const SHADOW = 2048;
 
@@ -23,6 +24,7 @@ interface Model { vao: WebGLVertexArrayObject; count: number }
 interface Chunk {
   x: number; z: number; lo: number; hi: number;
   vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
+  street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number } | null;
   dirty: boolean; slots: Set<number>; propsDirty: boolean;
   props: { model: Model; count: number; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
 }
@@ -48,6 +50,7 @@ export class Renderer {
   /** Rooms of the buildings next to the camera. */
   private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number }>();
   private readonly open = new Int32Array(4).fill(-1);
+  private readonly from = new Int32Array(4);
   /** Pressure fronts on screen: centre and radius, zero when idle. */
   private readonly waves = new Float32Array(16);
   private readonly waveReach = new Float32Array(4);
@@ -88,7 +91,7 @@ export class Renderer {
     if (!gl) throw new Error('WebGL2 не поддерживается этим браузером');
     this.gl = gl;
     const add = (name: string, vs: string, fs: string): void => { this.programs[name] = new Program(gl, vs, fs); };
-    add('terrain', S.TERRAIN_VS, S.TERRAIN_FS); add('water', S.WATER_VS, S.WATER_FS);
+    add('terrain', S.TERRAIN_VS, S.TERRAIN_FS); add('street', S.STREET_VS, S.TERRAIN_FS); add('water', S.WATER_VS, S.WATER_FS);
     add('building', S.BUILDING_VS, S.BUILDING_FS); add('buildingShadow', S.BUILDING_VS, S.EMPTY_FS);
     add('agent', S.AGENT_VS, S.SHADE_FS); add('agentShadow', S.AGENT_VS, S.EMPTY_FS);
     add('prop', S.PROP_VS, S.SHADE_FS); add('propShadow', S.PROP_VS, S.EMPTY_FS);
@@ -186,7 +189,7 @@ export class Renderer {
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
     this.chunks = [];
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
-      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [] });
+      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [], street: null });
     }
   }
 
@@ -199,6 +202,7 @@ export class Renderer {
   private freeProps(c: Chunk): void {
     for (const p of c.props) { this.gl.deleteBuffer(p.vbo); this.gl.deleteVertexArray(p.vao); if (p.far) this.gl.deleteVertexArray(p.far.vao); }
     c.props = [];
+    if (c.street) { this.gl.deleteBuffer(c.street.vbo); this.gl.deleteVertexArray(c.street.vao); c.street = null; }
   }
 
   /** Same surface as the terrain mesh, for cameras and picking. */
@@ -209,6 +213,12 @@ export class Renderer {
     const xi = Math.floor(gx), zi = Math.floor(gz), fx = gx - xi, fz = gz - zi, w = n + 1, h = this.heights;
     const a = h[zi * w + xi], b = h[zi * w + xi + 1], c = h[(zi + 1) * w + xi], d = h[(zi + 1) * w + xi + 1];
     return fx >= fz ? a + (b - a) * fx + (d - b) * fz : a + (d - c) * fx + (c - a) * fz;
+  };
+
+  /** Height a person stands at outdoors: the terrain, or the pavement above it. */
+  surface = (x: number, z: number): number => {
+    const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL), f = ((this.cells[cz * this.size + cx] ?? 0) >> 8) & 255;
+    return this.ground(x, z) + (f & 16 && !carriageway(f, x - (cx + 0.5) * CELL, z - (cz + 0.5) * CELL) ? KERB : 0);
   };
 
   apply(f: Frame): void {
@@ -299,7 +309,7 @@ export class Renderer {
     if (e.kind === EventKind.Explosion) {
       p.explosion(t, e.x, e.y, e.z, e.a);
       this.flash(e.x, e.y + 2, e.z, e.a * 2.2);
-      this.waveReach[this.nextWave] = e.a * (4 + Math.min(4, e.b / 150));
+      this.waveReach[this.nextWave] = e.a * (2 + Math.min(1, e.b / 400));
       this.waves.set([e.x, e.y, e.z, 1], this.nextWave * 4);
       this.nextWave = (this.nextWave + 1) % 4;
     } else if (e.kind === EventKind.Glass) {
@@ -340,9 +350,9 @@ export class Renderer {
     this.hud.fps = this.frameMs ? 1000 / this.frameMs : 0;
     this.hud.draws = 0; this.hud.triangles = 0;
     // Resolution follows the frame rate, so weak machines stay smooth.
-    this.slow = clamp(this.slow + (dt > 0.0225 ? Math.min(8, dt / 0.0225) : -0.4), -60, 40);
+    this.slow = clamp(this.slow + (dt > 0.036 ? Math.min(8, dt / 0.036) : -0.4), -60, 40);
     if (this.slow >= 40) {
-      if (this.hud.scale > 0.61 || this.quality === 'low') this.hud.scale = Math.max(0.5, this.hud.scale - 0.1);
+      if (this.hud.scale > 0.71 || this.quality === 'low') this.hud.scale = Math.max(0.6, this.hud.scale - 0.1);
       else if (this.adaptive) { this.quality = this.quality === 'high' ? 'medium' : 'low'; this.hud.scale = 1; }
       this.slow = 0;
     }
@@ -397,7 +407,7 @@ export class Renderer {
     }
     cam.close = near.length > 0;
     this.open.fill(-1);
-    near.forEach(([, b], k) => { this.open[k] = b.slot; });
+    near.forEach(([, b], k) => { this.open[k] = b.slot; this.from[k] = clamp(Math.floor((cam.eye[1] - b.y) / 3), 0, b.floors - 1) - 1; });
     for (const [slot, r] of this.rooms) if (!this.open.includes(slot)) {
       const b = this.buildings.get(slot);
       if (b?.open) { b.open = false; this.chunkOf(b).dirty = true; }
@@ -487,10 +497,8 @@ export class Renderer {
     for (let z = c.z * CHUNK; z < (c.z + 1) * CHUNK; z++) for (let x = c.x * CHUNK; x < (c.x + 1) * CHUNK; x++) {
       const v = this.cells[z * n + x], kind = v & 255, f = (v >> 8) & 255;
       if (f & 16) {
-        if ((x + z) % 2 === 0 || x % 3 === 0 && z % 3 === 0) {
-          const s = (x + z) % 2 === 0 ? 1 : -1, px = (x + 0.5) * CELL + 3.95 * s, pz = (z + 0.5) * CELL + 3.95 * s;
-          lists.lamp.push(px, this.ground(px, pz), pz, s > 0 ? -2.36 : 0.78, 1, 1, 1, 0, 0, 0, 0, 1);
-        }
+        const l = lampAt(f, x, z);
+        if (l) lists.lamp.push(l.x, this.ground(l.x, l.z) + KERB, l.z, l.yaw, 1, 1, 1, 0, 0, 0, 0, 2);
         continue;
       }
       const wild = kind === 4 ? 3 + (hash(x * 31 + z * 977) % 2) : (kind === 3 || kind === 5) && !(f & 64) && rand(x * 733 + z * 91) < 0.05 ? 1 : 0;
@@ -504,6 +512,16 @@ export class Renderer {
         (pine ? lists.conifer : lists.broadleaf).push(px, y - 0.1, pz, rand(s + 5) * 6.28, size, size * (0.9 + t * 0.35), size, 0,
           pine ? 0.20 + t * 0.06 : 0.30 + t * 0.16, pine ? 0.34 + t * 0.06 : 0.42 + t * 0.09, pine ? 0.22 : 0.17, 1);
       }
+    }
+    const mesh = writeStreets((x, z) => (x < 0 || z < 0 || x >= n || z >= n ? 0 : this.cells[z * n + x]), this.ground, c.x * CHUNK, c.z * CHUNK, CHUNK);
+    if (mesh.length) {
+      const vbo = gl.createBuffer()!, vao = gl.createVertexArray()!;
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
+      for (const k of [0, 1]) { gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k, 3, gl.FLOAT, false, 24, k * 12); }
+      gl.bindVertexArray(null);
+      c.street = { vao, vbo, count: mesh.length / 6 };
     }
     for (const [name, list] of Object.entries(lists)) {
       if (!list.length) continue;
@@ -674,6 +692,7 @@ export class Renderer {
     };
     const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {
       p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night);
+      this.bindWorld(p);
       for (const { c, dist } of list) {
         if (dist > reach) continue;
         if (c.propsDirty) this.buildProps(c);
@@ -711,6 +730,7 @@ export class Renderer {
     };
     const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);
     gl.uniform4iv(common(this.programs.building).loc('u_open'), this.open);
+    gl.uniform4iv(this.programs.building.loc('u_from'), this.from);
     build(seen, this.programs.building, cam.vp);
     for (const r of this.rooms.values()) {
       gl.bindVertexArray(r.vao);
@@ -720,7 +740,7 @@ export class Renderer {
     common(this.programs.agent);
     this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
     this.drawOccupants(this.programs.agent, cam.vp, hide);
-    common(this.programs.prop);
+    this.bindWorld(common(this.programs.prop));
     this.looseObjects(this.programs.prop, cam.vp);
     props(seen, common(this.programs.prop), cam.vp, iso ? profile.trees * 1.7 : profile.trees, 60);
     const terrain = common(this.programs.terrain).m('u_vp', cam.vp).f('u_politics', this.politics);
@@ -732,6 +752,14 @@ export class Renderer {
       gl.bindVertexArray(g.vao);
       gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_SHORT, 0);
       this.hud.draws++; this.hud.triangles += g.count / 3;
+    }
+    const street = common(this.programs.street).m('u_vp', cam.vp).f('u_politics', this.politics);
+    this.bindWorld(street);
+    gl.uniform3fv(street.loc('u_country'), this.countries);
+    for (const { c, dist } of seen) if (c.street && dist < 480) {
+      gl.bindVertexArray(c.street.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, c.street.count);
+      this.hud.draws++; this.hud.triangles += c.street.count / 3;
     }
     const t = Math.tan(cam.fov / 2);
     gl.depthFunc(gl.LEQUAL);

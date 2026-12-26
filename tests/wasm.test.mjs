@@ -52,7 +52,7 @@ test('a save restores the same world and garbage is refused', async () => {
 test('every building type keeps its original footprint on every floor after hits and fire', async () => {
   const sim = await Simulation.create(wasm, { ...options, size: 256, countries: 3, cities: 2, people: 1500 });
   sim.command([15, 0, 0]);
-  for (let kind = 0; kind < 23; kind++) {
+  for (let kind = 0; kind < 27; kind++) {
     let placed = false;
     for (let z = 2; z < 250 && !placed; z += 5) for (let x = 2; x < 250 && !placed; x += 5)
       placed = !!sim.command([7, kind, x, z, -1, 1]);
@@ -79,7 +79,7 @@ test('every building type keeps its original footprint on every floor after hits
     sim.step(100);
     assert.deepEqual(read().get(slot)?.mask,b.mask,'fire on kind '+b.kind);
   }
-  assert.equal(seen.size, 22); // The park has no floors.
+  assert.equal(seen.size, 24); // Park, landfill and cemetery are open-air sites.
 });
 
 test('political map uses the city recorded for each terrain cell', async () => {

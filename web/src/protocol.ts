@@ -39,6 +39,7 @@ export interface Frame {
   type: 'frame';
   words: Uint32Array;
   length: number;
+  fleet: Float32Array;
   flags: Uint8Array;
   chunks: Uint32Array | null;
   buildings: Uint32Array | null;

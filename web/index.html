@@ -50,6 +50,8 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 <button id="states">Карта</button><button id="views">Камера</button></div></div>
 <div class="set" id="modes" hidden><button data-mode="pixel">Пиксели</button><button data-mode="iso">2.5D</button><button data-mode="free">3D</button><button data-mode="person">Житель</button></div>
 <button id="layer" aria-pressed="false" aria-label="Границы стран и городов" title="Границы стран и городов"></button>
+<button id="dispatch" title="Службы города" aria-label="Службы города"><span id="fleetCount">0</span></button>
+<button id="tracking" hidden></button>
 <section id="atlas" hidden><div id="sheet"><div id="map"><canvas id="geo"></canvas></div><aside><button id="dismiss" aria-label="Закрыть карту">×</button><h2>Страны и города</h2><div id="key">━ Страна　<span style="color:#92ffff">━ Город</span></div><div id="places"></div><button id="show">Границы в мире</button></aside></div></section>
 <div id="menu"><article><div id="sky"></div><h2>Moderton <em>Region</em></h2><p>Альфа %REGION_VERSION%</p><button id="back" hidden>Продолжить игру</button><div id="starts">
 <button id="fresh">Быстрый старт</button><label>Стран в мире <select id="count"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>

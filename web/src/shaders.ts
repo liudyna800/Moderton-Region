@@ -391,12 +391,16 @@ uniform mat4 u_vp;uniform float u_clock,u_nightV;uniform int u_wind;
 out vec3 v_p;out vec3 v_n;out vec3 v_c;flat out float v_glow;
 ${WORLD}
 void main(){vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5);v_glow=0.;
+ if((a_tag.y==13.||a_tag.y==14.)&&a_col.a==2.)p.z+=(.8-p.y)*sin(u_clock*10.)*(a_tag.y==13.?.42:-.42);
  if(int(a_tag.y+.5)==12){float g=u_clock*40.;p.xy=mat2(cos(g),sin(g),-sin(g),cos(g))*p.xy;}
  p*=a_scale.xyz;
  float c=cos(a_scale.w),s=sin(a_scale.w);p.yz=vec2(p.y*c-p.z*s,p.y*s+p.z*c);n.yz=vec2(n.y*c-n.z*s,n.y*s+n.z*c);
  c=cos(a_pos.w);s=sin(a_pos.w);p.xz=vec2(p.x*c+p.z*s,-p.x*s+p.z*c);n.xz=vec2(n.x*c+n.z*s,-n.x*s+n.z*c);
  if(u_wind==1&&slot==1){float k=p.y*.02;p.x+=sin(u_clock*1.3+a_pos.x*.3+p.y)*k;p.z+=cos(u_clock*1.1+a_pos.z*.3)*k;}
  v_c=u_wind==1?(slot==0?vec3(.36,.26,.19):a_col.rgb*(.75+.25*clamp(p.y*.25,0.,1.))):slot==2?a_col.rgb:slot==10?vec3(.85):slot==9?vec3(.27,.29,.31):slot==7?vec3(1.,.8,.5):vec3(.1);
+ if(slot==13)v_c=vec3(.08,.18,.25);
+ if(slot==14)v_c=vec3(.93,.02,.025);
+ if(slot==15||slot==16){v_c=slot==15?vec3(.06,.33,1.):vec3(1.,.48,.03);v_glow=step(.0,sin(u_clock*14.+a_p.x*2.))*3.;}
  if(slot==7&&a_col.a>.5&&(a_col.a<1.5||(street(ivec2(a_pos.xz/${CELL}.))&32u)!=0u))v_glow=u_nightV*6.;
  v_n=n;v_p=a_pos.xyz+p;gl_Position=u_vp*vec4(v_p,1.);}`;
 

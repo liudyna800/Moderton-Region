@@ -37,6 +37,7 @@ pub enum State {
     Army,
     Possessed,
     Corpse,
+    Transit,
 }
 
 /// State of one window.

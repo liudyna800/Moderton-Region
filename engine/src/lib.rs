@@ -12,6 +12,7 @@ pub mod people;
 pub mod politics;
 pub mod power;
 pub mod rng;
+pub mod services;
 pub mod roads;
 pub mod types;
 pub mod world;

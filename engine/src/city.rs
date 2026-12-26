@@ -139,7 +139,7 @@ impl World {
         let c = &self.cities[k];
         let def = &self.defs[kind as usize];
         let (w, d) = (def.w as i32, def.d as i32);
-        let far = matches!(def.role, Role::ThermalPower | Role::NuclearPower | Role::AirDefense | Role::DroneBase | Role::Barracks)
+        let far = matches!(kind, DUMP | CEMETERY | WAREHOUSE) || matches!(def.role, Role::ThermalPower | Role::NuclearPower | Role::AirDefense | Role::DroneBase | Role::Barracks)
             || def.role == Role::Producer && def.output as usize != SERVICE;
         let mut blocks: Vec<(i32, (i16, i16))> =
             c.blocks.iter().map(|&b| ((b.0 as i32 * PX).pow(2) + (b.1 as i32 * PZ).pow(2), b)).collect();
@@ -185,6 +185,7 @@ impl World {
         }
         if self.frontier {
             if housing < people.min(20.0) { return Some(HOUSE); }
+            if n[WAREHOUSE as usize] == 0.0 { return Some(WAREHOUSE); }
             if n[FARM as usize] == 0.0 { return Some(FARM); }
             if n[SHOP as usize] == 0.0 { return Some(SHOP); }
         }
@@ -202,6 +203,14 @@ impl World {
                 _ if hash(c.buildings.len() as u32) % 3 == 0 => APARTMENT,
                 _ => TOWER,
             });
+        }
+        // A small town needs a first response network before extra offices.
+        for (kind, threshold, per) in [
+            (BUILDERS, 12., 900.), (WAREHOUSE, 12., 800.), (FIRE, 30., 800.),
+            (HOSPITAL, 45., 700.), (DUMP, 50., 1200.), (POLICE, 70., 1000.),
+            (CEMETERY, 80., 2500.), (FUNERAL, 80., 1600.), (FACTORY, 130., 500.),
+        ] {
+            if people >= threshold && n[kind as usize] < (people / per).ceil() { return Some(kind); }
         }
         let capital = self.countries[c.country as usize].capital == k as u16 + 1;
         let quota: [(u8, f32); 18] = [
@@ -610,7 +619,7 @@ impl World {
             for k in 0..n {
                 if self.cities[k].alive {
                     self.market_day(k);
-                    self.clear_ruins(k);
+                    // Demolition waste remains until a truck collects it.
                 }
             }
             self.trade_day();
@@ -635,6 +644,7 @@ impl World {
         for i in self.cities[k].buildings.clone() {
             let i = i as usize;
             if self.buildings[i].progress < 1.0 {
+                if !self.supplied(i) { continue; }
                 let speed = if self.frontier {
                     let b = &self.buildings[i];
                     if self.cities[k].stats.adults == 0 || b.fire > 0.0 || self.cities[k].alarm > self.tick { continue; }
@@ -645,6 +655,7 @@ impl World {
                 } else { speed };
                 let before = (self.buildings[i].progress * 8.0) as u32;
                 self.buildings[i].progress = (self.buildings[i].progress + speed).min(1.0);
+                if self.buildings[i].progress>=1.0 { self.finish_delivery(i); }
                 if (self.buildings[i].progress * 8.0) as u32 != before {
                     self.changed.insert(i as u32);
                 }
@@ -685,7 +696,7 @@ impl World {
     fn migrate(&mut self) {
         for i in 0..self.people.len() {
             let c = &self.people[i];
-            if !c.alive || c.state == State::Corpse || c.state == State::Army || c.rank != Rank::None {
+            if !c.alive || matches!(c.state, State::Corpse | State::Army | State::Transit) || c.rank != Rank::None {
                 continue;
             }
             let lost = c.home == 0 || c.job == 0 && self.age(c) < 60.0 && self.age(c) >= 18.0;

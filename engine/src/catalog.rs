@@ -128,11 +128,15 @@ pub mod kind {
     pub const ARMS_FACTORY: u8 = 20;
     pub const PARK: u8 = 21;
     pub const BUILDERS: u8 = 22;
+    pub const DUMP: u8 = 23;
+    pub const CEMETERY: u8 = 24;
+    pub const FUNERAL: u8 = 25;
+    pub const WAREHOUSE: u8 = 26;
 }
 
 pub fn defaults() -> Vec<Def> {
     #[rustfmt::skip]
-    let rows: [[f32; DEF_FIELDS]; 23] = [
+    let rows: [[f32; DEF_FIELDS]; 27] = [
         // role sty w  d  fl hous jobs pub 24h  kW     supply  out rate in in/u  str  range cost
         [0., 0., 1.,1.,2.,  5.,  0., 0.,0.,   3.,     0., 0., 0., 0.,0.,  0.7,   0.,  20.],
         [0., 1., 2.,2.,5., 48.,  0., 0.,0.,  40.,     0., 0., 0., 0.,0.,  1.0,   0., 120.],
@@ -157,6 +161,10 @@ pub fn defaults() -> Vec<Def> {
         [3., 20.,3.,2.,2.,  0., 24., 0.,0., 300.,     0., 4., 1.4,2.,1.0, 1.2,   0., 220.],
         [15.,21.,2.,2.,0.,  0.,  0., 1.,0.,   2.,     0., 0., 0., 0.,0.,  1.0,   0.,  15.],
         [3., 22.,2.,2.,2.,  0., 16., 0.,0.,  90.,     0., 2.,15., 0.,0.,  1.0,   0.,  80.],
+        [15.,23.,3.,3.,0., 0., 8., 1.,1.,  8., 0.,0.,0.,0.,0.,1.,0.,45.],
+        [15.,24.,3.,3.,0., 0., 2., 1.,0.,  2., 0.,0.,0.,0.,0.,1.,0.,25.],
+        [1., 25.,2.,1.,1., 0., 4., 1.,1.,  6., 0.,0.,0.,0.,0.,1.,0.,40.],
+        [3., 26.,3.,2.,1., 0., 8., 1.,1., 12., 0.,2.,0.,0.,0.,1.,0.,60.],
     ];
     rows.iter().map(|r| Def::from_fields(r).expect("built-in definition")).collect()
 }

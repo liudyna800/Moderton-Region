@@ -58,6 +58,10 @@ pub extern "C" fn snapshot(x: f32, z: f32, dx: f32, dz: f32, near: f32, far: f32
     })
 }
 #[no_mangle]
+pub extern "C" fn fleet() -> usize {
+    with(|w, out, _| { w.write_fleet(out); out.len() })
+}
+#[no_mangle]
 pub extern "C" fn building_flags() -> usize {
     with(|w, _, out| {
         w.building_flags(out);
@@ -238,7 +242,7 @@ impl World {
                     .movers
                     .iter()
                     .map(|&k| k as usize)
-                    .filter(|&k| self.people[k].alive && !matches!(self.people[k].state, State::Inside | State::Corpse))
+                    .filter(|&k| self.people[k].alive && !matches!(self.people[k].state, State::Inside | State::Corpse | State::Transit))
                     .map(|k| ((self.people[k].x - f(1)).powi(2) + (self.people[k].z - f(2)).powi(2), k))
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .filter(|b| b.0 < f(3) * f(3));

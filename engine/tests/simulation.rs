@@ -283,8 +283,12 @@ fn commands_reject_nonsense() {
 }
 
 #[test]
-fn blast_wave_arrives_late_and_broken_windows_persist() {
+fn blast_wave_arrives_late_and_broken_windows_persist_without_a_crew() {
     let mut w = world(1, 1, 1200);
+    w.cfg.auto_growth = false;
+    for i in 0..w.buildings.len() {
+        if w.buildings[i].kind == BUILDERS { w.remove_building(i,false); }
+    }
     run(&mut w, 1500);
     let count = |w: &World, state: u8| -> usize {
         w.buildings.iter().filter(|b| b.alive).filter_map(|b| b.damage.as_ref()).flat_map(|d| d.glass.iter()).map(|g| (0..4).filter(|s| g >> (s * 2) & 3 == state).count()).sum()
@@ -333,6 +337,11 @@ fn a_near_miss_wrecks_rooms_and_a_direct_hit_tears_walls() {
     let widths = w.openings[&(slot(h) as u32)].clone();
     assert!(widths.iter().any(|&v| v > 0));
     assert_eq!(World::load(&w.save()).unwrap().openings, w.openings);
+    // Remove the construction bases. No passive restoration after clearance.
+    w.cfg.auto_growth = false;
+    for i in 0..w.buildings.len() {
+        if w.buildings[i].kind == BUILDERS { w.remove_building(i,false); }
+    }
     let damage = scars(&w, 60);
     run(&mut w, 14_400 * 14);
     assert_eq!(scars(&w, 60), damage, "residential damage persists");

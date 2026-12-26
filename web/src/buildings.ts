@@ -6,6 +6,7 @@ import { bowedPlate, heap, tornPlate } from './wreck';
 
 
 export interface Building {
+  cleared?:number;
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
   y: number; progress: number; integrity: number;
@@ -132,7 +133,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const span = alongX ? sx : sz, seed = hash(b.seed + (y * layer + z * nx + x) * 4 + side);
               const halfX = alongX ? span / 2 : .12, halfZ = alongX ? .12 : span / 2;
               m.box(px-halfX, hi-.14, pz-halfZ, px+halfX, hi, pz+halfZ, rgb(0x625b54), Mat.Concrete, true);
-              for (let j = 0; j < 9; j++) {
+              for (let j = 0; j < Math.ceil(9*(1-(b.cleared??0))); j++) {
                 const n = seed + j * 5, u = (rand(n) - .5) * span, out = .32 + rand(n+1) * 1.65;
                 const size = .09 + rand(n+2) * .24, cx = px + dx*out - dz*u, cz = pz + dz*out + dx*u;
                 const angle = rand(n+3) * 6.28, c = Math.cos(angle), s = Math.sin(angle);
@@ -197,7 +198,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     if (!(at(x, y, z) & 128) || (y > 0 && !has(x, y - 1, z))) continue;
     let n = 1;
     while (at(x, y + n, z) & 128) n++;
-    heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
+    if ((b.cleared??0)<1 && rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
   }
   if (!built) {
     if (!far && b.floors > 0) {
@@ -433,6 +434,37 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       m.lathe(cx, y0, cz, [[2.4, 0], [2.4, 0.6], [2.1, 0.6], [2.1, 0.35], [0.3, 0.35], [0.25, 1.5], [0.9, 1.7], [0, 1.75]], 16, WHITE, Mat.Concrete);
       break;
     }
+    case 23: { // Recycling bays and aggregate piles
+      m.box(x0,y0,z0,x1,y0+.1,z1,CONCRETE,Mat.Paving);
+      for(let j=0;j<3;j++){
+        const x=x0+5+j*10;
+        m.box(x-4.7,y0,z0+1,x-4.35,y0+2.1,z1-7,CONCRETE,Mat.Concrete);
+        for(let i=0;i<4;i++) m.lathe(x,y0,z0+4+i*5,[[3.7,0],[2,1.3+rand(h+i+j)*2],[0,3.5]],8,[rgb(0x877b68),rgb(0x9d7355),STEEL][j],Mat.Concrete);
+        m.box(x-3,y0,z1-5,x+3,y0+1.7,z1-2,rgb(0x357458),Mat.Metal);
+      }
+      break;
+    }
+    case 24: {
+      m.box(cx-1,y0, z0,cx+1,y0+.1,z1,rgb(0xb4a990),Mat.Paving);
+      for(let j=0;j<6;j++) for(let k=0;k<6;k++){
+        const x=x0+2+j*5.3,z=z0+2+k*5;
+        m.box(x-.86,y0,z,x+.86,y0+.22,z+2.4,rgb(0x928574),Mat.Concrete);
+        m.box(x-.63,y0,z,x+.63,y0+1.25,z+.32,rgb(0x545960),Mat.Concrete);
+      }
+      break;
+    }
+    case 25:
+      if(solid) pitchedRoof(x1,z1,2.1,rgb(0x3f4554));
+      columns(m,b,x0,x1,z0,z1,y0,ex,ez,far);porch(2,2.5);
+      break;
+    case 26:
+      if(solid) pitchedRoof(x1,z1,1.6,rgb(0x567488));
+      if(!far) for(let j=0;j<6;j++){
+        const x=x0+2+j*4.5;
+        m.box(x-1.25,y0,z0-1.6,x+1.25,y0+1.2,z0-.2,rgb(0xb58952),Mat.Wood);
+        m.box(x-1.25,y0+1.2,z0-1.6,x+1.25,y0+1.3,z0-.2,STEEL,Mat.Metal);
+      }
+      break;
     case 22:
       if (b.integrity > 0.3) crane(m, x1 - 2, y0, z1 - 2, 17, h);
       break;

@@ -11,6 +11,8 @@ export class MeshWriter {
   count = 0;
   slot = 0;
   flags = 0;
+  /** What is behind a window: floor, paint, curtains, width of the wall and furniture, 16 bits. */
+  info = 0;
   /** Indoors the texture coordinates carry the way to the lamp of the room instead. */
   lamp: [number, number] | null = null;
 
@@ -31,7 +33,7 @@ export class MeshWriter {
     this.u32[w + 4] = (color & 0xffffff) | (mat << 24);
     const l = this.lamp;
     this.f[w + 5] = l ? l[0] - p[0] : u; this.f[w + 6] = l ? l[1] - p[2] : v;
-    this.u32[w + 7] = this.slot;
+    this.u32[w + 7] = this.slot | this.info << 16;
   }
 
   /** Quad a-b-c-d, counter-clockwise from the outside. */

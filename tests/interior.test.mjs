@@ -120,3 +120,22 @@ test('furniture never cuts into walls, doors, windows or other furniture', () =>
   assert.deepEqual([...bad], []);
   assert.ok(items > 500, `${items} pieces of furniture`);
 });
+
+test('stairs never cross a window and the facade knows the rooms behind it', () => {
+  let stairs = 0, seen = 0;
+  for (const b of buildings.slice(0, 80)) {
+    const i = Interior.of(b);
+    if (!i) continue;
+    for (let y = 0; y < b.floors; y++) {
+      const f = i.floor(y);
+      for (const p of f.panes) {
+        assert.ok(!i.blank(p.cell, y), `${b.kind} floor ${y}`);
+        const v = i.behind(p.cell, y, p.side);
+        assert.ok(v > 0 && v < 65536);
+        seen++;
+      }
+      stairs += i.stairs >= 0 ? 1 : 0;
+    }
+  }
+  assert.ok(stairs > 20 && seen > 500);
+});

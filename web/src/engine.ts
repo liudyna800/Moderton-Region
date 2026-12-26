@@ -195,7 +195,7 @@ export class ModertonEngine {
   }
 
   private walk(dt: number): void {
-    const f = this.followed!, c = this.camera, k = this.controls, ground = this.renderer.ground;
+    const f = this.followed!, c = this.camera, k = this.controls, ground = this.renderer.surface;
     if (!this.body) {
       // Taken over indoors, the person stays in the room they were in.
       const p = this.lastSeen?.id === this.followId ? this.lastSeen : null;
@@ -261,7 +261,7 @@ export class ModertonEngine {
     this.heading += turn * t;
     c.lookYaw += turn * t;
     const x = lerp(c.eye[0], f[16], t), z = lerp(c.eye[2], f[17], t);
-    c.eye = [x, this.renderer.ground(x, z) + (u[15] === 5 ? 0.5 : u[19] ? 1.35 : 1.62), z];
+    c.eye = [x, this.renderer.surface(x, z) + (u[15] === 5 ? 0.5 : u[19] ? 1.35 : 1.62), z];
   }
 
   private recycle(f: Frame): void { this.send({ type: 'recycle', buffer: f.words.buffer as ArrayBuffer }, [f.words.buffer as ArrayBuffer]); }

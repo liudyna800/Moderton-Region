@@ -94,7 +94,7 @@ impl World {
     pub fn explode(&mut self, x: f32, y: f32, z: f32, radius: f32, power: f32) {
         let radius = radius.clamp(0.5, 80.0);
         self.emit(Event::Explosion, x, y, z, radius, power, 0.0);
-        self.waves.push(Wave { at: [x, y, z], radius, reach: radius * (4.0 + (power / 150.0).min(4.0)), front: 0.0 });
+        self.waves.push(Wave { at: [x, y, z], radius, reach: radius * (2.0 + (power / 400.0).min(1.0)), front: 0.0 });
         let reach = (radius / CELL).ceil() as i32;
         let (cx, cz) = ((x / CELL) as i32, (z / CELL) as i32);
         let mut hit: Vec<u32> = vec![];

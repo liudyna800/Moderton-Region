@@ -1,9 +1,9 @@
 {
-  "name": "moderton-engine",
-  "version": "0.1.0",
+  "name": "moderton-region",
+  "version": "0.0.1-alpha",
   "private": true,
   "type": "module",
-  "description": "Moderton Engine for Moderton Region",
+  "description": "Moderton Region, god game on Moderton Engine for Moderton Region",
   "scripts": {
     "wasm": "cargo build --release --target wasm32-unknown-unknown -p moderton-engine && mkdir -p web/wasm && cp target/wasm32-unknown-unknown/release/moderton_engine.wasm web/wasm/engine.wasm",
     "dev": "npm run wasm && vite",

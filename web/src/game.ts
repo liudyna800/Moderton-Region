@@ -1,0 +1,254 @@
+/** Moderton Region: the god game on top of Moderton Engine. */
+import { EventKind, ModertonEngine, Shot, Subject, type CameraMode, type GameEvent, type Hit, type Quality } from './index';
+import { Terrain } from './engine';
+
+const $ = <T extends HTMLElement>(q: string): T => document.querySelector<T>(q)!;
+const all = (q: string): HTMLButtonElement[] => [...document.querySelectorAll<HTMLButtonElement>(q)];
+const params = new URLSearchParams(location.search);
+const phone = matchMedia('(pointer: coarse)').matches;
+const num = (v: number): string => Math.round(v).toLocaleString('ru');
+const percent = (v: number): string => `${Math.round(v * 100)}%`;
+const safe = (s: string): string => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+
+const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза'];
+const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна' };
+const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
+
+interface Tool { name: string; hint: string; drag?: boolean; use: (h: Hit) => Promise<unknown> | void }
+const engine = new ModertonEngine($<HTMLCanvasElement>('#view'));
+Object.assign(window, { moderton: engine });
+
+let hide = 0;
+const say = (text: string): void => { $('#note').textContent = text; $('#note').hidden = false; clearTimeout(hide); hide = window.setTimeout(() => ($('#note').hidden = true), 4500); };
+engine.onError = (m) => { clearTimeout(hide); $('#note').textContent = m; $('#note').hidden = false; };
+
+// ---- tools --------------------------------------------------------------------------------------
+
+let kind = 1, tool = '', from: Hit | null = null, last = 0;
+const land = (type: Terrain) => (h: Hit) => engine.paint(h.x, h.z, 26, type);
+const near = async (h: Hit): Promise<any> => {
+  const w = await engine.describe(Subject.World);
+  let best: any = null, d = 1e9;
+  for (const id of w.cities) { const c = await engine.describe(Subject.City, id), q = Math.hypot(c.x - h.x, c.z - h.z); if (q < d) { d = q; best = c; } }
+  return best;
+};
+const building = async (h: Hit): Promise<number> => (await engine.describe(Subject.Cell, h.cell))?.building ?? 0;
+const TOOLS: Record<string, Tool> = {
+  country: { name: 'Страна', hint: 'Нажми на свободную землю: появится страна со столицей', use: async (h) => {
+    const c = await engine.addCountry();
+    if (c < 0) return say('Больше стран добавить нельзя');
+    if (await engine.foundCity(c, h.x, h.z, 800) < 0) say('Здесь не хватает ровной свободной земли');
+  } },
+  city: { name: 'Город', hint: 'Нажми на землю: город войдёт в ближайшую страну', use: async (h) => {
+    const c = await near(h);
+    if (!c) return say('Сначала создай страну');
+    if (await engine.foundCity(c.country, h.x, h.z, 600) < 0) say('Здесь не хватает ровной свободной земли');
+  } },
+  build: { name: 'Здание', hint: 'Выбери здание и нажми на место', use: async (h) => {
+    const c = await near(h);
+    if (!await engine.build(kind, h.x, h.z, c ? c.id : -1, 1)) say('Сюда здание не помещается');
+  } },
+  road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {
+    if (!from) { from = h; return say('Теперь нажми на конец дороги'); }
+    const a = from; from = null;
+    if (!await engine.road(a.x, a.z, h.x, h.z)) say('Дорогу здесь не проложить');
+  } },
+  remove: { name: 'Снести', hint: 'Нажми на здание или дорогу', use: async (h) => { const b = await building(h); if (b) await engine.demolish(b, true); else await engine.removeRoad(h.x, h.z); } },
+  raise: { name: 'Поднять', hint: 'Веди по земле, чтобы поднять её', drag: true, use: (h) => engine.sculpt(h.x, h.z, 30, 1.2) },
+  lower: { name: 'Опустить', hint: 'Веди по земле, чтобы опустить её', drag: true, use: (h) => engine.sculpt(h.x, h.z, 30, -1.2) },
+  grass: { name: 'Луг', hint: 'Веди по земле', drag: true, use: land(Terrain.Grass) },
+  forest: { name: 'Лес', hint: 'Веди по земле', drag: true, use: land(Terrain.Forest) },
+  sand: { name: 'Песок', hint: 'Веди по земле', drag: true, use: land(Terrain.Sand) },
+  blast: { name: 'Взрыв', hint: 'Нажми на цель', use: (h) => engine.explode(h.x, h.y + 4, h.z, 13, 480) },
+  drone: { name: 'Шахеды', hint: 'Нажми на цель: прилетят пять шахедов', use: async (h) => { for (let k = 0; k < 5; k++) await engine.launch(Shot.Drone, [h.x - 420, 70, h.z - 160 + k * 45], [h.x + k * 9 - 18, h.y + 4, h.z]); } },
+  missile: { name: 'Ракета', hint: 'Нажми на цель', use: (h) => engine.launch(Shot.Missile, [h.x - 700, 160, h.z - 300], [h.x, h.y + 3, h.z]) },
+  fire: { name: 'Пожар', hint: 'Нажми на здание', use: async (h) => { const b = await building(h); if (b) await engine.ignite(b, 60); else say('Здесь нет здания'); } },
+  dark: { name: 'Без света', hint: 'Нажми на здание: авария отключит его на два часа', use: async (h) => { const b = await building(h); if (b) { await engine.cutPower(b, 1200); say('Здание осталось без света'); } else say('Здесь нет здания'); } },
+};
+const GROUPS: Record<string, string[]> = { found: ['country', 'city', 'build', 'road', 'remove'], land: ['raise', 'lower', 'grass', 'forest', 'sand'], harm: ['blast', 'missile', 'drone', 'fire', 'dark'] };
+
+function choose(id: string): void {
+  tool = id; from = null;
+  const t = TOOLS[id];
+  for (const b of all('#tray [data-tool]')) b.setAttribute('aria-pressed', String(b.dataset.tool === id));
+  $('#kind').hidden = id !== 'build';
+  engine.controls.brush = t?.drag ? (u, v) => { const now = performance.now(), h = engine.pick(u, v); if (h && now - last > 90) { last = now; void t.use(h); } } : null;
+  if (t) say(t.hint);
+}
+function group(id: string): void {
+  const tray = $('#tray'), open = tray.dataset.group === id && !tray.hidden;
+  choose('');
+  tray.hidden = open || !id; tray.dataset.group = id;
+  for (const b of all('[data-group]:not(#tray)')) b.setAttribute('aria-pressed', String(!tray.hidden && b.dataset.group === id));
+  if (tray.hidden) return;
+  $('#card').hidden = true;
+  $('#tools').innerHTML = GROUPS[id].map((k) => `<button data-tool="${k}" aria-pressed="false">${TOOLS[k].name}</button>`).join('');
+  for (const b of all('#tools button')) b.onclick = () => choose(tool === b.dataset.tool ? '' : b.dataset.tool!);
+}
+
+// ---- cards --------------------------------------------------------------------------------------
+
+type Row = [string, string];
+interface Action { label: string; run: () => unknown }
+function card(title: string, rows: Row[], actions: Action[] = []): void {
+  $('#title').textContent = title;
+  $('#rows').innerHTML = rows.map(([a, b]) => `<dt>${safe(a)}</dt><dd>${safe(b)}</dd>`).join('');
+  const box = $('#actions');
+  box.replaceChildren(...actions.map((a) => { const b = document.createElement('button'); b.textContent = a.label; b.onclick = () => void a.run(); return b; }));
+  $('#card').hidden = false;
+}
+async function citizen(id: number): Promise<void> {
+  const p = await engine.describe(Subject.Citizen, id);
+  if (!p) return say('Этого жителя больше нет');
+  const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Детей', `${p.children}`]],
+    [{ label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }]);
+}
+async function house(id: number): Promise<void> {
+  const b = await engine.describe(Subject.Building, id);
+  if (!b) return;
+  const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Работает', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет'], ['Целостность', percent(b.integrity)]];
+  if (b.progress < 1) rows.unshift(['Построено', percent(b.progress)]);
+  if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);
+  card(BUILDINGS[b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
+}
+async function town(id: number): Promise<void> {
+  const c = await engine.describe(Subject.City, id);
+  if (!c) return;
+  const country = await engine.describe(Subject.Country, c.country);
+  card(c.name, [['Страна', country?.name ?? '—'], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Настроение', percent(c.mood)], ['Электричество', `${num(c.supply)} из ${num(c.demand)} кВт`], ['Бюджет', num(c.cash)]],
+    [{ label: 'Страна', run: () => state(c.country) }, { label: 'Показать', run: () => look(c.x, c.z) }]);
+}
+async function state(id: number): Promise<void> {
+  const c = await engine.describe(Subject.Country, id), w = await engine.describe(Subject.World);
+  if (!c) return;
+  const others = (await Promise.all(w.countries.filter((k: number) => k !== id).map((k: number) => engine.describe(Subject.Country, k)))) as any[];
+  const enemies = others.filter((o) => c.war.includes(o.id));
+  card(c.name, [['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
+    others.slice(0, 8).map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
+}
+async function countries(): Promise<void> {
+  const w = await engine.describe(Subject.World), list = await Promise.all(w.countries.map((k: number) => engine.describe(Subject.Country, k))) as any[];
+  group('');
+  card('Страны', [['Всего жителей', num(w.population)], ['Зданий', num(w.buildings)], ['Компаний', num(w.companies)]], [...list.map((c) => ({ label: c.name, run: () => state(c.id) })), { label: engine.renderer.politics ? 'Скрыть границы' : 'Показать границы', run: () => { engine.renderer.politics = engine.renderer.politics ? 0 : 1; void countries(); } }]);
+}
+
+// ---- camera -------------------------------------------------------------------------------------
+
+function mark(): void {
+  const m = engine.camera.mode;
+  for (const b of all('[data-mode]')) b.setAttribute('aria-pressed', String(b.dataset.mode === m));
+  $('#body').hidden = m !== 'person';
+  $('#body').textContent = engine.controlling ? 'Отпустить жителя' : 'Управлять самому';
+  document.body.dataset.view = m === 'person' ? (engine.controlling ? 'walk' : 'watch') : m;
+}
+async function person(id: number, control: boolean): Promise<void> {
+  if (!await engine.live(id, control)) return say('Рядом нет жителей на улице');
+  group(''); $('#card').hidden = true; mark();
+  if (control) say(phone ? 'Слева джойстик, справа веди пальцем, чтобы осмотреться' : 'WASD — идти, Shift — бежать, мышь — смотреть');
+}
+async function mode(m: CameraMode): Promise<void> {
+  if (m === 'person') {
+    let id = 0;
+    for (const r of [60, 300, 3000]) if ((id = await engine.citizenNear(engine.camera.x, engine.camera.z, r))) break;
+    return person(id, false);
+  }
+  engine.setMode(m);
+  mark();
+}
+function look(x: number, z: number): void {
+  const c = engine.camera;
+  if (c.mode === 'person' || c.mode === 'free') engine.setMode('iso');
+  c.x = x; c.z = z; mark();
+}
+
+// ---- worlds -------------------------------------------------------------------------------------
+
+const store = (type: IDBTransactionMode, act: (s: IDBObjectStore) => IDBRequest): Promise<any> => new Promise((ok, no) => {
+  const r = indexedDB.open('moderton-region', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('worlds');
+  r.onerror = () => no(r.error);
+  r.onsuccess = () => { const q = act(r.result.transaction('worlds', type).objectStore('worlds')); q.onsuccess = () => { ok(q.result); r.result.close(); }; q.onerror = () => no(q.error); };
+});
+async function save(): Promise<void> {
+  try { await store('readwrite', (s) => s.put(null, 'probe')); const data = await engine.save(); await store('readwrite', (s) => s.put(data, 'main')); say('Мир сохранён'); } catch { say('Не удалось сохранить: браузер не дал место'); }
+}
+async function world(seed: number, countries: number): Promise<void> {
+  engine.onError('Создаю мир…');
+  const opt = (k: string, d: number): number => Number(params.get(k) ?? d);
+  await engine.start({ size: opt('size', 256), seed, countries, cities: opt('cities', 2), people: opt('people', phone ? 900 : 1500) });
+  await ready();
+}
+async function ready(): Promise<void> {
+  $('#note').hidden = true; $('#menu').hidden = true;
+  const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
+  if (c) { engine.camera.x = c.x; engine.camera.z = c.z; }
+  speed(1); mark();
+}
+async function open(): Promise<void> {
+  const data = await store('readonly', (s) => s.get('main')).catch(() => null);
+  if (!data) return say('Сохранённого мира нет');
+  engine.onError('Загружаю мир…');
+  if (!engine.status.tick) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
+  if (await engine.load(data)) await ready(); else say('Сохранение сделано в другой версии игры и не подходит');
+}
+const speed = (v: number): void => { engine.speed = v; for (const b of all('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === v)); };
+
+// ---- wiring -------------------------------------------------------------------------------------
+
+async function news(e: GameEvent): Promise<void> {
+  const name = async (what: Subject, id: number): Promise<string> => (await engine.describe(what, id))?.name ?? '';
+  if (e.kind === EventKind.WarDeclared) say(`Война: ${await name(Subject.Country, e.a)} и ${await name(Subject.Country, e.b)}`);
+  else if (e.kind === EventKind.Peace) say(`Мир: ${await name(Subject.Country, e.a)} и ${await name(Subject.Country, e.b)}`);
+  else if (e.kind === EventKind.CityCaptured) say(`Захвачен город ${await name(Subject.City, e.a)}`);
+  else if (e.kind === EventKind.CityFounded) say(`Основан город ${await name(Subject.City, e.a)}`);
+  else if (e.kind === EventKind.Meltdown) say('Авария на АЭС: реактор расплавился');
+}
+engine.onEvent = (e) => void news(e);
+engine.controls.onTap = async (u, v) => {
+  const h = engine.pick(u, v);
+  if (!h) return;
+  if (TOOLS[tool]) return void TOOLS[tool].use(h);
+  if (engine.controlling) return;
+  const id = await engine.citizenNear(h.x, h.z, engine.camera.mode === 'pixel' ? 3 : 2.5);
+  if (id) return citizen(id);
+  const cell = await engine.describe(Subject.Cell, h.cell);
+  if (cell?.building) return house(cell.building);
+  if (cell?.city >= 0) return town(cell.city);
+  $('#card').hidden = true;
+};
+for (const b of all('[data-mode]')) b.onclick = () => void mode(b.dataset.mode as CameraMode);
+for (const b of all('[data-speed]')) b.onclick = () => speed(Number(b.dataset.speed));
+for (const b of all('[data-group]')) b.onclick = () => group(b.dataset.group!);
+$('#body').onclick = async () => { await engine.control(!engine.controlling); mark(); };
+$('#states').onclick = () => void countries();
+$('#close').onclick = () => { $('#card').hidden = true; };
+$('#open').onclick = () => { $('#menu').hidden = false; $('#back').hidden = !engine.status.tick; };
+$('#back').onclick = () => { $('#menu').hidden = true; };
+$('#save').onclick = () => void save();
+$('#load').onclick = () => void open();
+$('#fresh').onclick = () => void world(Math.floor(Math.random() * 1e6) + 1, Number($<HTMLSelectElement>('#count').value));
+$<HTMLSelectElement>('#kind').innerHTML = BUILDINGS.map((n, k) => `<option value="${k}"${k === kind ? ' selected' : ''}>${n}</option>`).join('');
+$('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value); };
+
+const pad = $('#stick'), knob = $('#knob');
+const steer = (x: number, y: number): void => { engine.controls.stick.x = x; engine.controls.stick.y = y; knob.style.transform = `translate(${x * 34}px,${y * 34}px)`; };
+const touch = (e: PointerEvent): void => { const r = pad.getBoundingClientRect(), x = ((e.clientX - r.left) / r.width) * 2 - 1, y = ((e.clientY - r.top) / r.height) * 2 - 1, l = Math.max(1, Math.hypot(x, y)); steer(x / l, y / l); };
+pad.onpointerdown = (e) => { pad.setPointerCapture(e.pointerId); touch(e); };
+pad.onpointermove = (e) => { if (pad.hasPointerCapture(e.pointerId)) touch(e); };
+pad.onpointerup = pad.onpointercancel = () => steer(0, 0);
+for (const [id, v] of [['#rise', 1], ['#sink', -1]] as const) {
+  const b = $(id);
+  b.onpointerdown = (e) => { b.setPointerCapture(e.pointerId); engine.controls.lift = v; };
+  b.onpointerup = b.onpointercancel = () => { engine.controls.lift = 0; };
+}
+for (const e of ['gesturestart', 'dblclick']) document.addEventListener(e, (x) => x.preventDefault());
+
+setInterval(() => {
+  const s = engine.status, m = Math.floor((s.hour % 1) * 60);
+  if (s.tick) $('#stat').textContent = `День ${s.day}, ${String(Math.floor(s.hour)).padStart(2, '0')}:${String(m).padStart(2, '0')} · жителей ${num(s.people)} · ${Math.round(s.fps)} FPS`;
+}, 400);
+
+engine.renderer.quality = (params.get('quality') as Quality) ?? (phone ? 'medium' : 'high');
+engine.renderer.adaptive = !params.has('quality');
+if (params.has('seed') || params.has('mode')) void world(Number(params.get('seed') ?? 7), Number(params.get('countries') ?? 3)).then(() => mode((params.get('mode') as CameraMode) ?? 'iso')).catch((e) => engine.onError(String(e)));

@@ -1,8 +1,8 @@
 # Moderton Region
 
-Moderton Region — браузерная игра в режиме бога стран и городов. Сейчас в репозитории находится только её движок, **Moderton Engine for Moderton Region**. Самой игры ещё нет.
+Moderton Region — браузерная игра в режиме бога стран и городов на движке **Moderton Engine for Moderton Region**. Версия: Альфа 0.0.1.
 
-[Техническая сцена движка](https://liudyna800.github.io/Moderton-Region/)
+[Играть](https://liudyna800.github.io/Moderton-Region/)
 
 ## Устройство
 
@@ -12,11 +12,11 @@ Moderton Region — браузерная игра в режиме бога ст�
 | Поток симуляции | `web/src/sim.worker.ts` | Считает ядро отдельно от графики, 10 шагов в секунду при скорости ×1 |
 | Графика | `web/src/renderer.ts` (WebGL2) | Рисует один и тот же мир для всех камер |
 | Интерфейс для игры | `web/src/engine.ts` | Класс `ModertonEngine`: команды, запросы, события, камеры, сохранения |
-| Техническая сцена | `web/src/testbed.ts` | Проверка движка, не игра и не редактор |
+| Игра | `web/src/game.ts`, `web/index.html` | Инструменты бога, карточки, меню, сохранения, управление на телефоне |
 
 ## Камеры
 
-- `pixel` — пиксельная карта сверху
+- `pixel` — пиксельная карта: тот же мир без перспективы, поэтому размеры всего настоящие
 - `iso` — 2.5D с поворотом
 - `free` — свободный полёт
 - `person` — глазами любого жителя, с возможностью управлять им
@@ -45,4 +45,4 @@ cargo run --release --example bench 512 5 4 5000 2   # замер на 100 000 �
 
 GitHub Pages публикует корень ветки `main`, поэтому `index.html` и `assets/` в корне — результат `npm run build`. Исходная страница лежит в `web/index.html`.
 
-Параметры сцены: `?size=256&seed=7&countries=3&cities=2&people=1500&mode=pixel&quality=low`.
+Параметры адреса: `?size=256&seed=7&countries=3&cities=2&people=1500&mode=pixel&quality=low`.

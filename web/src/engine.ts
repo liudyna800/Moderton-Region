@@ -166,14 +166,10 @@ export class ModertonEngine {
     const r = this.renderer, c = this.camera, limit = r.size * CELL;
     const done = (x: number, z: number): Hit | null =>
       x < 0 || z < 0 || x >= limit || z >= limit ? null : { x, y: r.ground(x, z), z, cell: Math.floor(z / CELL) * r.size + Math.floor(x / CELL) };
-    if (c.mode === 'pixel') {
-      const s = r.pixelScale(c);
-      return done(c.x + ((u - 0.5) * c.width) / s, c.z + ((v - 0.5) * c.height) / s);
-    }
-    const d = c.ray(u, v);
+    const d = c.ray(u, v), o = c.origin(u, v);
     let t = 0;
     for (let k = 0; k < 600; k++) {
-      const [x, y, z] = [c.eye[0] + d[0] * t, c.eye[1] + d[1] * t, c.eye[2] + d[2] * t];
+      const [x, y, z] = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
       const b = r.cells[Math.floor(z / CELL) * r.size + Math.floor(x / CELL)] ?? 0;
       const gap = y - Math.max(0, r.ground(x, z));
       if (gap < 0.1) return done(x, z);
@@ -209,7 +205,7 @@ export class ModertonEngine {
     const b = this.body;
     const [mx, mz] = k.move(), len = Math.hypot(mx, mz);
     if (len > 0.05) {
-      const speed = (k.held('ShiftLeft') ? 5.2 : 2.4) * Math.min(1, len), s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);
+      const speed = (k.held('ShiftLeft') || Math.hypot(k.stick.x, k.stick.y) > 0.95 ? 5.2 : 2.4) * Math.min(1, len), s = Math.sin(c.lookYaw), q = Math.cos(c.lookYaw);
       const near: Interior[] = [];
       for (const o of this.renderer.buildings.values()) {
         if (b.x < o.x * CELL - 3 || b.z < o.z * CELL - 3 || b.x > (o.x + o.w) * CELL + 3 || b.z > (o.z + o.d) * CELL + 3) continue;
@@ -289,7 +285,7 @@ export class ModertonEngine {
     this.lastView = now;
     const c = this.camera, person = c.mode === 'person', high = this.renderer.quality === 'high';
     let near = high ? 130 : 80, far = 900, x = c.eye[0], z = c.eye[2], dx = 0, dz = 0;
-    if (c.mode === 'pixel') { x = c.x; z = c.z; near = 0; far = c.zoom * Math.hypot(c.aspect, 1) * 0.55 + 20; }
+    if (c.mode === 'pixel') { x = c.x; z = c.z; far = c.zoom * Math.hypot(c.aspect, 1.2) * 0.55 + 20; near = c.art.density >= 2 ? 400 : 0; }
     else if (c.mode === 'iso') { x = c.x; z = c.z; near = c.zoom < 260 ? 130 : 0; far = Math.min(1600, c.zoom * 1.5 + 60); }
     else { const l = norm([c.dir[0], 0, c.dir[2]]); dx = l[0]; dz = l[2]; if (c.eye[1] - this.renderer.ground(x, z) > 160) near = 0; }
     this.send({ type: 'view', view: { x, z, dx, dz, near, far, follow: person ? this.followId : 0, limit: high ? 60000 : 20000 } });

@@ -1,7 +1,6 @@
 import { Interior } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
-import { SpriteAtlas } from './atlas';
 import { smokeSources, writeBuilding, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
@@ -41,6 +40,8 @@ export class Renderer {
   /** Lets the renderer lower `quality` when a smaller resolution is not enough. */
   adaptive = true;
   politics = 0;
+  /** People are drawn slightly larger in the pixel view, or they would be lost between the houses. */
+  private big = 1;
   readonly occupants = new Occupants();
   private occupantVbo: WebGLBuffer | null = null;
   private occupantVao: WebGLVertexArrayObject | null = null;
@@ -74,10 +75,7 @@ export class Renderer {
   private readonly propVaos = new Map<string, WebGLVertexArrayObject>();
   private readonly flashes = new Float32Array(24);
   private readonly flashLife = new Float32Array(6);
-  private readonly atlas: SpriteAtlas;
-  private spriteVbo: WebGLBuffer; private spriteVao: WebGLVertexArrayObject; private spriteCount = 0; private spritesDirty = true;
-  private readonly shotVbo: WebGLBuffer; private readonly shotVao: WebGLVertexArrayObject;
-  private low: { fbo: WebGLFramebuffer; tex: WebGLTexture; depth: WebGLRenderbuffer; w: number; h: number } | null = null;
+  private low: { fbo: WebGLFramebuffer; tex: WebGLTexture; depth: WebGLTexture; w: number; h: number } | null = null;
   private readonly smokers = new Map<number, [number, number, number, number][]>();
   private smokeAt = 0;
   private slow = 0;
@@ -95,11 +93,9 @@ export class Renderer {
     add('agent', S.AGENT_VS, S.SHADE_FS); add('agentShadow', S.AGENT_VS, S.EMPTY_FS);
     add('prop', S.PROP_VS, S.SHADE_FS); add('propShadow', S.PROP_VS, S.EMPTY_FS);
     add('sky', S.SKY_VS, S.SKY_FS); add('particle', S.PARTICLE_VS, S.PARTICLE_FS);
-    add('pixelGround', S.SKY_VS, S.PIXEL_GROUND_FS); add('pixelBuilding', S.PIXEL_BUILDING_VS, S.PIXEL_BUILDING_FS);
-    add('pixelAgent', S.PIXEL_AGENT_VS, S.PIXEL_AGENT_FS); add('pixelShot', S.PIXEL_SHOT_VS, S.PIXEL_SHOT_FS); add('blit', S.SKY_VS, S.BLIT_FS);
+    add('blit', S.SKY_VS, S.BLIT_FS);
 
     this.particles = new Particles(gl);
-    this.atlas = new SpriteAtlas(gl);
     this.empty = gl.createVertexArray()!;
     this.quad = gl.createVertexArray()!;
     gl.bindVertexArray(this.quad);
@@ -117,10 +113,6 @@ export class Renderer {
     }
     this.agentVbo = gl.createBuffer()!;
     this.propVbo = gl.createBuffer()!;
-    this.shotVbo = gl.createBuffer()!;
-    this.shotVao = this.instanced(this.shotVbo, [[0, 4]], 16);
-    this.spriteVbo = gl.createBuffer()!;
-    this.spriteVao = this.instanced(this.spriteVbo, [[0, 4], [1, 4], [2, 3]], 44);
 
     this.shadowTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
@@ -139,21 +131,6 @@ export class Renderer {
       this.countries.set(c, k * 3);
       this.uniforms.set(c.map((v) => v * 0.42 + 0.12), k * 3);
     }
-  }
-
-  private instanced(vbo: WebGLBuffer, attrs: [number, number][], stride: number): WebGLVertexArrayObject {
-    const gl = this.gl, vao = gl.createVertexArray()!;
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    let at = 0;
-    for (const [loc, n] of attrs) {
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride, at);
-      gl.vertexAttribDivisor(loc, 1);
-      at += n * 4;
-    }
-    gl.bindVertexArray(null);
-    return vao;
   }
 
   private grid(step: number): { vao: WebGLVertexArrayObject; count: number } {
@@ -211,7 +188,6 @@ export class Renderer {
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
       this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [] });
     }
-    this.spritesDirty = true;
   }
 
   private freeChunk(c: Chunk): void {
@@ -314,7 +290,6 @@ export class Renderer {
         if (smoke.length) this.smokers.set(slot, smoke);
       } else at += 16;
     }
-    this.spritesDirty = true;
   }
   private chunkOf(b: Building): Chunk { return this.chunks[Math.floor(b.z / CHUNK) * this.per + Math.floor(b.x / CHUNK)]; }
 
@@ -388,8 +363,8 @@ export class Renderer {
     if (!this.size) { gl.clearColor(0.05, 0.08, 0.12, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
     this.enter(cam);
     this.rebuild(cam);
-    if (cam.mode === 'pixel') this.renderPixel(cam);
-    else this.render3d(cam, hide);
+    if (cam.mode === 'pixel') this.renderPixel(cam, hide);
+    else this.render3d(cam, hide, null, cam.width, cam.height);
   }
 
   private smoke(): void {
@@ -447,7 +422,7 @@ export class Renderer {
     const o = this.occupants, gl = this.gl;
     if (!o.count) return;
     const powered = (this.flags[this.open[0]] ?? 0) & 1;
-    p.use().m('u_vp', vp).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
+    p.use().m('u_vp', vp).f('u_big', 1).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
     if (!this.occupantVao) {
       this.occupantVbo = gl.createBuffer()!;
       this.occupantVao = gl.createVertexArray()!;
@@ -483,7 +458,7 @@ export class Renderer {
   private rebuild(cam: Camera): void {
     const gl = this.gl, start = performance.now();
     const order = this.chunks.filter((c) => c.dirty);
-    if (!order.length || cam.mode === 'pixel') return;
+    if (!order.length) return;
     const cx = cam.x / CELL / CHUNK - 0.5, cz = cam.z / CELL / CHUNK - 0.5;
     order.sort((a, b) => Math.hypot(a.x - cx, a.z - cz) - Math.hypot(b.x - cx, b.z - cz));
     for (const c of order) {
@@ -565,7 +540,7 @@ export class Renderer {
 
   private drawAgents(p: Program, vp: Mat4, hide: number, classes: number[]): void {
     const gl = this.gl;
-    p.use().m('u_vp', vp).f('u_alpha', this.alpha).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night);
+    p.use().m('u_vp', vp).f('u_big', this.big).f('u_alpha', this.alpha).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night);
     this.bindWorld(p);
     gl.uniform3fv(p.loc('u_uniform'), this.uniforms);
     gl.vertexAttrib1f(5, -999);
@@ -667,14 +642,14 @@ export class Renderer {
     return { dir, col, sky, ground: mix([0.02, 0.022, 0.03], [0.26, 0.24, 0.2], day), fog };
   }
 
-  private render3d(cam: Camera, hide: number): void {
+  private render3d(cam: Camera, hide: number, target: WebGLFramebuffer | null, width: number, height: number): void {
     const gl = this.gl, profile = PROFILE[this.quality], sun = this.sun();
     this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex);
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     // One shadow map fitted to what matters: the street in first person, the district from above.
-    const iso = cam.mode === 'iso';
-    const span = iso ? clamp(cam.zoom * 1.5, 120, 900) : cam.mode === 'person' ? 170 : clamp((cam.eye[1] - this.ground(cam.eye[0], cam.eye[2])) * 5, 190, 800);
+    const pixel = cam.mode === 'pixel', iso = cam.mode === 'iso' || pixel;
+    const span = iso ? clamp(cam.zoom * (pixel ? Math.max(1.3, cam.aspect * 1.05) : 1.5), 120, 900) : cam.mode === 'person' ? 170 : clamp((cam.eye[1] - this.ground(cam.eye[0], cam.eye[2])) * 5, 190, 800);
     const fx = iso ? cam.x : cam.eye[0] + cam.dir[0] * span * 0.36, fz = iso ? cam.z : cam.eye[2] + cam.dir[2] * span * 0.36;
     const light = lookTo([0, 0, 0], [-sun.dir[0], -sun.dir[1], -sun.dir[2]]);
     const texel = span / SHADOW, fy = this.ground(fx, fz);
@@ -683,6 +658,7 @@ export class Renderer {
     const shadowVP = mul(ortho(span, span, -600, 600), light);
     const near = this.chunks.map((c) => {
       const s = CHUNK * CELL, x0 = c.x * s, z0 = c.z * s;
+      if (pixel) return { c, x0, z0, s, dist: cam.art.density >= 1 ? 70 : cam.art.density >= 0.5 ? 200 : profile.detail + 1 };
       const dx = Math.max(x0 - cam.eye[0], 0, cam.eye[0] - x0 - s), dz = Math.max(z0 - cam.eye[2], 0, cam.eye[2] - z0 - s);
       return { c, x0, z0, s, dist: Math.hypot(dx, dz, Math.max(0, cam.eye[1] - c.hi) * 0.8) };
     });
@@ -722,14 +698,14 @@ export class Renderer {
       props(cast, this.programs.propShadow, shadowVP, 420, 0);
       this.drawAgents(this.programs.agentShadow, shadowVP, 0, span < 400 ? [0, 1, 2, 3] : [2, 3]);
       gl.disable(gl.POLYGON_OFFSET_FILL);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
-    gl.viewport(0, 0, cam.width, cam.height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, width, height);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     this.bind(4, this.shadowTex);
     const common = (p: Program): Program => {
       p.use().f('u_sunDir', ...sun.dir).f('u_sunCol', ...sun.col).f('u_skyCol', ...sun.sky).f('u_groundCol', ...sun.ground).f('u_fogCol', ...sun.fog)
-        .f('u_eye', ...cam.eye).f('u_fog', iso ? 0.35 / (cam.zoom + 900) : 1 / 3400).f('u_night', this.night).f('u_time', this.clock)
+        .f('u_eye', ...cam.eye).f('u_fog', pixel ? 0 : iso ? 0.35 / (cam.zoom + 900) : 1 / 3400).f('u_night', this.night).f('u_time', this.clock)
         .m('u_shadowVP', shadowVP).i('u_shadow', 4).f('u_shadowOn', profile.shadows ? 1 : 0).v4('u_flash', this.flashes).v4('u_wave', this.waves);
       return p;
     };
@@ -773,14 +749,13 @@ export class Renderer {
     this.hud.draws += 3;
   }
 
-  private drawParticles(cam: Camera, ambient: Vec3, view?: [number, number, number, number]): void {
+  private drawParticles(cam: Camera, ambient: Vec3): void {
     if (!this.particles.alive(this.clock)) return;
     const gl = this.gl;
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    const p = this.programs.particle.use().m('u_vp', cam.vp).f('u_right', ...cam.right).f('u_up', ...cam.up).f('u_clock', this.clock).f('u_ambient', ...ambient).f('u_flat', view ? 1 : 0);
-    if (view) p.f('u_view2', ...view);
+    this.programs.particle.use().m('u_vp', cam.vp).f('u_right', ...cam.right).f('u_up', ...cam.up).f('u_clock', this.clock).f('u_ambient', ...ambient);
     gl.bindVertexArray(this.particles.vao);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particles.capacity);
     gl.depthMask(true);
@@ -789,110 +764,27 @@ export class Renderer {
 
   // ---- pixel view -------------------------------------------------------------------------------
 
-  private buildSprites(): void {
-    const gl = this.gl;
-    this.spritesDirty = false;
-    const d: number[] = [];
-    for (const b of this.buildings.values()) {
-      const s = this.atlas.get(b);
-      d.push(b.x * CELL, (b.z + b.d) * CELL - s.h, s.w, s.h, s.x, s.y, s.w, s.h, b.slot, b.integrity, b.progress);
-    }
-    this.spriteCount = d.length / 11;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.DYNAMIC_DRAW);
-  }
-
-  /** Pixels of the art per metre stay whole numbers, so nothing shimmers while moving. */
-  pixelScale(cam: Camera): number {
-    const exact = cam.height / cam.zoom;
-    return exact >= 1 ? Math.max(1, Math.round(exact)) : 1 / Math.min(8, Math.max(1, Math.round(1 / exact)));
-  }
-
-  private renderPixel(cam: Camera): void {
-    const gl = this.gl;
-    this.sun();
-    if (this.spritesDirty) this.buildSprites();
-    const scale = this.pixelScale(cam), size = Math.max(1, scale), metres = Math.max(1, 1 / scale);
-    const w = Math.ceil(cam.width / size) + 2, h = Math.ceil(cam.height / size) + 2;
+  private renderPixel(cam: Camera, hide: number): void {
+    const gl = this.gl, a = cam.art, { w, h } = a;
     if (!this.low || this.low.w !== w || this.low.h !== h) {
-      if (this.low) { gl.deleteFramebuffer(this.low.fbo); gl.deleteTexture(this.low.tex); gl.deleteRenderbuffer(this.low.depth); }
-      const tex = texture(gl, gl.RGBA8, w, h, gl.NEAREST), fbo = gl.createFramebuffer()!, depth = gl.createRenderbuffer()!;
+      if (this.low) { gl.deleteFramebuffer(this.low.fbo); gl.deleteTexture(this.low.tex); gl.deleteTexture(this.low.depth); }
+      const tex = texture(gl, gl.RGBA8, w, h, gl.NEAREST), depth = texture(gl, gl.DEPTH_COMPONENT24, w, h, gl.NEAREST), fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
       this.low = { fbo, tex, depth, w, h };
     }
-    const wide = (w - 2) * metres, tall = (h - 2) * metres;
-    const left = cam.x - wide / 2, top = cam.z - tall / 2;
-    const x0 = Math.floor(left / metres) * metres, z0 = Math.floor(top / metres) * metres;
-    // Centre and half size; the vertical half size is negative because z grows downwards.
-    const view: [number, number, number, number] = [x0 + (w * metres) / 2, z0 + (h * metres) / 2, (w * metres) / 2, -(h * metres) / 2];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.low.fbo);
-    gl.viewport(0, 0, w, h);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.disable(gl.BLEND);
-    gl.disable(gl.DEPTH_TEST);
-    this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex); this.bind(5, this.atlas.tex);
-    const ground = this.programs.pixelGround.use().f('u_view2', ...view).f('u_night', this.night).f('u_time', this.clock).f('u_politics', this.politics);
-    this.bindWorld(ground);
-    gl.uniform3fv(ground.loc('u_country'), this.countries);
-    gl.bindVertexArray(this.empty);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.enable(gl.DEPTH_TEST);
-    this.programs.pixelBuilding.use().f('u_view2', ...view).f('u_n', this.size).f('u_night', this.night).f('u_time', this.clock).i('u_atlas', 5).i('u_flags', 3);
-    gl.bindVertexArray(this.spriteVao);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.spriteCount);
-    const agent = this.programs.pixelAgent.use().f('u_view2', ...view).f('u_n', this.size).f('u_night', this.night).f('u_alpha', this.alpha).f('u_clock', this.clock);
-    gl.uniform3fv(agent.loc('u_uniform'), this.uniforms);
-    let vao = this.agentVaos.get('pixel');
-    if (!vao) {
-      this.agentVaos.set('pixel', (vao = gl.createVertexArray()!));
-      gl.bindVertexArray(vao);
-      for (const a of [3, 4]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
-    }
-    gl.bindVertexArray(vao);
-    let first = 0;
-    for (let k = 0; k < 4; k++) {
-      const n = this.words[4 + k];
-      if (n) { this.agentPointers(first); agent.i('u_class', k); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n); }
-      first += n;
-    }
-    this.pixelShots(view);
-    gl.disable(gl.DEPTH_TEST);
-    const l = lerp(1, 0.5, this.night);
-    this.drawParticles(cam, [l, l, l], view);
+    this.big = a.density >= 4 ? 1.4 : 1.6;
+    this.render3d(cam, hide, this.low.fbo, w, h);
+    this.big = 1;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, cam.width, cam.height);
-    gl.disable(gl.BLEND);
-    this.bind(6, this.low.tex);
-    const visW = cam.width / size / w, visH = cam.height / size / h;
-    const shift = Math.round(((left - x0) / metres) * size) / size / w, down = Math.round(((top - z0) / metres) * size) / size / h;
-    this.programs.blit.use().i('u_src', 6).f('u_scale', visW, visH).f('u_shift', shift, 1 - down - visH);
+    gl.disable(gl.DEPTH_TEST);
+    this.bind(5, this.low.depth); this.bind(6, this.low.tex);
+    const shift = (free: number, size: number, frac: number): number => ((size - 2) * a.size - free) / 2 + Math.round(frac * a.size);
+    this.programs.blit.use().i('u_src', 6).i('u_depth', 5).f('u_shift', shift(cam.width, w, a.shiftX), shift(cam.height, h, a.shiftY)).f('u_size', a.size).f('u_density', a.density);
     gl.bindVertexArray(this.empty);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    this.hud.draws = 9;
-    this.hud.triangles = (this.spriteCount + first) * 2;
-  }
-
-  private pixelShots(view: [number, number, number, number]): void {
-    const gl = this.gl, f = this.floats, u = this.words, a = this.alpha, d: number[] = [];
-    let at = HEADER + (u[4] + u[5] + u[6] + u[7]) * AGENT_WORDS;
-    for (let k = 0; k < u[8]; k++, at += PROJECTILE_WORDS) {
-      const x = lerp(f[at], f[at + 3], a), y = lerp(f[at + 1], f[at + 4], a), z = lerp(f[at + 2], f[at + 5], a);
-      d.push(x, this.ground(x, z), z, -1, x, y, z, u[at + 6]);
-    }
-    for (let k = 0; k < u[9]; k++, at += DEBRIS_WORDS) d.push(lerp(f[at], f[at + 3], a), lerp(f[at + 1], f[at + 4], a), lerp(f[at + 2], f[at + 5], a), 8);
-    if (!d.length) return;
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    this.programs.pixelShot.use().f('u_view2', ...view);
-    gl.bindVertexArray(this.shotVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.shotVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.STREAM_DRAW);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, d.length / 4);
-    gl.disable(gl.BLEND);
   }
 
   readEvents(f: Frame): GameEvent[] {

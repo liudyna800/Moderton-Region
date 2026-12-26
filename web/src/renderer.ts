@@ -14,9 +14,9 @@ import * as S from './shaders';
 
 export type Quality = 'low' | 'medium' | 'high';
 const PROFILE = {
-  low: { shadows: false, trees: 260, near: 45, scale: 1, detail: 420 },
-  medium: { shadows: true, trees: 480, near: 80, scale: 1.5, detail: 700 },
-  high: { shadows: true, trees: 900, near: 130, scale: 2, detail: 1100 },
+  low: { shadows: false, trees: 260, near: 45, scale: 1, detail: 300 },
+  medium: { shadows: true, trees: 420, near: 80, scale: 1.2, detail: 420 },
+  high: { shadows: true, trees: 700, near: 130, scale: 1.5, detail: 650 },
 };
 const SHADOW = 2048;
 
@@ -290,8 +290,9 @@ export class Renderer {
           seed: d[at + 10], y: f[at + 11], progress: f[at + 12], handle: d[at + 14], integrity: f[at + 15],
           modules: new Uint8Array(d.buffer, (at + 16) * 4, total).slice(),
           glass: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4)) * 4, total).slice(),
+          scars: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4) * 2) * 4, total).slice(),
         };
-        at += 16 + Math.ceil(total / 4) * 2;
+        at += 16 + Math.ceil(total / 4) * 3;
         this.buildings.set(slot, b);
         const c = this.chunkOf(b);
         c.slots.add(slot);
@@ -350,7 +351,7 @@ export class Renderer {
     this.hud.fps = this.frameMs ? 1000 / this.frameMs : 0;
     this.hud.draws = 0; this.hud.triangles = 0;
     // Resolution follows the frame rate, so weak machines stay smooth.
-    this.slow = clamp(this.slow + (dt > 0.036 ? Math.min(8, dt / 0.036) : -0.4), -60, 40);
+    this.slow = clamp(this.slow + (dt > 0.0235 ? Math.min(8, dt / 0.0235) : -0.4), -60, 40);
     if (this.slow >= 40) {
       if (this.hud.scale > 0.71 || this.quality === 'low') this.hud.scale = Math.max(0.6, this.hud.scale - 0.1);
       else if (this.adaptive) { this.quality = this.quality === 'high' ? 'medium' : 'low'; this.hud.scale = 1; }
@@ -474,9 +475,18 @@ export class Renderer {
     for (const c of order) {
       const m = this.writer;
       m.reset();
-      for (const s of c.slots) writeBuilding(m, this.buildings.get(s)!, false);
+      const list = [...c.slots].map((s) => this.buildings.get(s)!);
+      for (const b of list) if (!b.mesh || b.mesh.open !== !!b.open) {
+        const from = m.count;
+        writeBuilding(m, b, false);
+        const near = m.since(from), at = m.count;
+        writeBuilding(m, b, true);
+        b.mesh = { open: !!b.open, near, far: m.since(at) };
+      }
+      m.reset();
+      for (const b of list) m.append(b.mesh!.near);
       c.count = m.count;
-      for (const s of c.slots) writeBuilding(m, this.buildings.get(s)!, true);
+      for (const b of list) m.append(b.mesh!.far);
       c.farAt = c.count; c.farCount = m.count - c.count;
       if (!c.vao) {
         c.vbo = gl.createBuffer()!; c.vao = this.buildingVao(c.vbo);
@@ -685,7 +695,7 @@ export class Renderer {
       for (const { c, dist } of list) {
         if (!c.vao || !c.count) continue;
         gl.bindVertexArray(c.vao);
-        const far = dist > profile.detail;
+        const far = dist > (p === this.programs.buildingShadow ? 260 : profile.detail);
         gl.drawArrays(gl.TRIANGLES, far ? c.farAt : 0, far ? c.farCount : c.count);
         this.hud.draws++; this.hud.triangles += (far ? c.farCount : c.count) / 3;
       }
@@ -743,6 +753,14 @@ export class Renderer {
     this.bindWorld(common(this.programs.prop));
     this.looseObjects(this.programs.prop, cam.vp);
     props(seen, common(this.programs.prop), cam.vp, iso ? profile.trees * 1.7 : profile.trees, 60);
+    const street = common(this.programs.street).m('u_vp', cam.vp).f('u_politics', this.politics);
+    this.bindWorld(street);
+    gl.uniform3fv(street.loc('u_country'), this.countries);
+    for (const { c, dist } of seen) if (c.street && dist < 300) {
+      gl.bindVertexArray(c.street.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, c.street.count);
+      this.hud.draws++; this.hud.triangles += c.street.count / 3;
+    }
     const terrain = common(this.programs.terrain).m('u_vp', cam.vp).f('u_politics', this.politics);
     this.bindWorld(terrain);
     gl.uniform3fv(terrain.loc('u_country'), this.countries);
@@ -752,14 +770,6 @@ export class Renderer {
       gl.bindVertexArray(g.vao);
       gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_SHORT, 0);
       this.hud.draws++; this.hud.triangles += g.count / 3;
-    }
-    const street = common(this.programs.street).m('u_vp', cam.vp).f('u_politics', this.politics);
-    this.bindWorld(street);
-    gl.uniform3fv(street.loc('u_country'), this.countries);
-    for (const { c, dist } of seen) if (c.street && dist < 480) {
-      gl.bindVertexArray(c.street.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, c.street.count);
-      this.hud.draws++; this.hud.triangles += c.street.count / 3;
     }
     const t = Math.tan(cam.fov / 2);
     gl.depthFunc(gl.LEQUAL);

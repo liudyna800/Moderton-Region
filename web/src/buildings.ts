@@ -2,6 +2,7 @@ import { CELL } from './protocol';
 import { clamp, hash, rand } from './math';
 import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
+import { tornPlate } from './wreck';
 
 
 export interface Building {
@@ -12,6 +13,10 @@ export interface Building {
   modules: Uint8Array;
   /** Two bits per side N, E, S, W: whole, cracked, broken, boarded. */
   glass: Uint8Array;
+  /** Torn walls and disorder, a byte per module: bits 0-1 mess, 2-5 outer walls N, E, S, W, 6 partitions, 7 floor. */
+  scars: Uint8Array;
+  /** Vertices of the last build, valid while `open` stays the same: near and far. */
+  mesh?: { open: boolean; near: Uint8Array; far: Uint8Array };
   /** The front door stands open because the camera is close and the rooms are drawn. */
   open?: boolean;
 }
@@ -90,6 +95,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const v = at(x, y, z);
               if (!(v & 1) || has(x + dx, y, z + dz)) return -1;
               const open = at(x + dx, y, z + dz) & 128;
+              if (inside?.breached(z * nx + x, y, side)) return 128 + j * 256;
               if (y === 0 && side === b.side && inside?.entry === z * nx + x) return 32;
               const c = z * nx + x;
               if (inside?.blank(c, y)) return 64 | (open ? 16 : 0);
@@ -98,7 +104,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
-            if (v === 32) doorway(m, inside!, wall, y0);
+            if (inside && v >= 0 && v & 128) {
+              // Broken masonry instead of a flat cut; the paint of the room shows on its inner side.
+              const x = alongX ? k : line, z = alongX ? line : k, w = alongX ? sx : sz, [px, pz] = inside.centre(z * nx + x), o = (alongX ? sz : sx) / 2, lamp: [number, number] = [px, pz];
+              tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
+                { color: wall, mat: b.style === 5 ? Mat.Concrete : Mat.Render, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: wall, mat: Mat.Interior, iron: rgb(0x3a3d42), ironMat: Mat.Concrete });
+            } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
               m.flags = v & 15; m.info = v >>> 8;
               const mat = v & 16 ? Mat.Interior : v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
@@ -139,6 +150,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
   }
 
+  if (inside && b.scars.some((s) => s > 1)) { inside.write(m, 0, floors - 1, true); m.slot = b.slot; }
   if (!built) {
     if (!far && b.floors > 0) {
       // Scaffolding and a crane for tall sites.

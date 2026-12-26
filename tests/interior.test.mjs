@@ -26,9 +26,9 @@ async function town() {
     const total = d[at + 6] * 2 * d[at + 7] * 2 * d[at + 8], words = Math.ceil(total / 4);
     out.push({
       slot: d[at], kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9], seed: d[at + 10],
-      y: f[at + 11], progress: 1, integrity: 1, handle: d[at + 14], modules: new Uint8Array(d.buffer, (at + 16) * 4, total).slice(), glass: new Uint8Array(total),
+      y: f[at + 11], progress: 1, integrity: 1, handle: d[at + 14], modules: new Uint8Array(d.buffer, (at + 16) * 4, total).slice(), glass: new Uint8Array(total), scars: new Uint8Array(total),
     });
-    at += 16 + words * 2;
+    at += 16 + words * 3;
   }
   return out;
 }
@@ -138,4 +138,32 @@ test('stairs never cross a window and the facade knows the rooms behind it', () 
     }
   }
   assert.ok(stairs > 20 && seen > 500);
+});
+
+test('a hit throws furniture about inside its room, tears walls and shows the rooms behind them', async () => {
+  const { MeshWriter } = await bundle('mesh.ts'), { writeBuilding } = await bundle('buildings.ts');
+  const kinds = new Set();
+  for (const b of buildings) {
+    if (!b.floors || kinds.has(b.kind)) continue;
+    kinds.add(b.kind);
+    const calm = new MeshWriter(), hit = new MeshWriter(), i = Interior.of(b);
+    writeBuilding(calm, b, false);
+    const all = b.modules.map((v) => (v & 1 ? 1 : 0));
+    for (const [name, scar, glass] of [['near', 3, 0xaa], ['direct', 0xff, 0xaa], ['light', 1, 0x55]]) {
+      hit.reset();
+      const copy = { ...b, mesh: undefined, scars: all.map((v) => v * scar), glass: all.map((v) => v * glass) };
+      writeBuilding(hit, copy, false);
+      const d = hit.data().slice(), f = new Float32Array(d.buffer);
+      for (let k = 0; k < f.length; k += 8) for (const o of [0, 1, 2]) assert.ok(Number.isFinite(f[k + o]), `${b.kind} ${name}`);
+      if (scar > 1) assert.ok(hit.count > calm.count, `${b.kind} ${name}: rooms are visible`);
+      const room = new MeshWriter(), inside = Interior.of(copy);
+      inside.write(room, 0, b.floors - 1);
+      const g = new Float32Array(room.data().slice().buffer), e = 0.35;
+      for (let k = 0; k < g.length; k += 8) {
+        assert.ok(g[k] > i.x0 - e && g[k] < i.x0 + i.nx * i.sx + e && g[k + 2] > i.z0 - e && g[k + 2] < i.z0 + i.nz * i.sz + e, `${b.kind} ${name}: stays inside`);
+        assert.ok(g[k + 1] > b.y - 0.4 && g[k + 1] < b.y + b.floors * 3 + 0.4, `${b.kind} ${name}: height ${g[k + 1] - b.y}`);
+      }
+    }
+  }
+  assert.ok(kinds.size > 15);
 });

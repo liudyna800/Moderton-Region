@@ -308,3 +308,29 @@ fn blast_wave_arrives_late_and_crews_board_then_glaze() {
     run(&mut w, 14_400 * 12);
     assert_eq!(count(&w, 1) + count(&w, 2) + count(&w, 3), 0, "all glass is new");
 }
+
+#[test]
+fn a_near_miss_wrecks_rooms_and_a_direct_hit_tears_walls() {
+    let mut w = world(1, 1, 700);
+    let mut old = w.save();
+    assert_eq!(old.pop(), Some(0), "no scars yet");
+    old[4] = 3;
+    assert_eq!(World::load(&old).expect("saves of 0.0.3 still load").checksum(), w.checksum());
+    let h = find(&w, APARTMENT);
+    let g = w.b(h).unwrap().grid();
+    let y = w.b(h).unwrap().y;
+    let scars = |w: &World, bits: u8| w.scars.get(&(slot(h) as u32)).map_or(0, |s| s.iter().filter(|&&v| v & bits != 0).count());
+    w.explode(g.x0 - 11.0, y + 3.0, g.z0 + 3.0, 13.0, 480.0);
+    run(&mut w, 5);
+    assert_eq!(scars(&w, !3), 0, "walls stand");
+    let near = scars(&w, 3);
+    assert!(near > 3, "{near} rooms in disorder");
+    w.explode(g.x0 - 1.0, y + 4.0, g.z0 + 3.0, 13.0, 480.0);
+    run(&mut w, 60);
+    let b = w.b(h).expect("the block stands");
+    assert!(b.integrity() > 0.6, "{}", b.integrity());
+    assert!((2..40).contains(&scars(&w, 0b11_1100)), "{} walls torn", scars(&w, 0b11_1100));
+    assert!(scars(&w, 128) <= scars(&w, 0b11_1100), "floors rarely give way");
+    run(&mut w, 14_400 * 14);
+    assert_eq!(scars(&w, 255), 0, "everything is repaired");
+}

@@ -2,6 +2,7 @@ import type { Building } from './buildings';
 import type { MeshWriter } from './mesh';
 import { clamp, hash, rand } from './math';
 import { CELL } from './protocol';
+import { tornPlate, toss, type Box, type Move } from './wreck';
 
 /*
  * Interiors are a pure function of the building: kind, seed and planned modules. Nothing is stored,
@@ -25,9 +26,11 @@ export type Use = 'sleep' | 'sit' | 'work' | 'study' | 'eat' | 'stand' | 'browse
 export interface Spot { use: Use; x: number; y: number; z: number; heading: number; seated: boolean; floor: number; cell: number }
 export interface Solid { x0: number; z0: number; x1: number; z1: number }
 interface Room { kind: RoomKind; unit: number; cells: number[] }
-interface Piece { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number; color: number; mat: number; cell: number; /** Zero for the building itself. */ item: number }
+interface Piece { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number; color: number; mat: number; cell: number; /** Zero for the building itself. */ item: number; /** Window frame of this side, plus one. */ frame?: number }
 interface Pane { cell: number; side: number; type: number }
-export interface Floor { room: Int16Array; rooms: Room[]; doors: Uint8Array; solids: Solid[]; pieces: Piece[]; panes: Pane[]; spots: Spot[] }
+/** Torn partition of a side, or the floor with side -1. */
+interface Tear { cell: number; side: number; color: number }
+export interface Floor { room: Int16Array; rooms: Room[]; doors: Uint8Array; solids: Solid[]; pieces: Piece[]; panes: Pane[]; tears: Tear[]; spots: Spot[] }
 
 const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
 const C = {
@@ -72,6 +75,9 @@ const TILED = new Set<RoomKind>(['bath', 'kitchen', 'surgery', 'ward', 'corridor
 const BARE = new Set<RoomKind>(['machines', 'storage', 'garage', 'armory', 'barn', 'stairs', 'control']);
 
 const CURTAINED = new Set<RoomKind>(['living', 'bedroom', 'boss']);
+/** Rooms with a light ceiling of square tiles; a blast brings it down, plastered concrete stays. */
+const SUSPENDED = new Set<RoomKind>(['office', 'meeting', 'reception', 'class', 'canteen', 'shop', 'ward', 'council', 'corridor']);
+const REAL = 7;
 /** Furniture seen from the street: 1 sofa or bed, 2 desk, 3 shelves, 4 machine. */
 const LOOK: Partial<Record<RoomKind, number>> = {
   living: 1, bedroom: 1, ward: 1, bunks: 1, cell: 1, office: 2, meeting: 2, boss: 2, reception: 2, class: 2, canteen: 2, dining: 2, council: 2, control: 2,
@@ -197,8 +203,36 @@ export class Interior {
 
   private plan(y: number): Floor {
     const f = this.outline(y);
-    for (let c = 0; c < this.layer; c++) if (this.present(c, y)) { this.walls(f, c, y); this.tuck(f, c, y); this.furnish(f, c, y); }
+    for (let c = 0; c < this.layer; c++) if (this.present(c, y)) {
+      this.walls(f, c, y); this.tuck(f, c, y);
+      const solid = f.solids.length;
+      this.furnish(f, c, y);
+      // What lies about on the floor can be climbed over.
+      if (this.mess(c, y) > 1) f.solids.length = solid;
+    }
     return f;
+  }
+
+  // ---- damage -------------------------------------------------------------------------------------
+
+  private scar(c: number, y: number): number { return this.present(c, y) ? this.b.scars[y * this.layer + c] : 0; }
+  /** 0 tidy to 3 everything thrown about. */
+  mess(c: number, y: number): number { return this.scar(c, y) & 3; }
+  /** The outer wall is torn open, or what stood behind this wall is gone. */
+  breached(c: number, y: number, side: number): boolean {
+    const n = this.next(c, side);
+    return this.planned(n, y) ? !this.present(n, y) : (this.scar(c, y) >> (2 + side) & 1) === 1;
+  }
+  private holed(c: number, y: number): boolean { return y > 0 && c !== this.stairs && (this.scar(c, y) & 128) !== 0; }
+  private wrecked(c: number, y: number): boolean {
+    return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.holed(c, y + 1) || [0, 1, 2, 3].some((s) => this.breached(c, y, s)));
+  }
+  /** Whether the real room has to be drawn although nobody is close: it can be seen through holes and empty frames. */
+  exposed(c: number, y: number): boolean {
+    if (!this.present(c, y)) return false;
+    if (this.wrecked(c, y)) return true;
+    const f = this.outline(y);
+    return [0, 1, 2, 3].some((s) => { const n = this.next(c, s); return n >= 0 && this.wrecked(n, y) && (this.edge(f, c, y, s) !== 1 || (this.scar(n, y) & 64) !== 0); });
   }
 
   /** Outer walls by the staircase have no windows: the flights would cross them. */
@@ -210,7 +244,7 @@ export class Interior {
     if (!kind) return 0;
     const cloth = this.windowType(y, side) === 0 && CURTAINED.has(kind) ? 1 + hash(this.b.seed + room) % FABRIC.length : 0;
     const paint = BARE.has(kind) ? 6 : TILED.has(kind) ? 7 : this.paper(room, y);
-    return (BARE.has(kind) ? 2 : TILED.has(kind) ? 1 : 0) | paint << 2 | cloth << 5 | Math.min(15, side % 2 ? this.nz : this.nx) << 8 | (LOOK[kind] ?? 0) << 12;
+    return (BARE.has(kind) ? 2 : TILED.has(kind) ? 1 : 0) | paint << 2 | cloth << 5 | Math.min(15, side % 2 ? this.nz : this.nx) << 8 | (this.exposed(c, y) ? REAL : LOOK[kind] ?? 0) << 12;
   }
   private paper(room: number, y: number): number { return hash(this.b.seed + room * 7 + y * 131) % PAPER.length; }
 
@@ -219,7 +253,7 @@ export class Interior {
     const known = this.outlines[y];
     if (known) return known;
     const { b, layer } = this;
-    const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], spots: [] };
+    const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], tears: [], spots: [] };
     const layout = LAYOUTS[b.kind] ?? LAYOUTS[b.style] ?? FALLBACK;
     const program = y ? layout.upper : layout.ground;
     const add = (kind: RoomKind, unit: number, cells: number[]): void => {
@@ -336,6 +370,9 @@ export class Interior {
       const e = this.edge(f, c, y, s), half = (s % 2 ? this.sz : this.sx) / 2;
       const wall = (u0: number, u1: number, h0: number, h1: number, t: number, solid: boolean): void => this.put(f, c, y, s, Math.min(u0, u1) - 0.006, Math.max(u0, u1) + 0.006, e > 2 ? 0.02 : 0, t, h0, h1, paint, In.Plain, solid);
       if (e === 0) continue;
+      if (this.breached(c, y, s)) continue;
+      const n = this.next(c, s);
+      if (e < 3 && n >= 0 && (this.scar(c, y) | this.scar(n, y)) & 64) { f.tears.push({ cell: c, side: s, color: paint }); continue; }
       if (e === 1) wall(-half, half, 0, FLOOR, WALL, true);
       else if (e === 3 && this.blank(c, y)) wall(-half, half, 0, FLOOR, WALL, true);
       else if (e === 3) {
@@ -343,10 +380,11 @@ export class Interior {
         wall(-half, half, 0, lo, OUTER, true); wall(-half, half, hi, FLOOR, OUTER, false);
         wall(-half, -w, lo, hi, OUTER, false); wall(w, half, lo, hi, OUTER, false);
         f.panes.push({ cell: c, side: s, type });
-        const frame = type === 1 ? C.steel : C.white;
+        const frame = type === 1 ? C.steel : C.white, first = f.pieces.length;
         for (const k of [-1, 1]) this.put(f, c, y, s, k * (w - 0.05), k * w, 0.06, 0.12, lo + 0.05, hi - 0.05, frame);
         for (const h of [lo, hi - 0.05]) this.put(f, c, y, s, -w, w, 0.06, 0.12, h, h + 0.05, frame);
         if (type !== 2) this.put(f, c, y, s, -0.025, 0.025, 0.06, 0.12, lo + 0.05, hi - 0.05, frame);
+        for (let k = first; k < f.pieces.length; k++) f.pieces[k].frame = s + 1;
         if (type === 0) {
           this.put(f, c, y, s, -w - 0.08, w + 0.08, OUTER, OUTER + 0.1, lo - 0.05, lo, C.white);
           if (CURTAINED.has(kind)) {
@@ -371,14 +409,16 @@ export class Interior {
       }
     }
     const [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR;
+    const light = SUSPENDED.has(kind);
     if (c === this.stairs && y <= this.top) this.steps(f, y);
+    else if (this.holed(c, y)) f.tears.push({ cell: c, side: -1, color: C.concrete });
     else {
       const mat = TILED.has(kind) ? In.Tiles : BARE.has(kind) ? In.Plain : In.Planks;
       f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base - 0.02, y1: base + 0.02, color: BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.beige : C.pine, mat, cell: c, item: 0 });
     }
-    if ((c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
-      f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base + 2.88, y1: base + 2.96, color: C.white, mat: In.Plain, cell: c, item: 0 });
-      f.pieces.push({ x0: cx - 0.3, x1: cx + 0.3, z0: cz - 0.3, z1: cz + 0.3, y0: base + 2.8, y1: base + 2.88, color: C.lamp, mat: In.Lamp, cell: c, item: 0 });
+    if (!this.holed(c, y + 1) && (c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
+      f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base + (light && this.mess(c, y) > 1 ? 2.95 : 2.88), y1: base + 2.96, color: light && this.mess(c, y) > 1 ? C.concrete : C.white, mat: light && this.mess(c, y) < 2 ? In.Tiles : In.Plain, cell: c, item: 0 });
+      if (this.mess(c, y) < 2) f.pieces.push({ x0: cx - 0.3, x1: cx + 0.3, z0: cz - 0.3, z1: cz + 0.3, y0: base + 2.8, y1: base + 2.88, color: C.lamp, mat: In.Lamp, cell: c, item: 0 });
     }
   }
 
@@ -686,7 +726,8 @@ export class Interior {
       }
       return best === null ? null : this.b.y + best;
     }
-    const k = Math.round(rel / FLOOR);
+    const k = Math.round(rel / FLOOR), [mx, mz] = this.centre(c);
+    if (this.holed(c, k) && Math.abs(x - mx) < this.sx * 0.28 && Math.abs(z - mz) < this.sz * 0.28) return this.b.y + (k - 1) * FLOOR;
     return Math.abs(k * FLOOR - rel) < STEP_UP * 1.6 && this.present(c, k) ? this.b.y + k * FLOOR : null;
   }
 
@@ -744,26 +785,120 @@ export class Interior {
 
   /** Every place someone can be at, on all floors that can be reached. */
   spots(): Spot[] {
-    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots); }
+    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots);
+      const calm = this.all.filter((s) => this.mess(s.cell, s.floor) < 2);
+      if (calm.length) this.all = calm; }
     return this.all;
   }
   private all: Spot[] | null = null;
 
+  // ---- wreckage -------------------------------------------------------------------------------------
+
+  private bounds(c: number): { x0: number; z0: number; x1: number; z1: number } {
+    const [x, z] = this.centre(c), hx = this.sx / 2 - 0.22, hz = this.sz / 2 - 0.22;
+    return { x0: x - hx, z0: z - hz, x1: x + hx, z1: z + hz };
+  }
+
+  /** Where the blast left every piece of furniture and every window frame of a floor. */
+  private scatter(f: Floor, y: number): Map<number, Move> {
+    const boxes = new Map<number, Box & { cell: number }>(), out = new Map<number, Move>(), floor = this.b.y + y * FLOOR + 0.03;
+    for (const p of f.pieces) {
+      const key = p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0);
+      if (!key || !this.mess(p.cell, y)) continue;
+      const o = boxes.get(key);
+      if (!o) boxes.set(key, { x0: p.x0, y0: p.y0, z0: p.z0, x1: p.x1, y1: p.y1, z1: p.z1, cell: p.cell });
+      else { o.x0 = Math.min(o.x0, p.x0); o.y0 = Math.min(o.y0, p.y0); o.z0 = Math.min(o.z0, p.z0); o.x1 = Math.max(o.x1, p.x1); o.y1 = Math.max(o.y1, p.y1); o.z1 = Math.max(o.z1, p.z1); }
+    }
+    for (const [key, o] of boxes) {
+      const level = this.mess(o.cell, y), seed = hash(this.b.seed + key * 7919 + y * 101), r = (k: number): number => rand(seed + k), s = (k: number): number => r(k) * 2 - 1;
+      const room = this.bounds(o.cell);
+      if (key < 0) {
+        const side = -key % 8 - 1;
+        if (level < 2 || ((this.b.glass[y * this.layer + o.cell] >> (side * 2)) & 3) !== 2) continue;
+        if (r(1) < (level === 3 ? 0.65 : 0.25)) { out.set(key, toss(o, room, floor, s(2) * 0.8, 1.45, s(3), s(4))); continue; }
+        // Bent, but still hanging in the opening: skewed and pushed into the room.
+        const [dx, dz] = DIR[side], roll = s(5) * 0.13, lean = 0.08 + r(6) * 0.2, cx = (o.x0 + o.x1) / 2, cz = (o.z0 + o.z1) / 2, low = o.y0;
+        out.set(key, [1, -dx * lean + dz * roll, 0, (dx * lean - dz * roll) * low, dz * roll, 1, dx * roll, -roll * (dz * cx + dx * cz), 0, -dz * lean + dx * roll, 1, (dz * lean - dx * roll) * low]);
+        continue;
+      }
+      const hung = o.y0 > floor + 0.9, tall = o.y1 - o.y0 > 0.3, reach = [0, 0.18, 0.7, 1.5][level];
+      if (level === 1) { if (!hung) out.set(key, toss(o, room, o.y0, s(1) * 0.2, 0, s(2) * reach, s(3) * reach)); continue; }
+      const falls = Math.min(o.x1 - o.x0, o.z1 - o.z0) < 2 && (hung || (tall && r(4) < (level === 3 ? 0.8 : 0.45))), tip = falls ? (r(5) < 0.5 ? 1 : -1) * (1.35 + r(6) * 0.35) : tall ? s(6) * 0.06 : 0;
+      out.set(key, toss(o, room, floor, s(1) * (level === 3 ? 3 : 1.1), tip, s(2) * reach, s(3) * reach));
+    }
+    return out;
+  }
+
+  /** Plaster, bricks and papers on the floor, and what is left of a light ceiling. */
+  private litter(m: MeshWriter, f: Floor, c: number, y: number): void {
+    const level = this.mess(c, y), room = this.bounds(c), floor = this.b.y + y * FLOOR + 0.025, seed = hash(this.b.seed + c * 193 + y * 977), kind = f.rooms[f.room[c]].kind;
+    const r = (k: number): number => rand(seed + k);
+    if (c === this.stairs || this.holed(c, y)) return;
+    m.lamp = this.centre(c); m.flags = 8;
+    const open = [0, 1, 2, 3].filter((s) => this.breached(c, y, s)), many = [0, 4, 9, 14][level] + open.length * 9;
+    for (let k = 0; k < many; k++) {
+      const big = k < open.length * 9, w = big ? 0.1 + r(k * 9) * 0.32 : 0.05 + r(k * 9) * 0.16, h = big ? w * 0.6 : 0.012;
+      let x = room.x0 + r(k * 9 + 1) * (room.x1 - room.x0), z = room.z0 + r(k * 9 + 2) * (room.z1 - room.z0);
+      if (big) { const [dx, dz] = DIR[open[k % open.length]], near = r(k * 9 + 3) ** 2 * 1.6; if (dx) x = dx > 0 ? room.x1 - near : room.x0 + near; else z = dz > 0 ? room.z1 - near : room.z0 + near; }
+      m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, floor, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
+      m.box(x - w, 0, z - w * 0.7, x + w, h, z + w * 0.7, big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
+    }
+    if (SUSPENDED.has(kind) && level > 1) {
+      const top = floor + 2.84, nx = Math.max(3, Math.round(this.sx / 0.9)), nz = Math.max(3, Math.round(this.sz / 0.9)), w = this.sx / nx, d = this.sz / nz, [cx, cz] = this.centre(c);
+      for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
+        const k = 500 + (j * nx + i) * 5, x0 = cx - this.sx / 2 + i * w + 0.02, z0 = cz - this.sz / 2 + j * d + 0.02, x1 = x0 + w - 0.04, z1 = z0 + d - 0.04, stays = level === 3 ? 0.15 : 0.5;
+        const box: Box = { x0, y0: top, z0, x1, y1: top + 0.03, z1 };
+        m.move = null;
+        if (r(k) > stays) {
+          if (r(k + 1) < 0.2) { const a = 0.7 + r(k + 2) * 0.6, q = Math.cos(a), s = Math.sin(a); m.move = [1, 0, 0, 0, 0, q, -s, top - top * q + z0 * s, 0, s, q, z0 - top * s - z0 * q]; }
+          else if (r(k + 1) < 0.65) m.move = toss(box, room, floor, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
+          else continue;
+        }
+        m.box(x0, top, z0, x1, top + 0.03, z1, C.white, In.Plain, true);
+      }
+    }
+    m.move = null; m.flags = 0;
+  }
+
+  private tear(m: MeshWriter, t: Tear, y: number): void {
+    const { cell: c, side } = t, [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR, lamp: [number, number] = [cx, cz], core = { color: C.concrete, mat: In.Plain as number, iron: C.iron, ironMat: In.Plain as number };
+    m.flags = 8; m.lamp = lamp;
+    if (side < 0) {
+      const flat = { color: C.concrete, mat: In.Plain as number, lamp };
+      tornPlate(m, (u, h, v) => [cx + u, base + 0.02 - v, cz + h], this.sx, this.sz, 0.16, hash(this.b.seed + c * 31 + y), { ...flat, normal: [0, 1, 0] }, { ...flat, normal: [0, -1, 0] }, core);
+    } else {
+      // Both rooms draw their own half of the wall around the same hole.
+      const [dx, dz] = DIR[side], half = (dx ? this.sx : this.sz) / 2, w = dx ? this.sz : this.sx, id = Math.min(c, this.next(c, side)) * 4 + (side % 2), flip = side > 1 ? -1 : 1;
+      tornPlate(m, (u, h, v) => { const o = half - WALL + v; u *= flip; return [cx + dx * o - dz * u, base + 1.5 + h, cz + dz * o + dx * u]; }, w, FLOOR, WALL, hash(this.b.seed + id * 131 + y * 17), { color: t.color, mat: In.Plain, lamp, normal: [-dx, 0, -dz] }, null, core);
+    }
+    m.flags = 0;
+  }
+
   // ---- mesh ---------------------------------------------------------------------------------------
 
-  write(m: MeshWriter, from: number, to: number): void {
+  /** `exposed` keeps only the rooms that can be seen from outside through the damage. */
+  write(m: MeshWriter, from: number, to: number, exposed = false): void {
     const { b, layer } = this;
     m.slot = b.slot; m.flags = 0;
     for (let y = Math.max(0, from); y <= Math.min(b.floors - 1, to); y++) {
-      const f = this.floor(y);
+      const seen = Array.from({ length: layer }, (_, c) => !exposed || this.exposed(c, y));
+      if (!seen.includes(true)) continue;
+      const f = this.floor(y), moves = this.scatter(f, y);
       for (const p of f.pieces) {
+        if (!seen[p.cell]) continue;
         m.lamp = this.centre(p.cell);
+        m.flags = this.wrecked(p.cell, y) ? 8 : 0;
+        m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
         if (p.mat === In.Soft) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
         else m.box(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat, p.y0 > b.y + y * FLOOR + 0.3);
       }
+      m.move = null; m.flags = 0;
+      for (let c = 0; c < layer; c++) if (seen[c] && this.wrecked(c, y)) this.litter(m, f, c, y);
+      for (const t of f.tears) if (seen[t.cell]) this.tear(m, t, y);
       m.lamp = null;
       const lo = b.y + y * FLOOR, hi = lo + FLOOR;
       for (const { cell, side, type } of f.panes) {
+        if (!seen[cell]) continue;
         const state = (b.glass[y * layer + cell] >> (side * 2)) & 3;
         if (!state) continue;
         const [cx, cz] = this.centre(cell), [dx, dz] = DIR[side], x = cell % this.nx, z = Math.floor(cell / this.nx);

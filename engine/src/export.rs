@@ -231,6 +231,10 @@ impl World {
             for k in (0..total).step_by(4) {
                 out.push(b.damage.as_ref().map_or(0, |d| (k..total.min(k + 4)).fold(0, |w, j| w | (d.glass[j] as u32) << ((j - k) * 8))));
             }
+            let scar = self.scars.get(&slot);
+            for k in (0..total).step_by(4) {
+                out.push(scar.map_or(0, |s| (k..total.min(k + 4)).fold(0, |w, j| w | (s[j] as u32) << ((j - k) * 8))));
+            }
         }
     }
 

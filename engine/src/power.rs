@@ -131,7 +131,10 @@ impl World {
         }
         let def = self.def(b).clone();
         let staff = ((b.on_duty as f32 * 3.0 + 1.0) / def.jobs.max(1) as f32 * 1.5).clamp(0.35, 1.0);
-        let whole = b.integrity();
+        // Machines stop where the walls are torn open, even while the frame stands.
+        let torn = self.scars.get(&(i as u32)).map_or(0, |s| s.iter().filter(|&&s| s > 3).count());
+        let modules = b.damage.as_ref().map_or(1, |d| d.whole / 255).max(1);
+        let whole = (b.integrity() - torn as f32 / modules as f32 * 0.6).max(0.0);
         let k = b.city.wrapping_sub(1) as usize;
         let load = self.cities.get(k).map_or(1.0, |c| (c.stats.demand * 1.15 / def.supply.max(1.0)).clamp(0.15, 1.0));
         if def.role == Role::ThermalPower {

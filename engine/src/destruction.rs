@@ -185,6 +185,8 @@ impl World {
         }
         self.open_damage(i);
         let mut d = self.buildings[i].damage.take().expect("opened");
+        let seed = self.buildings[i].seed;
+        let mut scar = self.scars.remove(&(i as u32)).unwrap_or_else(|| vec![0; d.hp.len()]);
         let (mut lost, mut touched) = (0u32, false);
         for fy in 0..g.floors {
             for fz in 0..g.nz {
@@ -199,8 +201,36 @@ impl World {
                     if dist < radius {
                         let f = 1.0 - dist / radius;
                         let loss = power * f * f.sqrt() / def.strength;
-                        let hp = d.hp[k] as f32 - loss;
                         touched = true;
+                        scar[k] = scar[k].max(scar[k] & !3 | if loss > 90.0 { 3 } else if loss > 35.0 { 2 } else { (loss > 8.0) as u8 });
+                        // A hit tears the outer walls open, sometimes the partitions behind them, rarely the floor.
+                        let mut torn = 0;
+                        for (side, n) in [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].into_iter().enumerate() {
+                            let (ox, oz) = (fx as i32 + n.0 as i32, fz as i32 + n.1 as i32);
+                            let inner = ox >= 0 && oz >= 0 && ox < g.nx as i32 && oz < g.nz as i32
+                                && shape(def.style, seed, g.nx, g.nz, g.floors, ox as usize, fy, oz as usize);
+                            let facing = -(v[0] * n.0 + v[2] * n.1) / dist.max(0.1);
+                            let limit = if facing > -0.1 { 115.0 } else { 290.0 };
+                            if !inner && scar[k] & 4 << side == 0 && loss * self.rng.range(0.75, 1.25) > limit {
+                                scar[k] |= 4 << side;
+                                torn += 1;
+                            }
+                        }
+                        if scar[k] & 64 == 0 && loss > 165.0 && self.rng.chance(0.45) {
+                            scar[k] |= 64;
+                            torn += 1;
+                        }
+                        if fy > 0 && scar[k] & 128 == 0 && loss > 215.0 && self.rng.chance(0.25) {
+                            scar[k] |= 128;
+                            torn += 1;
+                        }
+                        lost += torn;
+                        // The frame of the building is stronger than its walls and gives way only after a very heavy hit or several.
+                        let hp = if loss > 400.0 { 0.0 } else { d.hp[k] as f32 - loss * 0.5 };
+                        if torn > 0 {
+                            let inv = (5.0 * f + 2.0) / dist.max(0.5);
+                            self.throw_module(c, [v[0] * inv, v[1] * inv + 1.5, v[2] * inv], def.style, &g);
+                        }
                         if hp <= 0.0 {
                             d.hp[k] = 0;
                             lost += 1;
@@ -215,6 +245,9 @@ impl World {
             }
         }
         self.buildings[i].damage = Some(d);
+        if scar.iter().any(|&s| s != 0) {
+            self.scars.insert(i as u32, scar);
+        }
         if touched {
             self.changed.insert(i as u32);
         }
@@ -259,6 +292,7 @@ impl World {
         let b = &self.buildings[i];
         let (g, y, seed) = (b.grid(), b.y, b.seed);
         let mut hits = vec![];
+        let mut mess = vec![];
         for k in 0..g.nx * g.nz * g.floors {
             let (fx, fy, fz) = (k % g.nx, k / (g.nx * g.nz), k / g.nx % g.nz);
             let c = g.center(fx, fy, fz, y);
@@ -268,6 +302,7 @@ impl World {
                 continue;
             }
             let left = 1.0 - dist / w.reach;
+            let mut level = if left > 0.6 { 2 } else { (left > 0.38) as u8 };
             for (side, n) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].into_iter().enumerate() {
                 let (ox, oz) = (fx as i32 + n.0 as i32, fz as i32 + n.1 as i32);
                 let inner = ox >= 0 && oz >= 0 && ox < g.nx as i32 && oz < g.nz as i32
@@ -278,14 +313,25 @@ impl World {
                 // Walls turned away from the blast lie in its shadow.
                 let facing = (v[0] * n.0 + v[2] * n.1) / dist.max(0.1);
                 let load = left * (0.7 + 0.5 * facing) + self.rng.range(-0.12, 0.12);
-                let state = if load > 0.42 { pane::BROKEN } else if load > 0.16 { pane::CRACKED } else { continue };
+                let state = if load > 0.34 { pane::BROKEN } else if load > 0.16 { pane::CRACKED } else { continue };
                 hits.push((k, side * 2, state));
+                level = level.max(if load > 0.62 { 3 } else if load > 0.34 { 2 } else { (load > 0.25) as u8 });
+            }
+            if level > 0 {
+                mess.push((k, level));
             }
         }
-        if hits.is_empty() {
+        if hits.is_empty() && mess.is_empty() {
             return;
         }
         self.open_damage(i);
+        if !mess.is_empty() {
+            let scar = self.scars.entry(i as u32).or_insert_with(|| vec![0; g.nx * g.nz * g.floors]);
+            for (k, level) in mess {
+                scar[k] = scar[k] & !3 | (scar[k] & 3).max(level);
+            }
+            self.changed.insert(i as u32);
+        }
         let d = self.buildings[i].damage.as_mut().expect("opened");
         let (mut broken, mut any) = (0u32, false);
         for (k, shift, state) in hits {
@@ -412,13 +458,12 @@ impl World {
     }
 
     fn throw_module(&mut self, at: [f32; 3], vel: [f32; 3], style: u8, g: &Grid) {
-        for piece in 0..3 {
+        for piece in 0..4 {
             if self.debris.len() >= MAX_DEBRIS {
                 return;
             }
             let r = &mut self.rng;
-            let big = piece == 0;
-            let k = if big { 0.7 } else { 0.35 };
+            let k = if piece == 0 { 1.0 } else { 0.4 };
             let jitter = [r.range(-1.2, 1.2), r.range(-0.8, 0.8), r.range(-1.2, 1.2)];
             let d = Debris {
                 pos: [at[0] + jitter[0], at[1] + jitter[1], at[2] + jitter[2]],
@@ -426,7 +471,7 @@ impl World {
                 yaw: r.range(0.0, 6.28),
                 pitch: r.range(-0.4, 0.4),
                 spin: [r.range(-3.0, 3.0), r.range(-3.0, 3.0)],
-                size: [g.sx * k * r.range(0.6, 1.0), if big { 0.4 } else { r.range(0.3, 0.9) }, g.sz * k * r.range(0.5, 1.0)],
+                size: [(g.sx * 0.28).min(1.4) * k * r.range(0.5, 1.0), k * r.range(0.14, 0.4), (g.sz * 0.28).min(1.4) * k * r.range(0.4, 1.0)],
                 style,
                 until: self.tick + 300 + r.below(300) as u32,
                 rest: false,
@@ -624,6 +669,16 @@ impl World {
                 if fixed == 3 {
                     break;
                 }
+            }
+        }
+        // Then the holes are bricked up and the rooms put in order.
+        if let Some(scar) = self.scars.get_mut(&(i as u32)) {
+            for s in scar.iter_mut().filter(|s| **s != 0).take(3 - fixed) {
+                *s = 0;
+                fixed += 1;
+            }
+            if scar.iter().all(|&s| s == 0) {
+                self.scars.remove(&(i as u32));
             }
         }
         self.changed.insert(i as u32);

@@ -120,7 +120,7 @@ void main(){
     alb=mix(alb,vec3(.30,.20,.16)*(.85+.3*h21(id)),step(.24,edge)*step(edge,.74)*.75);}
    alb*=.88+.22*ns(w*.7);
   }
-  if(u_night>.02)for(int k=0;k<5;k++){vec2 l;ivec2 o=k==0?ivec2(0):k==1?ivec2(1,0):k==2?ivec2(-1,0):k==3?ivec2(0,1):ivec2(0,-1);
+  if(u_night>.02&&dist<700.)for(int k=0;k<5;k++){vec2 l;ivec2 o=k==0?ivec2(0):k==1?ivec2(1,0):k==2?ivec2(-1,0):k==3?ivec2(0,1):ivec2(0,-1);
    if(lampAt(c+o,l)){l-=w;glow+=alb*vec3(1.,.74,.42)*2.3*u_night/(1.+dot(l,l)*.07)*smoothstep(15.,9.,length(l));}}
  }else if((f&64u)!=0u&&k!=10u&&k!=8u){vec2 q=abs(w-(vec2(c)+.5)*${CELL}.);alb=mix(alb,vec3(.33,.32,.29)*(.9+.2*ns(w*3.)),.18);}
  if(d.a>8u){float r=float(d.a)/255.;alb=mix(alb,vec3(.30,.33,.10),r*.6);glow+=vec3(.05,.16,.02)*r*u_night;}
@@ -210,7 +210,8 @@ void main(){
   vec3 to=vec3(v_uv.x,1.7,v_uv.y);float reach=dot(v_uv,v_uv);
   vec3 l=mix(u_groundCol,u_skyCol,.55)*(.42+.12*n.x+.08*n.z);
   float day=1.-u_night;
-  if(power)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
+  if((v_dmg&8)!=0)l+=(u_skyCol*.55+u_sunCol*.16)*(.7+.3*n.y);
+  else if(power)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
   for(int k=0;k<6;k++){vec3 w=u_flash[k].xyz-v_p;float r=u_flash[k].w;if(r>0.)l+=vec3(1.,.55,.22)*r*r*.5/(dot(w,w)+r*2.);}
   vec3 c=alb*l;if(power&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(power&&v_mat==17)c=alb*1.7;
   o=vec4(finish(c,v_p),1.);return;}
@@ -220,8 +221,9 @@ void main(){
   vec2 aa=min(fwidth(v_uv)*.7,vec2(.12));
   vec2 m=smoothstep(lo-aa,lo+aa,f)*(1.-smoothstep(hi-aa,hi+aa,f));float win=m.x*m.y;
   // The real rooms are behind this glass: leave only the opening.
+  if(pane==2&&(v_info>>12&7u)==7u&&win>.5)discard;
   if(opened&&win>.5){ivec4 fl4=ivec4(int(id.y))-u_from;bvec4 me=equal(ivec4(int(v_slot)),u_open);for(int k=0;k<4;k++)if(me[k]&&fl4[k]>=0&&fl4[k]<=2)discard;}
-  if(v_mat==0)alb=facade(alb,q,v_uv.y*3.);else alb*=.93+.1*ns(q*.8);
+  if(v_mat==0&&dist<420.)alb=facade(alb,q,v_uv.y*3.);else alb*=.93+.1*ns(q*.8);
   float cells=float((v_info>>8)&15u),wide=cells>0.?6.-5./cells:5.;vec2 size=vec2(wide,3.);
   if(v_mat==0&&dist<200.){vec2 fr=smoothstep(lo-.1/size,lo-.08/size,f)*(1.-smoothstep(hi+.08/size,hi+.1/size,f));alb=mix(alb,vec3(.70,.69,.66),fr.x*fr.y*.85);
    float sill=step(lo.x-.16/wide,f.x)*step(f.x,hi.x+.16/wide)*step(lo.y-.06,f.y)*step(f.y,lo.y-.005);alb=mix(alb,vec3(.5)*(f.y<lo.y-.045?.55:1.),sill);}

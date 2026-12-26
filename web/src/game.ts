@@ -198,8 +198,8 @@ const speed = (v: number): void => { engine.speed = v; for (const b of all('[dat
 
 async function news(e: GameEvent): Promise<void> {
   const name = async (what: Subject, id: number): Promise<string> => (await engine.describe(what, id))?.name ?? '';
-  if (e.kind === EventKind.WarDeclared) say(`Война: ${await name(Subject.Country, e.x)} и ${await name(Subject.Country, e.y)}`);
-  else if (e.kind === EventKind.Peace) say(`Мир: ${await name(Subject.Country, e.x)} и ${await name(Subject.Country, e.y)}`);
+  if (e.kind === EventKind.WarDeclared) say(`Война: ${await name(Subject.Country, e.a)} и ${await name(Subject.Country, e.b)}`);
+  else if (e.kind === EventKind.Peace) say(`Мир: ${await name(Subject.Country, e.a)} и ${await name(Subject.Country, e.b)}`);
   else if (e.kind === EventKind.CityCaptured) say(`Захвачен город ${await name(Subject.City, e.a)}`);
   else if (e.kind === EventKind.CityFounded) say(`Основан город ${await name(Subject.City, e.a)}`);
   else if (e.kind === EventKind.Meltdown) say('Авария на АЭС: реактор расплавился');

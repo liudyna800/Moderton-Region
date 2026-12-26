@@ -21,7 +21,7 @@ export interface Building {
   open?: boolean;
 }
 
-export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow, Render = 19, Paving }
+export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow, Render = 19, Paving, Fracture }
 
 const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
 const HOUSE = [0xe8d8bd, 0xd9b99b, 0xc9d6d2, 0xe6e2da, 0xd6c3a5, 0xb9c4b2, 0xdcb7a6, 0xc4cbd6].map(rgb);
@@ -108,7 +108,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               // Broken masonry instead of a flat cut; the paint of the room shows on its inner side.
               const x = alongX ? k : line, z = alongX ? line : k, w = alongX ? sx : sz, [px, pz] = inside.centre(z * nx + x), o = (alongX ? sz : sx) / 2, lamp: [number, number] = [px, pz];
               tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
-                { color: wall, mat: b.style === 5 ? Mat.Concrete : Mat.Render, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: wall, mat: Mat.Interior, iron: rgb(0x3a3d42), ironMat: Mat.Concrete });
+                { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal });
             } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
               m.flags = v & 15; m.info = v >>> 8;

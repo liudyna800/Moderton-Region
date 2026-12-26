@@ -890,7 +890,14 @@ export class Interior {
         m.flags = this.wrecked(p.cell, y) ? 8 : 0;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
         if (p.mat === In.Soft) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
-        else m.box(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat, p.y0 > b.y + y * FLOOR + 0.3);
+        else if (!p.item && !m.move && m.flags === 8) {
+          // Hide white plaster end caps behind the torn outer skin.
+          const [cx, cz] = m.lamp;
+          const inset = (side: number) => this.breached(p.cell, y, side) ? .09 : -.01;
+          const x0 = Math.max(p.x0, cx - this.sx / 2 + inset(3)), x1 = Math.min(p.x1, cx + this.sx / 2 - inset(1));
+          const z0 = Math.max(p.z0, cz - this.sz / 2 + inset(0)), z1 = Math.min(p.z1, cz + this.sz / 2 - inset(2));
+          if (x1 > x0 && z1 > z0) m.box(x0, p.y0, z0, x1, p.y1, z1, p.color, p.mat, p.y0 > b.y + y * FLOOR + .3);
+        } else m.box(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat, p.y0 > b.y + y * FLOOR + 0.3);
       }
       m.move = null; m.flags = 0;
       for (let c = 0; c < layer; c++) if (seen[c] && this.wrecked(c, y)) this.litter(m, f, c, y);

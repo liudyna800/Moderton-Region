@@ -267,7 +267,13 @@ void main(){
   if(wear>0){float s=ns(q*.9+float(v_slot))*.6+ns(q*2.7)*.4;float w=smoothstep(1.-float(wear)*.24,1.02-float(wear)*.2,s+.25);base*=mix(1.,.28,w);}
   base=mix(base,glass,win);
   o=vec4(finish(base+glow,v_p),1.);return;}
- if(v_mat==19)alb=facade(alb,q,v_uv.y);
+ if(v_mat==21){
+  float grit=ns(q*12.), soot=ns(q*2.7);
+  float rim=v_uv.y+.32*(soot-.5)+.18*(grit-.5);
+  alb=facade(alb,q,1.5)*mix(1.,.24+.32*soot,smoothstep(.28,1.,rim));
+  alb=mix(alb,vec3(.12,.095,.075)*(.5+grit),smoothstep(.88,.99,rim));
+ }
+ else if(v_mat==19)alb=facade(alb,q,v_uv.y);
  else if(v_mat==20){float px=fwidth(q.x)+fwidth(q.y);vec2 t=fract(q/.4);alb*=(.86+.24*h21(floor(q/.4)))*mix(1.,mix(.6,1.,smoothstep(0.,.04,min(min(t.x,1.-t.x),min(t.y,1.-t.y)))),1.-smoothstep(.05,.25,px));}
  else if(v_mat==1)alb=mix(vec3(.20,.20,.205),alb*.5,.3)*(.8+.4*ns(q*.9));
  else if(v_mat==2){float r=fract(v_uv.y*2.6);alb*=.72+.28*smoothstep(0.,.35,r)+.16*(h21(floor(vec2(v_uv.x*2.2,v_uv.y*2.6)))-.5);}

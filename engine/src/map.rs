@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Cell edge in metres. All world coordinates are metres, x to the east, z to the south, y up.
-pub const CELL: f32 = 8.0;
+pub const CELL: f32 = 12.0;
 /// Edge of a streamed terrain/building chunk in cells.
 pub const CHUNK: usize = 32;
 pub const DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];

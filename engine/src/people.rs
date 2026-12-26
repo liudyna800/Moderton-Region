@@ -256,9 +256,9 @@ impl World {
     fn look(&self, i: usize) -> Look {
         let c = &self.people[i];
         match c.ride {
-            Ride::Car => Look { offset: 1.25, speed: CAR },
-            Ride::Tank => Look { offset: 1.25, speed: 0.8 },
-            Ride::Foot => Look { offset: 2.8 + (c.seed % 8) as f32 * 0.11, speed: WALK * (0.85 + (c.seed >> 4 & 7) as f32 * 0.045) },
+            Ride::Car => Look { offset: 1.8, speed: CAR },
+            Ride::Tank => Look { offset: 1.8, speed: 0.8 },
+            Ride::Foot => Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * (0.85 + (c.seed >> 4 & 7) as f32 * 0.045) },
         }
     }
 
@@ -299,7 +299,7 @@ impl World {
         let owner = self.lanes[key as usize - 1];
         if owner != 0 && owner != i as u32 + 1 {
             let o = &self.people[owner as usize - 1];
-            if o.alive && o.lane == key && self.people[i].waited < 50 {
+            if o.alive && o.lane == key && self.people[i].waited < 90 {
                 self.people[i].waited += 1;
                 return false;
             }

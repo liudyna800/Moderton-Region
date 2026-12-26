@@ -7,8 +7,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
 /// Street grid pitch in cells.
-const PX: i32 = 7;
-const PZ: i32 = 5;
+const PX: i32 = 8;
+const PZ: i32 = 8;
 
 impl World {
     pub fn add_country(&mut self) -> Option<u16> {
@@ -85,6 +85,11 @@ impl World {
                     } else if self.map.is_water(i) || self.map.kind[i] == terrain::HILL {
                         self.map.kind[i] = terrain::GRASS;
                     }
+                    // Lots that stay free become yards with trees.
+                    if !edge && self.map.building[i] == 0 && self.map.kind[i] != terrain::SAND {
+                        let tree = hash(i as u32 ^ self.cities[k].seed) % 3 == 0;
+                        self.map.kind[i] = if tree { terrain::FOREST } else { terrain::GRASS };
+                    }
                     self.map.touch(i);
                 }
             }
@@ -118,6 +123,17 @@ impl World {
         }
     }
 
+    /// Buildings keep a free cell around them; only small houses and shops may stand in a row.
+    fn airy(&self, x: i32, z: i32, w: i32, d: i32) -> bool {
+        let clear = |cx: i32, cz: i32| {
+            self.map.idx(cx, cz).is_none_or(|i| match self.map.building[i] {
+                0 => true,
+                slot => w * d == 1 && self.buildings[slot as usize - 1].w * self.buildings[slot as usize - 1].d == 1,
+            })
+        };
+        (x..x + w).all(|cx| clear(cx, z - 1) && clear(cx, z + d)) && (z..z + d).all(|cz| clear(x - 1, cz) && clear(x + w, cz))
+    }
+
     /// Finds a lot; heavy industry prefers the outskirts, everything else the centre.
     fn find_lot(&self, k: usize, kind: u8) -> Option<(i32, i32)> {
         let c = &self.cities[k];
@@ -135,7 +151,7 @@ impl World {
             let (x0, z0) = (c.cx + b.0 as i32 * PX + 1, c.cz + b.1 as i32 * PZ + 1);
             for z in [z0, z0 + PZ - 1 - d] {
                 for x in x0..=x0 + PX - 1 - w {
-                    if self.fits(x, z, w, d).is_some() {
+                    if self.fits(x, z, w, d).is_some() && self.airy(x, z, w, d) {
                         return Some((x, z));
                     }
                 }
@@ -143,7 +159,7 @@ impl World {
             if w == 1 && d == 1 {
                 for z in z0 + 1..z0 + PZ - 2 {
                     for x in [x0, x0 + PX - 2] {
-                        if self.fits(x, z, w, d).is_some() {
+                        if self.fits(x, z, w, d).is_some() && self.airy(x, z, w, d) {
                             return Some((x, z));
                         }
                     }
@@ -638,7 +654,7 @@ impl World {
         let mut made = 0;
         for _ in 0..cities {
             for c in first..last {
-                if let Some((x, z)) = self.city_site(30) {
+                if let Some((x, z)) = [48, 40, 30].into_iter().find_map(|gap| self.city_site(gap)) {
                     made += self.found_city(c as u16, x, z, people).is_some() as u32;
                 }
             }

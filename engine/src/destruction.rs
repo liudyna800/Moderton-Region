@@ -6,7 +6,7 @@ use crate::world::World;
 use std::collections::BTreeSet;
 
 /// Gap between the wall and the edge of the lot, metres.
-pub const INSET: f32 = 0.9;
+pub const INSET: f32 = 2.5;
 pub const FLOOR: f32 = 3.0;
 const MAX_DEBRIS: usize = 1500;
 /// How many modules a floor can overhang without a wall below.

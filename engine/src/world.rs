@@ -432,12 +432,12 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = b"MDRE\x02".to_vec();
+        let mut out = b"MDRE\x03".to_vec();
         out.extend(postcard::to_allocvec(self).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
-        let body = bytes.strip_prefix(b"MDRE\x02").ok_or("not a Moderton Region save or unsupported version")?;
+        let body = bytes.strip_prefix(b"MDRE\x03").ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();

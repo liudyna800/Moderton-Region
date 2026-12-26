@@ -290,7 +290,7 @@ fn blast_wave_arrives_late_and_crews_board_then_glaze() {
         w.buildings.iter().filter(|b| b.alive).filter_map(|b| b.damage.as_ref()).flat_map(|d| d.glass.iter()).map(|g| (0..4).filter(|s| g >> (s * 2) & 3 == state).count()).sum()
     };
     let b = w.buildings.iter().find(|b| b.alive && b.kind == APARTMENT && b.progress >= 1.0).unwrap();
-    let (x, y, z) = (b.x as f32 * 8.0 + 8.0, b.y, b.z as f32 * 8.0 + 8.0);
+    let (x, y, z) = (b.x as f32 * 12.0 + 12.0, b.y, b.z as f32 * 12.0 + 12.0);
     w.explode(x, y + 45.0, z, 20.0, 500.0);
     assert_eq!(count(&w, 2), 0, "the wave needs time");
     run(&mut w, 1);

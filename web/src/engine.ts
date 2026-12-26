@@ -1,5 +1,5 @@
 import { Camera, type CameraMode } from './camera';
-import { Interior } from './interior';
+import { INSET, Interior } from './interior';
 import { Controls } from './controls';
 import { clamp, lerp, norm, type Vec3 } from './math';
 import { CELL, FRAME_MS, HEADER, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
@@ -186,8 +186,8 @@ export class ModertonEngine {
     if (!((r.cells[cz * r.size + cx] >> 14) & 1)) return false;
     for (const c of r.buildings.values()) {
       if (cx < c.x || cz < c.z || cx >= c.x + c.w || cz >= c.z + c.d) continue;
-      const nx = c.w * 2, nz = c.d * 2, sx = (c.w * CELL - 1.8) / nx, sz = (c.d * CELL - 1.8) / nz;
-      const mx = Math.floor((x - c.x * CELL - 0.9) / sx), mz = Math.floor((z - c.z * CELL - 0.9) / sz), my = Math.floor((y - c.y) / 3);
+      const nx = c.w * 2, nz = c.d * 2, sx = (c.w * CELL - 2 * INSET) / nx, sz = (c.d * CELL - 2 * INSET) / nz;
+      const mx = Math.floor((x - c.x * CELL - INSET) / sx), mz = Math.floor((z - c.z * CELL - INSET) / sz), my = Math.floor((y - c.y) / 3);
       if (mx < 0 || mz < 0 || mx >= nx || mz >= nz || my < 0 || my >= c.floors) return false;
       return (c.modules[(my * nz + mz) * nx + mx] & 1) === 1;
     }

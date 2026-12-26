@@ -1,0 +1,133 @@
+import type { ModertonEngine } from './engine';
+import { clamp } from './math';
+import { CELL } from './protocol';
+
+/** Mouse, keyboard and touch for all four cameras. */
+export class Controls {
+  /** Called for a click or tap that was not a drag, with canvas coordinates 0..1. */
+  onTap: (u: number, v: number) => void = () => {};
+  private readonly keys = new Set<string>();
+  private readonly pointers = new Map<number, { x: number; y: number; button: number }>();
+  private moved = 0;
+  private pinch = 0;
+  private yawTarget: number | null = null;
+  /** On-screen stick, -1..1. */
+  readonly stick = { x: 0, y: 0 };
+
+  constructor(private readonly engine: ModertonEngine) {
+    const c = engine.canvas;
+    c.style.touchAction = 'none';
+    c.addEventListener('contextmenu', (e) => e.preventDefault());
+    c.addEventListener('pointerdown', (e) => {
+      engine.sound.unlock();
+      c.setPointerCapture(e.pointerId);
+      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
+      this.moved = this.pointers.size > 1 ? 99 : 0;
+      this.pinch = 0;
+      if (engine.camera.mode === 'person' && engine.controlling && e.pointerType === 'mouse') void Promise.resolve(c.requestPointerLock()).catch(() => {});
+    });
+    const up = (e: PointerEvent): void => {
+      const p = this.pointers.get(e.pointerId);
+      this.pointers.delete(e.pointerId);
+      this.pinch = 0;
+      if (p && e.type === 'pointerup' && this.moved < 6 && p.button === 0) {
+        const r = c.getBoundingClientRect();
+        this.onTap((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+      }
+    };
+    c.addEventListener('pointerup', up);
+    c.addEventListener('pointercancel', up);
+    c.addEventListener('pointermove', (e) => this.drag(e));
+    c.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const r = c.getBoundingClientRect();
+      this.zoom(Math.exp(clamp(e.deltaY, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+    }, { passive: false });
+    addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLInputElement) return;
+      this.keys.add(e.code);
+      if (engine.camera.mode === 'iso' && !e.repeat && (e.code === 'KeyQ' || e.code === 'KeyE')) this.yawTarget = (this.yawTarget ?? engine.camera.yaw) + (e.code === 'KeyQ' ? 1 : -1) * Math.PI / 4;
+    });
+    addEventListener('keyup', (e) => this.keys.delete(e.code));
+    addEventListener('blur', () => this.keys.clear());
+  }
+
+  held(code: string): boolean { return this.keys.has(code); }
+  /** Strafe and forward, -1..1. */
+  move(): [number, number] {
+    const k = (a: string, b: string): number => +(this.held(a) || this.held(b));
+    return [k('KeyD', 'ArrowRight') - k('KeyA', 'ArrowLeft') + this.stick.x, k('KeyW', 'ArrowUp') - k('KeyS', 'ArrowDown') - this.stick.y];
+  }
+
+  private zoom(f: number, u: number, v: number): void {
+    const { camera: c } = this.engine;
+    if (c.mode === 'person') return;
+    if (c.mode === 'free') { const s = (1 - f) * 260; c.eye = [c.eye[0] + c.dir[0] * s, c.eye[1] + c.dir[1] * s, c.eye[2] + c.dir[2] * s]; return; }
+    const before = this.engine.pick(u, v);
+    c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 60 : 45, c.mode === 'pixel' ? Math.max(1200, this.engine.renderer.size * CELL * 1.1) : 1500);
+    c.update(this.engine.renderer.ground);
+    const after = this.engine.pick(u, v);
+    // Zoom towards the pointer.
+    if (before && after) { c.x += before.x - after.x; c.z += before.z - after.z; }
+  }
+
+  private drag(e: PointerEvent): void {
+    const { camera: c, canvas } = this.engine;
+    const look = (dx: number, dy: number): void => {
+      c.lookYaw -= dx * 0.0032;
+      c.lookPitch = clamp(c.lookPitch - dy * 0.0032, -1.5, 1.5);
+    };
+    if (document.pointerLockElement === canvas) return look(e.movementX, e.movementY);
+    const p = this.pointers.get(e.pointerId);
+    if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    p.x = e.clientX; p.y = e.clientY;
+    this.moved += Math.abs(dx) + Math.abs(dy);
+    if (this.pointers.size === 2) {
+      const [a, b] = [...this.pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y), r = canvas.getBoundingClientRect();
+      if (this.pinch) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
+      this.pinch = d;
+      this.pan(dx / 2, dy / 2);
+      return;
+    }
+    if (c.mode === 'person' || c.mode === 'free') return look(dx, dy);
+    if (p.button === 2 && c.mode === 'iso') {
+      this.yawTarget = null;
+      c.yaw -= dx * 0.005;
+      c.pitch = clamp(c.pitch + dy * 0.004, 0.35, 1.45);
+      return;
+    }
+    this.pan(dx, dy);
+  }
+
+  private pan(dx: number, dy: number): void {
+    const { camera: c, canvas, renderer } = this.engine;
+    if (c.mode === 'pixel') {
+      const s = renderer.pixelScale(c) / (c.height / canvas.clientHeight);
+      c.x -= dx / s; c.z -= dy / s;
+    } else if (c.mode === 'iso') {
+      const s = (2 * c.zoom * Math.tan(c.fov / 2)) / canvas.clientHeight, y = (dy * s) / Math.sin(c.pitch);
+      c.x -= Math.cos(c.yaw) * dx * s + Math.sin(c.yaw) * y;
+      c.z -= -Math.sin(c.yaw) * dx * s + Math.cos(c.yaw) * y;
+    }
+  }
+
+  update(dt: number): void {
+    const { camera: c, renderer } = this.engine;
+    const [mx, mz] = this.move();
+    if (c.mode === 'pixel') { c.x += mx * c.zoom * 0.8 * dt; c.z -= mz * c.zoom * 0.8 * dt; }
+    else if (c.mode === 'iso') {
+      const s = c.zoom * 0.8 * dt;
+      c.x += (Math.cos(c.yaw) * mx - Math.sin(c.yaw) * mz) * s;
+      c.z += (-Math.sin(c.yaw) * mx - Math.cos(c.yaw) * mz) * s;
+      if (this.yawTarget !== null) { c.yaw += (this.yawTarget - c.yaw) * (1 - Math.exp(-dt * 9)); if (Math.abs(this.yawTarget - c.yaw) < 0.002) this.yawTarget = null; }
+    } else if (c.mode === 'free') {
+      const s = (this.held('ShiftLeft') ? 160 : 45) * dt, up = +this.held('KeyE') - +this.held('KeyQ');
+      c.eye = [c.eye[0] + (c.dir[0] * mz + c.right[0] * mx) * s, c.eye[1] + (c.dir[1] * mz + up) * s, c.eye[2] + (c.dir[2] * mz + c.right[2] * mx) * s];
+      c.eye[1] = Math.max(c.eye[1], Math.max(0, renderer.ground(c.eye[0], c.eye[2])) + 1.2);
+    }
+    const limit = renderer.size * CELL;
+    if (limit && c.mode !== 'person' && c.mode !== 'free') { c.x = clamp(c.x, 0, limit); c.z = clamp(c.z, 0, limit); }
+  }
+}

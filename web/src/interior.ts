@@ -1,0 +1,750 @@
+import type { Building } from './buildings';
+import type { MeshWriter } from './mesh';
+import { clamp, hash, rand } from './math';
+import { CELL } from './protocol';
+
+/*
+ * Interiors are a pure function of the building: kind, seed and planned modules. Nothing is stored,
+ * so every building of any size can be entered and always looks the same.
+ */
+
+export const INSET = 0.9;
+export const FLOOR = 3;
+const DIR = [[0, -1], [1, 0], [0, 1], [-1, 0]] as const;
+const WALL = 0.07, OUTER = 0.18, DOOR = 0.52, DOOR_H = 2.15, FRONT_DOOR = 0.68, LANDING = 1.15, FIRST_STEP = 0.25, RADIUS = 0.26;
+const STEP_UP = 0.62;
+
+export const enum In { Plain = 12, Planks, Tiles, Pane, Screen, Lamp, Soft }
+
+export type RoomKind =
+  | 'corridor' | 'stairs' | 'hall' | 'living' | 'kitchen' | 'bedroom' | 'bath' | 'office' | 'meeting' | 'boss' | 'reception' | 'ward' | 'surgery'
+  | 'class' | 'canteen' | 'shop' | 'dining' | 'storage' | 'machines' | 'control' | 'cell' | 'bunks' | 'armory' | 'garage' | 'council' | 'barn';
+
+/** What an occupant does at a spot. */
+export type Use = 'sleep' | 'sit' | 'work' | 'study' | 'eat' | 'stand' | 'browse';
+export interface Spot { use: Use; x: number; y: number; z: number; heading: number; seated: boolean; floor: number; cell: number }
+export interface Solid { x0: number; z0: number; x1: number; z1: number }
+interface Room { kind: RoomKind; unit: number; cells: number[] }
+interface Piece { x0: number; y0: number; z0: number; x1: number; y1: number; z1: number; color: number; mat: number; cell: number; /** Zero for the building itself. */ item: number }
+interface Pane { cell: number; side: number; type: number }
+export interface Floor { room: Int16Array; rooms: Room[]; doors: Uint8Array; solids: Solid[]; pieces: Piece[]; panes: Pane[]; spots: Spot[] }
+
+const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
+const C = {
+  white: rgb(0xe8e6e0), wood: rgb(0x8a5f3c), dark: rgb(0x4a3426), pine: rgb(0xb98a5a), steel: rgb(0x9aa2a8), black: rgb(0x23262a), green: rgb(0x4f7a45), pot: rgb(0x9c5a3c),
+  red: rgb(0xa83a32), blue: rgb(0x3f6a94), sheet: rgb(0xdfe6ea), screen: rgb(0x7fb4d8), lamp: rgb(0xfff2d8), board: rgb(0x2f4a3c), gold: rgb(0xc9a14e), concrete: rgb(0x9a9890),
+  yellow: rgb(0xd0a437), olive: rgb(0x5d6844), beige: rgb(0xcdbb9c), cardboard: rgb(0xa88459), iron: rgb(0x3a3d42),
+};
+const FABRIC = [0x7d4b43, 0x3f5f73, 0x5e6b4c, 0x8a7350, 0x5b4a6b, 0x9a9488].map(rgb);
+const PAPER = [0xd8cbb0, 0xc3cdbf, 0xcfd3d8, 0xdcc6b6, 0xc9c2cf, 0xe0dccf].map(rgb);
+const GOODS = [0xc94f3d, 0xe0b040, 0x4f8f56, 0x3d78a8, 0xe6e2d6, 0xa65f9c, 0xd98236].map(rgb);
+
+/** Rooms of a floor in the order they are handed out; the number is the width in modules. */
+type Program = [RoomKind, number][];
+interface Layout { ground: Program; upper: Program; homes?: boolean }
+const OFFICES: Program = [['office', 2], ['meeting', 1], ['office', 2], ['kitchen', 1], ['office', 2], ['bath', 1]];
+const LAYOUTS: Record<number, Layout> = {
+  0: { ground: [['hall', 1], ['living', 1], ['kitchen', 1], ['living', 1]], upper: [['hall', 1], ['bedroom', 1], ['bath', 1], ['bedroom', 1]] },
+  1: { ground: [], upper: [], homes: true },
+  2: { ground: [], upper: [], homes: true },
+  3: { ground: [['shop', 1], ['shop', 1], ['shop', 1], ['storage', 1]], upper: [['storage', 1]] },
+  4: { ground: [['dining', 1], ['dining', 1], ['kitchen', 1], ['bath', 1]], upper: [['dining', 1], ['dining', 1], ['storage', 1]] },
+  5: { ground: [['reception', 2], ['canteen', 2], ['meeting', 1], ['bath', 1]], upper: OFFICES },
+  6: { ground: [['machines', 3], ['storage', 2], ['control', 1], ['bath', 1]], upper: [['office', 2], ['machines', 2], ['canteen', 2], ['bath', 1]] },
+  7: { ground: [['barn', 1], ['barn', 1], ['barn', 1], ['storage', 1], ['kitchen', 1], ['bath', 1]], upper: [['storage', 1]] },
+  8: { ground: [['hall', 1], ['machines', 1], ['machines', 1], ['control', 1], ['storage', 1], ['bath', 1]], upper: [['hall', 1], ['canteen', 1], ['office', 1], ['bunks', 1], ['bath', 1]] },
+  9: { ground: [['machines', 3], ['control', 2], ['storage', 1], ['bath', 1]], upper: [['machines', 2], ['control', 2], ['canteen', 1], ['bath', 1]] },
+  10: { ground: [['machines', 3], ['storage', 1], ['reception', 1], ['bath', 1]], upper: [['control', 3], ['machines', 2], ['canteen', 1], ['office', 1], ['bath', 1]] },
+  11: { ground: [['reception', 2], ['surgery', 1], ['ward', 2], ['bath', 1]], upper: [['ward', 2], ['surgery', 1], ['ward', 2], ['bath', 1], ['office', 1]] },
+  12: { ground: [['class', 2], ['canteen', 2], ['class', 2], ['bath', 1], ['office', 1]], upper: [['class', 2], ['class', 2], ['bath', 1], ['class', 2], ['meeting', 1]] },
+  13: { ground: [['garage', 1], ['garage', 1], ['garage', 1], ['storage', 1]], upper: [['hall', 1], ['bunks', 1], ['bunks', 1], ['canteen', 1], ['bath', 1]] },
+  14: { ground: [['reception', 1], ['cell', 1], ['cell', 1], ['office', 1], ['armory', 1], ['bath', 1]], upper: [['hall', 1], ['office', 1], ['meeting', 1], ['boss', 1], ['office', 1], ['bath', 1]] },
+  15: { ground: [['reception', 2], ['council', 2], ['office', 2], ['bath', 1]], upper: [['boss', 2], ['office', 2], ['meeting', 2], ['bath', 1]] },
+  16: { ground: [['reception', 2], ['council', 2], ['council', 2], ['bath', 1]], upper: [['boss', 2], ['meeting', 2], ['office', 2], ['kitchen', 1], ['bath', 1]] },
+  17: { ground: [['bunks', 2], ['canteen', 2], ['armory', 1], ['bath', 1]], upper: [['bunks', 2], ['bunks', 2], ['bath', 1], ['office', 1]] },
+  18: { ground: [['control', 1]], upper: [['bunks', 1]] },
+  19: { ground: [['garage', 2], ['armory', 1], ['control', 2], ['bath', 1]], upper: [['control', 1], ['bunks', 2], ['bath', 1]] },
+  20: { ground: [['machines', 2], ['armory', 2], ['control', 1], ['bath', 1]], upper: [['office', 2], ['storage', 2], ['canteen', 1], ['bath', 1]] },
+  22: { ground: [['garage', 1], ['storage', 1], ['office', 1], ['storage', 1]], upper: [['hall', 1], ['office', 1], ['canteen', 1], ['bath', 1]] },
+};
+const FALLBACK: Layout = { ground: OFFICES, upper: OFFICES };
+const TILED = new Set<RoomKind>(['bath', 'kitchen', 'surgery', 'ward', 'corridor', 'shop', 'canteen', 'reception', 'cell']);
+const BARE = new Set<RoomKind>(['machines', 'storage', 'garage', 'armory', 'barn', 'stairs', 'control']);
+
+/** Height a person can stand at, or null where there is nothing under the feet. */
+export type Ground = (x: number, z: number) => number;
+
+export class Interior {
+  readonly nx: number;
+  readonly nz: number;
+  readonly sx: number;
+  readonly sz: number;
+  readonly x0: number;
+  readonly z0: number;
+  readonly layer: number;
+  readonly entry: number;
+  /** Module with the staircase, the module it opens to and that direction; -1 in single storey buildings. */
+  stairs = -1;
+  landing = -1;
+  private stairSide = 0;
+  /** Highest floor the staircase reaches. */
+  top = 0;
+  private corridor = new Set<number>();
+  private lobby = new Set<number>();
+  private alongX = true;
+  private readonly floors: (Floor | undefined)[] = [];
+
+  constructor(readonly b: Building) {
+    this.nx = b.w * 2; this.nz = b.d * 2; this.layer = this.nx * this.nz;
+    this.sx = (b.w * CELL - 2 * INSET) / this.nx; this.sz = (b.d * CELL - 2 * INSET) / this.nz;
+    this.x0 = b.x * CELL + INSET; this.z0 = b.z * CELL + INSET;
+    this.entry = this.layout();
+  }
+
+  static of(b: Building): Interior | null {
+    if (b.progress < 1 || b.floors < 1) return null;
+    let i = cache.get(b);
+    if (!i) cache.set(b, (i = new Interior(b)));
+    return i.entry < 0 ? null : i;
+  }
+
+  planned(c: number, y: number): boolean { return c >= 0 && y >= 0 && y < this.b.floors && (this.b.modules[y * this.layer + c] & 129) !== 0; }
+  present(c: number, y: number): boolean { return c >= 0 && y >= 0 && y < this.b.floors && (this.b.modules[y * this.layer + c] & 1) !== 0; }
+  next(c: number, side: number): number {
+    const x = (c % this.nx) + DIR[side][0], z = Math.floor(c / this.nx) + DIR[side][1];
+    return x < 0 || z < 0 || x >= this.nx || z >= this.nz ? -1 : z * this.nx + x;
+  }
+  centre(c: number): [number, number] { return [this.x0 + ((c % this.nx) + 0.5) * this.sx, this.z0 + (Math.floor(c / this.nx) + 0.5) * this.sz]; }
+  cellAt(x: number, z: number): number {
+    const cx = Math.floor((x - this.x0) / this.sx), cz = Math.floor((z - this.z0) / this.sz);
+    return cx < 0 || cz < 0 || cx >= this.nx || cz >= this.nz ? -1 : cz * this.nx + cx;
+  }
+  /** Middle of the front door. */
+  front(): [number, number] {
+    const [x, z] = this.centre(this.entry), [dx, dz] = DIR[this.b.side];
+    return [x + (dx * this.sx) / 2, z + (dz * this.sz) / 2];
+  }
+
+  // ---- plan ---------------------------------------------------------------------------------------
+
+  private layout(): number {
+    const { nx, nz, b } = this;
+    let ax = nx, az = nz, bx = -1, bz = -1;
+    for (let c = 0; c < this.layer; c++) if (this.planned(c, 0)) {
+      const x = c % nx, z = Math.floor(c / nx);
+      ax = Math.min(ax, x); bx = Math.max(bx, x); az = Math.min(az, z); bz = Math.max(bz, z);
+    }
+    if (bx < 0) return -1;
+    this.alongX = bx - ax >= bz - az;
+    const [lo, hi, from, to] = this.alongX ? [az, bz, ax, bx] : [ax, bx, az, bz];
+    const cell = (i: number, line: number): number => (this.alongX ? line * nx + i : i * nx + line);
+    let line = -1;
+    if (hi - lo >= 2) {
+      let best = -1;
+      for (let l = lo; l <= hi; l++) {
+        let score = -Math.abs(l - (lo + hi + 1) / 2) * 0.1 - (l === lo || l === hi ? 0.5 : 0);
+        for (let i = from; i <= to; i++) if (this.planned(cell(i, l), 0)) score++;
+        if (score > best) { best = score; line = l; }
+      }
+      for (let i = from; i <= to; i++) this.corridor.add(cell(i, line));
+    }
+    // The door is the outermost module nearest to the middle of the front, or the end of the corridor.
+    const acrossX = b.side % 2 === 0, n = acrossX ? nx : nz, depth = acrossX ? nz : nx;
+    const middle = line >= 0 && acrossX !== this.alongX ? line : (acrossX ? ax + bx + 1 : az + bz + 1) / 2;
+    let entry = -1, near = 1e9;
+    for (let j = 0; j < n; j++) for (let k = 0; k < depth; k++) {
+      const d = b.side === 0 || b.side === 3 ? k : depth - 1 - k;
+      const c = acrossX ? d * nx + j : j * nx + d;
+      if (!this.planned(c, 0)) continue;
+      if (Math.abs(j - middle) < near) { near = Math.abs(j - middle); entry = c; }
+      break;
+    }
+    if (line >= 0) for (let c = entry; c >= 0 && !this.corridor.has(c) && this.planned(c, 0); c = this.next(c, (b.side + 2) % 4)) this.lobby.add(c);
+    if (b.floors > 1) this.placeStairs(entry);
+    return entry;
+  }
+
+  private placeStairs(entry: number): void {
+    const [ex, ez] = this.centre(entry);
+    let best = -1;
+    for (let c = 0; c < this.layer; c++) {
+      if (c === entry || this.corridor.has(c) || this.lobby.has(c)) continue;
+      for (let s = 0; s < 4; s++) {
+        const n = this.next(c, s);
+        if (n < 0 || (this.corridor.size && !this.corridor.has(n)) || (!this.corridor.size && n !== entry)) continue;
+        let top = -1;
+        while (this.planned(c, top + 1) && this.planned(n, top + 1)) top++;
+        const [x, z] = this.centre(c);
+        const score = top * 1000 + Math.hypot(x - ex, z - ez);
+        if (top > 0 && score > best) { best = score; this.stairs = c; this.landing = n; this.stairSide = s; this.top = top; }
+      }
+    }
+  }
+
+  floor(y: number): Floor {
+    let f = this.floors[y];
+    if (!f) this.floors[y] = f = this.plan(y);
+    return f;
+  }
+
+  private plan(y: number): Floor {
+    const { b, layer } = this;
+    const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], spots: [] };
+    const layout = LAYOUTS[b.kind] ?? LAYOUTS[b.style] ?? FALLBACK;
+    const program = y ? layout.upper : layout.ground;
+    const add = (kind: RoomKind, unit: number, cells: number[]): void => {
+      cells = cells.filter((c) => this.planned(c, y) && f.room[c] < 0);
+      if (!cells.length) return;
+      for (const c of cells) f.room[c] = f.rooms.length;
+      f.rooms.push({ kind, unit, cells });
+    };
+    if (this.stairs >= 0) add('stairs', -2, [this.stairs]);
+    if (this.corridor.size) {
+      add('corridor', -1, [...this.corridor, ...(y ? [] : this.lobby)]);
+      this.fillSides(y, program, !!layout.homes, add, f);
+    } else {
+      // Small buildings: rooms spread from the door or the landing.
+      const seen = [y && this.landing >= 0 ? this.landing : this.entry];
+      for (let k = 0; k < seen.length; k++) for (let s = 0; s < 4; s++) {
+        const n = this.next(seen[k], s);
+        if (n >= 0 && n !== this.stairs && this.planned(n, y) && !seen.includes(n)) seen.push(n);
+      }
+      for (let k = 0; k < seen.length;) {
+        const kind = program[k % program.length][0];
+        const cells = [seen[k++]];
+        while (k < seen.length && program[k % program.length][0] === kind && cells.some((c) => [0, 1, 2, 3].some((s) => this.next(c, s) === seen[k]))) cells.push(seen[k++]);
+        add(kind, k, cells);
+      }
+    }
+    for (let c = 0; c < layer; c++) if (this.planned(c, y) && f.room[c] < 0) add('storage', 900 + c, [c]);
+    this.connect(f, y);
+    for (let c = 0; c < layer; c++) if (this.present(c, y)) { this.walls(f, c, y); this.tuck(f, c, y); this.furnish(f, c, y); }
+    return f;
+  }
+
+  private fillSides(y: number, program: Program, homes: boolean, add: (kind: RoomKind, unit: number, cells: number[]) => void, f: Floor): void {
+    const [n, lines, line] = this.alongX ? [this.nx, this.nz, Math.floor([...this.corridor][0] / this.nx)] : [this.nz, this.nx, [...this.corridor][0] % this.nx];
+    const cell = (i: number, l: number): number => (this.alongX ? l * this.nx + i : i * this.nx + l);
+    let k = homes ? 0 : hash(this.b.seed + y * 31) % (y ? program.length : 1), unit = 0;
+    for (const dir of [-1, 1]) {
+      const depth = dir < 0 ? line : lines - 1 - line;
+      const column = (i: number): number[] => Array.from({ length: depth }, (_, d) => cell(i, line + dir * (d + 1))).filter((c) => this.planned(c, y) && f.room[c] < 0);
+      for (let i = 0; i < n;) {
+        if (!column(i).length) { i++; continue; }
+        unit++;
+        if (homes) {
+          const [a, c] = [column(i), i + 1 < n ? column(i + 1) : []];
+          const small = a.length + c.length < 3;
+          add(small ? 'bedroom' : 'living', unit, a.slice(0, 1));
+          add('kitchen', unit, c.slice(0, 1));
+          add('bedroom', unit, a.slice(1));
+          add(c.length > 1 ? 'bath' : 'bedroom', unit, c.slice(1));
+          i += 2;
+          continue;
+        }
+        const [kind, width] = program[k++ % program.length];
+        const cells: number[] = [];
+        let w = 0;
+        while (w < width && i + w < n && column(i + w).length) cells.push(...column(i + w++));
+        i += w;
+        // Wash rooms stay small even where the wing is deep.
+        if (kind === 'bath' && cells.length > 1) { add('bath', unit, cells.slice(0, 1)); add('storage', unit, cells.slice(1)); }
+        else add(kind, unit, cells);
+      }
+    }
+  }
+
+  /** Gives every room a door towards the entrance, first the natural one, then any that works. */
+  private connect(f: Floor, y: number): void {
+    const start = f.room[y && this.landing >= 0 ? this.landing : this.corridor.size ? [...this.corridor].find((c) => f.room[c] >= 0) ?? this.entry : this.entry];
+    const seen = new Set<number>([start]);
+    const stairs = f.rooms.findIndex((r) => r.kind === 'stairs');
+    const grow = (strict: boolean): boolean => {
+      for (const r of seen) for (const c of f.rooms[r].cells) for (let s = 0; s < 4; s++) {
+        const n = this.next(c, s), to = n < 0 ? -1 : f.room[n];
+        if (to < 0 || to === stairs || seen.has(to)) continue;
+        const a = f.rooms[r], q = f.rooms[to];
+        if (strict && a.unit !== q.unit && !(a.unit === -1 && !(q.unit > 0 && [...seen].some((v) => f.rooms[v].unit === q.unit)))) continue;
+        f.doors[c] |= 1 << s; f.doors[n] |= 1 << ((s + 2) % 4);
+        seen.add(to);
+        return true;
+      }
+      return false;
+    };
+    if (start >= 0) while (grow(true) || grow(false));
+  }
+
+  // ---- walls --------------------------------------------------------------------------------------
+
+  /** Box in the frame of a wall: u along it from the middle, v away from it. */
+  private put(f: Floor, c: number, y: number, side: number, u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, color: number, mat = In.Plain as number, solid = false): void {
+    const [cx, cz] = this.centre(c), [dx, dz] = DIR[side], half = (dx ? this.sx : this.sz) / 2, base = this.b.y + y * FLOOR;
+    const p = (u: number, v: number): [number, number] => [cx + dx * (half - v) - dz * u, cz + dz * (half - v) + dx * u];
+    const [ax, az] = p(u0, v0), [bx, bz] = p(u1, v1);
+    const box = { x0: Math.min(ax, bx), z0: Math.min(az, bz), x1: Math.max(ax, bx), z1: Math.max(az, bz) };
+    f.pieces.push({ ...box, y0: base + h0, y1: base + h1, color, mat, cell: c, item: 0 });
+    if (solid) f.solids.push(box);
+  }
+
+  /** 0 open, 1 inner wall, 2 inner wall with a door, 3 outer wall, 4 front door. */
+  private edge(f: Floor, c: number, y: number, side: number): number {
+    const n = this.next(c, side);
+    if (!this.planned(n, y)) return y === 0 && c === this.entry && side === this.b.side ? 4 : 3;
+    if (f.room[n] === f.room[c]) return 0;
+    if (c === this.stairs && n === this.landing || c === this.landing && n === this.stairs) return y <= this.top ? 0 : 1;
+    return f.doors[c] >> side & 1 ? 2 : 1;
+  }
+
+  windowType(y: number, side: number): number {
+    const s = this.b.style;
+    return s === 5 ? 1 : (s === 3 || s === 4) && y === 0 && side === this.b.side ? 2 : 0;
+  }
+
+  private walls(f: Floor, c: number, y: number): void {
+    const kind = f.rooms[f.room[c]].kind;
+    const paint = BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.white : PAPER[hash(this.b.seed + f.room[c] * 7 + y * 131) % PAPER.length];
+    for (let s = 0; s < 4; s++) {
+      const e = this.edge(f, c, y, s), half = (s % 2 ? this.sz : this.sx) / 2;
+      const wall = (u0: number, u1: number, h0: number, h1: number, t: number, solid: boolean): void => this.put(f, c, y, s, Math.min(u0, u1) - 0.006, Math.max(u0, u1) + 0.006, e > 2 ? 0.02 : 0, t, h0, h1, paint, In.Plain, solid);
+      if (e === 0) continue;
+      if (e === 1) wall(-half, half, 0, FLOOR, WALL, true);
+      else if (e === 3) {
+        const type = this.windowType(y, s), w = half * [0.52, 0.94, 0.88][type], [lo, hi] = [[0.9, 2.46], [0.15, 2.79], [0.36, 2.28]][type];
+        wall(-half, half, 0, lo, OUTER, true); wall(-half, half, hi, FLOOR, OUTER, false);
+        wall(-half, -w, lo, hi, OUTER, false); wall(w, half, lo, hi, OUTER, false);
+        f.panes.push({ cell: c, side: s, type });
+        const frame = type === 1 ? C.steel : C.white;
+        for (const k of [-1, 1]) this.put(f, c, y, s, k * (w - 0.05), k * w, 0.06, 0.12, lo + 0.05, hi - 0.05, frame);
+        for (const h of [lo, hi - 0.05]) this.put(f, c, y, s, -w, w, 0.06, 0.12, h, h + 0.05, frame);
+        if (type !== 2) this.put(f, c, y, s, -0.025, 0.025, 0.06, 0.12, lo + 0.05, hi - 0.05, frame);
+        if (type === 0) {
+          this.put(f, c, y, s, -w - 0.08, w + 0.08, OUTER, OUTER + 0.1, lo - 0.05, lo, C.white);
+          if (kind === 'living' || kind === 'bedroom' || kind === 'boss') {
+            const cloth = FABRIC[hash(this.b.seed + f.room[c]) % FABRIC.length];
+            for (const k of [-1, 1]) for (let q = 0; q < 4; q++) this.put(f, c, y, s, k * (w + 0.12 - q * 0.07), k * (w + 0.05 - q * 0.07), OUTER + 0.01, OUTER + (q % 2 ? 0.05 : 0.08), 1, 2.6, cloth);
+            this.put(f, c, y, s, -w - 0.2, w + 0.2, OUTER + 0.02, OUTER + 0.05, 2.6, 2.63, C.steel);
+          } else this.put(f, c, y, s, -w * 0.7, w * 0.7, OUTER, OUTER + 0.09, 0.15, 0.7, C.white);
+        }
+      } else {
+        const d = e === 4 ? FRONT_DOOR : DOOR, h = e === 4 ? 2.3 : DOOR_H, t = e === 4 ? OUTER : WALL;
+        wall(-half, -d, 0, FLOOR, t, true); wall(d, half, 0, FLOOR, t, true); wall(-d, d, h, FLOOR, t, false);
+        // Lining of the opening and the trim around it.
+        const trim = e === 4 ? C.dark : C.wood;
+        for (const k of [-1, 1]) { this.put(f, c, y, s, k * (d - 0.03), k * (d + 0.02), e === 4 ? 0.02 : 0, t, 0, h, trim); this.put(f, c, y, s, k * (d - 0.03), k * (d + 0.06), t - 0.02, t + 0.015, 0, h, trim); }
+        this.put(f, c, y, s, -d, d, e === 4 ? 0.02 : 0, t, h - 0.03, h + 0.02, trim); this.put(f, c, y, s, -d - 0.06, d + 0.06, t - 0.02, t + 0.015, h - 0.031, h + 0.06, trim);
+        // The leaf stands open along the wall; one side of the opening owns it.
+        if (e === 4 || s < 2) {
+          const leaf = 2 * d - 0.08;
+          this.put(f, c, y, s, d + 0.01, d + 0.05, t + 0.02, t + 0.02 + leaf, 0.025, h - 0.04, e === 4 ? C.dark : C.pine);
+          for (const k of [0, 0.06]) this.put(f, c, y, s, d - 0.01 + k, d + 0.01 + k, t + leaf - 0.12, t + leaf - 0.04, 0.98, 1.01, C.steel);
+        }
+      }
+    }
+    const [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR;
+    if (c === this.stairs && y <= this.top) this.steps(f, y);
+    else {
+      const mat = TILED.has(kind) ? In.Tiles : BARE.has(kind) ? In.Plain : In.Planks;
+      f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base - 0.02, y1: base + 0.02, color: BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.beige : C.pine, mat, cell: c, item: 0 });
+    }
+    if ((c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1))) {
+      f.pieces.push({ x0: cx - this.sx / 2, x1: cx + this.sx / 2, z0: cz - this.sz / 2, z1: cz + this.sz / 2, y0: base + 2.88, y1: base + 2.96, color: C.white, mat: In.Plain, cell: c, item: 0 });
+      f.pieces.push({ x0: cx - 0.3, x1: cx + 0.3, z0: cz - 0.3, z1: cz + 0.3, y0: base + 2.8, y1: base + 2.88, color: C.lamp, mat: In.Lamp, cell: c, item: 0 });
+    }
+  }
+
+  /** Keeps floors and wall ends behind the outer shell. */
+  private tuck(f: Floor, c: number, y: number): void {
+    const [cx, cz] = this.centre(c), hx = this.sx / 2 - 0.02, hz = this.sz / 2 - 0.02;
+    for (let s = 0; s < 4; s++) if (this.edge(f, c, y, s) >= 3) for (const p of f.pieces) if (p.cell === c) {
+      if (s === 0) p.z0 = Math.max(p.z0, cz - hz); else if (s === 2) p.z1 = Math.min(p.z1, cz + hz);
+      else if (s === 1) p.x1 = Math.min(p.x1, cx + hx); else p.x0 = Math.max(p.x0, cx - hx);
+    }
+  }
+
+  private run(): number { return this.stairSide % 2 ? this.sx : this.sz; }
+  /** Two flights around a middle rail: up on the left, turn at the back, up on the right. */
+  private steps(f: Floor, y: number): void {
+    const s = this.stairSide, c = this.stairs, run = this.run(), half = (s % 2 ? this.sz : this.sx) / 2 - WALL, n = 8, flight = run - LANDING - FIRST_STEP;
+    if (y < this.top) {
+      for (let k = 0; k < n; k++) {
+        const v0 = FIRST_STEP + (k * flight) / n, v1 = v0 + flight / n + 0.02, h = ((k + 1) * 1.5) / n;
+        this.put(f, c, y, s, -half, -0.05, v0, v1, Math.max(0, h - 0.26), h, C.concrete);
+        this.put(f, c, y, s, 0.05, half, v0, v1, 3 - h - 0.26 + 1.5 / n, 3 - h + 1.5 / n, C.concrete);
+      }
+      this.put(f, c, y, s, -half, half, run - LANDING, run - WALL, 1.3, 1.5, C.concrete);
+      this.put(f, c, y, s, 0, half, 0, FIRST_STEP + 0.02, 2.8, 3.02, C.concrete);
+      this.put(f, c, y, s, -0.04, 0.04, FIRST_STEP, run - LANDING, 0, 3, C.steel, In.Plain, true);
+    }
+    if (y === 0) this.put(f, c, y, s, -half, half, 0, run, -0.02, 0.02, C.concrete);
+    if (y === this.top) this.put(f, c, y, s, -half, 0, 0, 0.06, 0, 1.05, C.steel);
+  }
+
+  // ---- furniture ----------------------------------------------------------------------------------
+
+  private furnish(f: Floor, c: number, y: number): void {
+    const room = f.rooms[f.room[c]], kind = room.kind, i = room.cells.indexOf(c), seed = hash(this.b.seed * 3 + c * 17 + y * 1013);
+    const r = (k: number): number => rand(seed + k);
+    const edges = [0, 1, 2, 3].map((s) => this.edge(f, c, y, s));
+    const order = [0, 1, 2, 3].sort((a, b) => ((a + seed) % 4) - ((b + seed) % 4));
+    // Tall things belong to inner walls, low ones may also stand under a window.
+    const inner = order.filter((s) => edges[s] === 1), outer = order.filter((s) => edges[s] === 3), walls = [...inner, ...outer];
+    const [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR + 0.02;
+    const at = (s: number): number => (edges[s] === 3 ? OUTER + 0.13 : WALL + 0.01);
+    const len = (s: number): number => (s % 2 ? this.sz : this.sx) / 2;
+    const put = (s: number, u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, color: number, solid = false, mat = In.Plain as number): void =>
+      this.put(f, c, y, s, u0, u1, at(s) + v0, at(s) + v1, h0, h1, color, mat, solid);
+    const soft = (s: number, u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, color: number, solid = false): void => put(s, u0, u1, v0, v1, h0, h1, color, solid, In.Soft);
+    /** Spot in the frame of a wall; `turn` 0 looks into the room, 2 at the wall. */
+    const spot = (use: Use, s: number, u: number, v: number, turn: number, seated: boolean, lift = 0): void => {
+      const [dx, dz] = DIR[s], h = len((s + 1) % 4) - at(s) - v;
+      const d = DIR[(s + 2 + turn) % 4];
+      f.spots.push({ use, x: cx + dx * h - dz * u, z: cz + dz * h + dx * u, y: base + lift, heading: Math.atan2(d[0], d[1]), seated, floor: y, cell: c });
+    };
+
+    // Ways through the room that have to stay clear: from the middle to every opening.
+    const lanes: Solid[] = [{ x0: cx - 0.33, z0: cz - 0.33, x1: cx + 0.33, z1: cz + 0.33 }];
+    for (let s = 0; s < 4; s++) if (edges[s] !== 1 && edges[s] !== 3) {
+      const [dx, dz] = DIR[s], stairs = this.next(c, s) === this.stairs, w = stairs ? 9 : 0.4, from = stairs ? 0.35 : 0;
+      const box = { x0: cx + (dx ? Math.min(dx * from, dx * this.sx / 2) : -Math.min(w, this.sx / 2)), x1: cx + (dx ? Math.max(dx * from, dx * this.sx / 2) : Math.min(w, this.sx / 2)),
+        z0: cz + (dz ? Math.min(dz * from, dz * this.sz / 2) : -Math.min(w, this.sz / 2)), z1: cz + (dz ? Math.max(dz * from, dz * this.sz / 2) : Math.min(w, this.sz / 2)) };
+      lanes.push(box);
+    }
+    const shell = f.pieces.filter((p) => p.cell === c && p.y1 > base + 0.03);
+    let made = 0;
+    /** Adds a piece of furniture as a whole, or not at all when it would touch something. */
+    const fit = (draw: () => void): boolean => {
+      const [p, q, k] = [f.pieces.length, f.solids.length, f.spots.length], e = 0.012;
+      draw();
+      const mine = f.pieces.slice(p), others = [...shell, ...f.pieces.slice(0, p).filter((o) => o.cell === c && o.item)];
+      const clash = mine.some((m) => m.x0 < cx - this.sx / 2 || m.x1 > cx + this.sx / 2 || m.z0 < cz - this.sz / 2 || m.z1 > cz + this.sz / 2 ||
+        others.some((o) => m.x0 < o.x1 - e && m.x1 > o.x0 + e && m.z0 < o.z1 - e && m.z1 > o.z0 + e && m.y0 < o.y1 - e && m.y1 > o.y0 + e)) ||
+        f.solids.slice(q).some((m) => lanes.some((o) => m.x0 < o.x1 && m.x1 > o.x0 && m.z0 < o.z1 && m.z1 > o.z0));
+      if (clash) { f.pieces.length = p; f.solids.length = q; f.spots.length = k; return false; }
+      const id = c * 64 + ++made;
+      for (const m of mine) m.item = id;
+      return true;
+    };
+    /** Tries the walls in turn, each at a few positions, until the thing fits. */
+    const place = (sides: number[], draw: (s: number, u: number) => void, shifts = [0, 0.3, -0.3, 0.6, -0.6]): boolean => {
+      for (const s of sides) for (const u of shifts) if (fit(() => draw(s, u))) return true;
+      return false;
+    };
+    const all = (sides: number[], draw: (s: number, u: number) => void): void => { for (const s of sides) place([s], draw); };
+
+    const plant = (): void => {
+      const far = Math.min(this.sx, this.sz) / 2 - OUTER - 0.32;
+      place(walls, (s, u) => { put(s, u - 0.15, u + 0.15, 0.08, 0.38, 0, 0.32, C.pot, true); put(s, u - 0.02, u + 0.02, 0.21, 0.25, 0.32, 0.6, C.dark); soft(s, u - 0.24, u + 0.24, 0, 0.47, 0.55, 1.0, C.green); soft(s, u - 0.16, u + 0.16, 0.07, 0.39, 0.95, 1.3, C.green); }, [far, -far]);
+    };
+    const picture = (): boolean => place(inner, (s, u) => { put(s, u - 0.42, u + 0.42, 0, 0.03, 1.4, 2, C.dark); put(s, u - 0.37, u + 0.37, 0.03, 0.035, 1.45, 1.95, PAPER[(seed + 3) % 6]); put(s, u - 0.25, u + 0.1, 0.035, 0.038, 1.5, 1.75, FABRIC[seed % 6]); put(s, u - 0.05, u + 0.28, 0.038, 0.041, 1.6, 1.88, FABRIC[(seed + 1) % 6]); });
+    const bed = (s: number, u: number, cloth: number, frame = C.wood, high = 0): void => {
+      const w = 0.45;
+      for (const p of [-1, 0.94]) for (const q of [0.02, 2 * w - 0.04]) put(s, u + p, u + p + 0.06, q, q + 0.06, high ? high : 0, high + 0.3, frame);
+      put(s, u - 1, u + 1, 0.02, 2 * w + 0.02, high + 0.2, high + 0.3, frame, !high);
+      put(s, u - 1.03, u - 0.98, 0, 2 * w + 0.04, high + 0.15, high + 0.82, frame); put(s, u + 0.98, u + 1.02, 0, 2 * w + 0.04, high + 0.15, high + 0.5, frame);
+      soft(s, u - 0.97, u + 0.97, 0.04, 2 * w, high + 0.3, high + 0.46, C.sheet);
+      soft(s, u - 0.42, u + 0.96, 0.03, 2 * w + 0.01, high + 0.43, high + 0.51, cloth); soft(s, u - 0.9, u - 0.55, 0.17, 0.77, high + 0.45, high + 0.56, C.white);
+      const [dx, dz] = DIR[s], h = len((s + 1) % 4) - at(s) - w;
+      f.spots.push({ use: 'sleep', x: cx + dx * h - dz * u, z: cz + dz * h + dx * u, y: base + high + 0.4, heading: Math.atan2(-dz, dx), seated: false, floor: y, cell: c });
+    };
+    const chair = (s: number, u: number, v: number, turn: number, use: Use, color = C.wood): void => {
+      soft(s, u - 0.2, u + 0.2, v - 0.2, v + 0.2, 0.41, 0.47, color);
+      const back = turn === 0 ? v - 0.2 : v + 0.17;
+      put(s, u - 0.18, u + 0.18, back, back + 0.03, 0.62, 0.92, color);
+      for (const p of [-0.18, 0.15]) { put(s, u + p, u + p + 0.03, back, back + 0.03, 0.47, 0.62, C.dark); for (const q of [-0.18, 0.15]) put(s, u + p, u + p + 0.03, v + q, v + q + 0.03, 0, 0.41, C.dark); }
+      spot(use, s, u, v, turn, true);
+    };
+    const monitor = (s: number, u: number, v: number, h: number): void => { put(s, u - 0.25, u + 0.25, v, v + 0.03, h + 0.12, h + 0.45, C.black); put(s, u - 0.235, u + 0.235, v + 0.03, v + 0.034, h + 0.135, h + 0.435, C.screen, false, In.Screen); put(s, u - 0.025, u + 0.025, v - 0.01, v + 0.02, h, h + 0.14, C.black); put(s, u - 0.1, u + 0.1, v - 0.05, v + 0.07, h, h + 0.012, C.black); };
+    const desk = (s: number, u: number, use: Use = 'work', screens = 1): void => {
+      put(s, u - 0.7, u + 0.7, 0, 0.6, 0.71, 0.75, C.pine, true); put(s, u - 0.68, u - 0.32, 0.03, 0.56, 0.04, 0.71, C.white); for (const h of [0.26, 0.48]) put(s, u - 0.66, u - 0.34, 0.56, 0.565, h, h + 0.19, C.beige); put(s, u + 0.64, u + 0.68, 0.03, 0.56, 0, 0.71, C.white);
+      for (let k = 0; k < screens; k++) monitor(s, u + (k - (screens - 1) / 2) * 0.54, 0.14, 0.75);
+      put(s, u - 0.2, u + 0.2, 0.34, 0.46, 0.75, 0.765, C.black);
+      chair(s, u + 0.08, 0.86, 2, use, C.blue);
+    };
+    const shelf = (s: number, u: number, colors: number[], half = 0.9): void => {
+      for (const p of [-half, half - 0.04]) put(s, u + p, u + p + 0.04, 0, 0.4, 0, 1.92, C.steel);
+      put(s, u - half + 0.04, u + half - 0.04, 0, 0.02, 0.1, 1.92, C.white); put(s, u - half + 0.04, u + half - 0.04, 0.02, 0.4, 0, 0.1, C.steel, true);
+      for (let q = 0; q < 4; q++) {
+        const h = 0.1 + q * 0.46;
+        put(s, u - half + 0.04, u + half - 0.04, 0.02, 0.4, h, h + 0.03, C.steel);
+        for (let v = -half + 0.08, k = 0; ; k++) { const w = 0.12 + r(q * 20 + k) * 0.16; if (v + w > half - 0.06) break; if (r(q * 31 + k + 5) > 0.1) put(s, u + v, u + v + w, 0.08, 0.36, h + 0.03, h + 0.15 + r(q + k * 3) * 0.2, colors[Math.floor(r(q * 7 + k) * colors.length)]); v += w + 0.025; }
+      }
+    };
+    const locker = (s: number, u: number, color: number): void => { put(s, u - 0.22, u + 0.22, 0, 0.42, 0.05, 1.85, color, true); put(s, u - 0.19, u + 0.19, 0.42, 0.43, 0.09, 1.81, C.steel); for (const h of [1.55, 1.62, 1.69]) put(s, u - 0.1, u + 0.1, 0.43, 0.432, h, h + 0.02, C.black); put(s, u + 0.12, u + 0.14, 0.43, 0.45, 0.85, 1, C.black); };
+    const cabinet = (s: number, u: number): void => { put(s, u - 0.6, u + 0.6, 0, 0.52, 0.06, 2.05, C.wood, true); put(s, u - 0.57, u + 0.57, 0.02, 0.48, 0, 0.06, C.dark); for (const k of [0, 1]) { put(s, u - 0.58 + k * 0.59, u - 0.01 + k * 0.59, 0.52, 0.535, 0.1, 2.01, C.pine); put(s, u - 0.07 + k * 0.11, u - 0.05 + k * 0.11, 0.535, 0.555, 0.95, 1.15, C.steel); } };
+    const books = (s: number, u: number): void => {
+      for (const p of [-0.55, 0.51]) put(s, u + p, u + p + 0.04, 0, 0.3, 0, 1.8, C.wood);
+      put(s, u - 0.51, u + 0.51, 0, 0.02, 0, 1.8, C.dark); put(s, u - 0.51, u + 0.51, 0.02, 0.3, 1.76, 1.8, C.wood); put(s, u - 0.51, u + 0.51, 0.02, 0.3, 0, 0.08, C.wood, true);
+      for (let q = 0; q < 4; q++) { const h = 0.08 + q * 0.42; if (q) put(s, u - 0.51, u + 0.51, 0.02, 0.3, h - 0.03, h, C.wood); for (let v = -0.49, k = 0; v < 0.38; k++) { const w = 0.03 + r(q * 40 + k) * 0.04; if (r(q * 9 + k) > 0.15) put(s, u + v, u + v + w, 0.06, 0.25, h, h + 0.22 + r(k * 5 + q) * 0.1, GOODS[(k + q + seed) % 7]); v += w + 0.004; } }
+    };
+    const sofa = (s: number, u: number, cloth: number, half = 0.92): void => {
+      put(s, u - half, u + half, 0.04, 0.82, 0.06, 0.24, C.dark, true);
+      for (const k of [-1, 0]) soft(s, u + k * (half - 0.17), u + (k + 1) * (half - 0.17), 0.24, 0.84, 0.24, 0.44, cloth);
+      for (const k of [-1, 0]) soft(s, u + k * (half - 0.17), u + (k + 1) * (half - 0.17), 0.05, 0.27, 0.4, 0.84, cloth);
+      for (const k of [-half, half - 0.17]) soft(s, u + k, u + k + 0.17, 0.04, 0.84, 0.22, 0.6, cloth);
+      spot('sit', s, u - 0.38, 0.5, 0, true); spot('sit', s, u + 0.38, 0.5, 0, true);
+    };
+    /** A table in each free corner, clear of the walkways between doors. */
+    const tables = (use: Use, color: number, count: number): void => {
+      const q = 0.44 + (Math.min(this.sx, this.sz) / 2 - 0.44 - OUTER) / 2;
+      for (let k = 0; k < count; k++) fit(() => {
+        const u = k & 1 ? q : -q, v = (k & 2 ? 1 : -1) * q + this.sz / 2;
+        const top = (u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, col: number, solid = false, mat = In.Plain as number): void => this.put(f, c, y, 0, u + u0, u + u1, v + v0, v + v1, h0, h1, col, mat, solid);
+        top(-0.32, 0.32, -0.25, 0.25, 0.71, 0.75, color, true); top(-0.035, 0.035, -0.035, 0.035, 0.03, 0.71, C.dark); top(-0.18, 0.18, -0.18, 0.18, 0, 0.03, C.dark);
+        if (use === 'eat') { top(-0.2, -0.02, -0.09, 0.09, 0.75, 0.765, C.white); top(0.1, 0.16, -0.03, 0.03, 0.75, 0.87, GOODS[k]); } else if (use === 'study') { top(-0.15, 0.08, -0.12, 0.06, 0.75, 0.77, C.white); top(0.13, 0.15, -0.1, 0.06, 0.75, 0.76, C.blue); }
+        const seat = (sv: number, look: number): void => {
+          top(-0.18, 0.18, sv - 0.15, sv + 0.15, 0.41, 0.46, C.wood, false, In.Soft); const back = sv - look * 0.14;
+          top(-0.17, 0.17, back - 0.012, back + 0.012, 0.6, 0.88, C.wood); for (const p of [-0.16, 0.13]) { top(p, p + 0.03, back - 0.015, back + 0.015, 0.46, 0.6, C.dark); for (const e of [-0.14, 0.11]) top(p, p + 0.03, sv + e, sv + e + 0.03, 0, 0.41, C.dark); }
+          f.spots.push({ use, x: cx + u, z: cz - this.sz / 2 + v + sv, y: base, heading: look > 0 ? 0 : Math.PI, seated: true, floor: y, cell: c });
+        };
+        seat(-0.36, 1);
+        if (use !== 'study') seat(0.36, -1);
+      });
+    };
+    const machine = (s: number, u: number, color: number): void => {
+      put(s, u - 0.95, u + 0.95, 0, 0.85, 0, 0.12, C.black, true); put(s, u - 0.92, u + 0.92, 0.03, 0.8, 0.12, 0.95, color); const h = edges[s] === 1 ? 1.6 : 1.2; put(s, u - 0.75, u + 0.1, 0.12, 0.7, 0.95, h, C.steel); put(s, u + 0.35, u + 0.55, 0.3, 0.5, 0.95, 2.86, C.steel);
+      put(s, u - 0.92, u + 0.92, 0.8, 0.81, 0.8, 0.86, C.yellow); put(s, u - 0.6, u - 0.05, 0.7, 0.72, h - 0.2, h - 0.05, C.screen, false, In.Screen); for (let k = 0; k < 5; k++) put(s, u + 0.2, u + 0.8, 0.8, 0.81, 0.25 + k * 0.09, 0.29 + k * 0.09, C.black);
+      spot('work', s, u - 0.35, 1.12, 2, false);
+    };
+    const crates = (s: number, u: number): void => {
+      const crate = (p: number, q: number, h: number, size: number, col: number, solid: boolean): void => { put(s, u + p, u + p + size, q, q + size, h, h + size * 0.8, col, solid); for (const e of [0.12, 0.6]) put(s, u + p, u + p + size, q + size, q + size + 0.012, h + size * e, h + size * (e + 0.1), C.wood); };
+      crate(-0.75, 0.03, 0, 0.66, C.pine, true); crate(0.02, 0.03, 0, 0.7, C.cardboard, true); crate(-0.68, 0.06, 0.53, 0.5, C.cardboard, false);
+    };
+    const counter = (s: number, u: number, color: number): void => {
+      put(s, u - 0.8, u + 0.8, 0.5, 0.86, 0.08, 0.98, color, true); put(s, u - 0.77, u + 0.77, 0.53, 0.82, 0, 0.08, C.black); put(s, u - 0.85, u + 0.85, 0.45, 0.9, 0.98, 1.02, C.dark);
+      put(s, u + 0.3, u + 0.62, 0.55, 0.8, 1.02, 1.1, C.black); put(s, u + 0.32, u + 0.6, 0.72, 0.74, 1.1, 1.32, C.black); put(s, u + 0.34, u + 0.58, 0.715, 0.72, 1.12, 1.3, C.screen, false, In.Screen); spot('work', s, u, 0.2, 0, false);
+    };
+    const rug = (color: number, w: number, d: number): void => { fit(() => this.put(f, c, y, 0, -w, w, this.sz / 2 - d, this.sz / 2 + d, 0.021, 0.032, color)); };
+    const flag = (s: number, u: number): void => { put(s, u - 0.015, u + 0.015, 0.12, 0.15, 0, 2.2, C.gold); put(s, u - 0.1, u + 0.1, 0.04, 0.24, 0, 0.03, C.gold); put(s, u + 0.015, u + 0.4, 0.125, 0.14, 1.8, 2.15, C.blue); put(s, u + 0.015, u + 0.4, 0.125, 0.14, 1.45, 1.8, C.yellow); };
+    const board = (s: number, u: number, color: number): void => { put(s, u - 1.05, u + 1.05, 0, 0.03, 0.95, 2.05, C.wood); put(s, u - 1, u + 1, 0.03, 0.035, 1, 2, color); put(s, u - 1, u + 1, 0.035, 0.09, 0.95, 0.98, C.wood); spot('work', s, u + 0.5, 0.6, 0, false); };
+    const waiting = (s: number, u: number): void => { for (const k of [-0.48, 0, 0.48]) chair(s, u + k, 0.26, 0, 'sit', C.blue); };
+    const cloth = FABRIC[seed % 6];
+
+    switch (kind) {
+      case 'corridor': case 'hall':
+        if (i % 2 === 0) place(walls, (s, u) => { put(s, u - 0.65, u + 0.65, 0.05, 0.4, 0.4, 0.45, C.wood, true); for (const p of [-0.58, 0.54]) put(s, u + p, u + p + 0.04, 0.08, 0.37, 0, 0.4, C.black); spot('sit', s, u - 0.3, 0.25, 0, true); });
+        if (kind === 'hall') place(inner, (s, u) => { put(s, u - 0.5, u + 0.5, 0, 0.03, 1.5, 1.62, C.wood); put(s, u - 0.4, u - 0.12, 0.03, 0.15, 0.85, 1.55, cloth); put(s, u + 0.05, u + 0.35, 0.03, 0.15, 0.8, 1.55, FABRIC[(seed + 2) % 6]); put(s, u - 0.45, u + 0.45, 0.02, 0.3, 0, 0.35, C.dark, true); });
+        else picture();
+        if (i % 3 === 1) plant();
+        spot('stand', walls[0] ?? 0, 0.3, 1.2, 0, false);
+        break;
+      case 'living':
+        place(walls, (s, u) => sofa(s, u, cloth));
+        place(walls, (s, u) => { put(s, u - 0.75, u + 0.75, 0, 0.38, 0.08, 0.45, C.wood, true); for (const k of [-0.74, -0.24, 0.26]) put(s, u + k, u + k + 0.48, 0.38, 0.39, 0.11, 0.42, C.pine); put(s, u - 0.5, u + 0.5, 0.14, 0.17, 0.53, 1.1, C.black); put(s, u - 0.48, u + 0.48, 0.17, 0.174, 0.55, 1.08, C.screen, false, In.Screen); put(s, u - 0.15, u + 0.15, 0.1, 0.22, 0.45, 0.53, C.black); });
+        place(inner, books); plant(); rug(FABRIC[(seed + 3) % 6], 0.75, 0.55); picture();
+        break;
+      case 'kitchen': {
+        const run = (s: number, u: number): void => {
+          const e = 0.85;
+          put(s, u - e, u + e, 0.02, 0.56, 0.08, 0.86, C.white, true); put(s, u - e, u + e, 0.02, 0.5, 0, 0.08, C.black); put(s, u - e, u + e, 0, 0.6, 0.86, 0.9, C.dark);
+          for (let k = 0; k < 2; k++) { put(s, u - e + 0.02 + k * 0.56, u - e + 0.55 + k * 0.56, 0.56, 0.575, 0.11, 0.83, C.sheet); put(s, u - e + 0.42 + k * 0.1, u - e + 0.44 + k * 0.1, 0.575, 0.595, 0.6, 0.78, C.steel); }
+          put(s, u + 0.3, u + 0.82, 0.56, 0.575, 0.2, 0.72, C.black); put(s, u + 0.36, u + 0.76, 0.575, 0.6, 0.74, 0.76, C.steel); put(s, u + 0.29, u + 0.83, 0.05, 0.56, 0.9, 0.91, C.black);
+          for (const p of [0.42, 0.7]) for (const q of [0.18, 0.43]) put(s, u + p - 0.08, u + p + 0.08, q - 0.08, q + 0.08, 0.91, 0.914, C.iron);
+          put(s, u - 0.55, u - 0.1, 0.12, 0.48, 0.9, 0.904, C.steel); put(s, u - 0.34, u - 0.31, 0.05, 0.08, 0.9, 1.12, C.steel); put(s, u - 0.34, u - 0.31, 0.05, 0.22, 1.1, 1.12, C.steel);
+          if (edges[s] === 1) for (let k = 0; k < 3; k++) { put(s, u - e + k * 0.567, u - e + 0.557 + k * 0.567, 0, 0.3, 1.5, 2.12, C.white); put(s, u - e + 0.45 + k * 0.567, u - e + 0.47 + k * 0.567, 0.3, 0.32, 1.54, 1.68, C.steel); }
+          spot('work', s, u + 0.5, 0.88, 2, false);
+        };
+        place(walls, run);
+        place(inner.concat(outer), (s, u) => { put(s, u - 0.29, u + 0.29, 0, 0.56, 0.03, edges[s] === 1 ? 1.85 : 0.85, C.white, true); put(s, u - 0.28, u + 0.28, 0.56, 0.585, 0.05, edges[s] === 1 ? 1.83 : 0.83, C.sheet); put(s, u + 0.2, u + 0.22, 0.585, 0.61, 0.5, 0.8, C.steel); }, [1.05, -1.05, 0.8, -0.8, 0]);
+        if (this.b.kind !== 4) tables('eat', C.pine, 4); else place(walls, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.6, 0.84, 0.88, C.steel, true); put(s, u - 0.68, u + 0.68, 0.03, 0.57, 0.25, 0.28, C.steel); for (const p of [-0.68, 0.64]) for (const q of [0.03, 0.53]) put(s, u + p, u + p + 0.04, q, q + 0.04, 0, 0.84, C.steel); spot('work', s, u, 0.9, 2, false); });
+        break;
+      }
+      case 'bedroom':
+        place(walls, (s, u) => bed(s, u, cloth), [0, 0.3, -0.3, 0.5, -0.5]); place(inner, cabinet);
+        if ((i + seed) % 2 && this.b.kind) place(walls, (s, u) => bed(s, u, FABRIC[(seed + 1) % 6])); else place(walls, (s, u) => desk(s, u, 'sit'));
+        place(walls, (s, u) => { put(s, u - 0.2, u + 0.2, 0, 0.38, 0.05, 0.45, C.wood, true); put(s, u - 0.17, u + 0.17, 0.38, 0.39, 0.25, 0.42, C.pine); put(s, u - 0.02, u + 0.02, 0.17, 0.21, 0.45, 0.62, C.steel); put(s, u - 0.09, u + 0.09, 0.1, 0.28, 0.6, 0.76, C.lamp, false, In.Lamp); }, [1.25, -1.25, 0.9, -0.9]);
+        rug(FABRIC[(seed + 2) % 6], 0.5, 0.5); picture();
+        break;
+      case 'bath':
+        place(walls, (s, u) => { put(s, u - 0.8, u + 0.8, 0, 0.68, 0, 0.12, C.white, true); put(s, u - 0.8, u + 0.8, 0, 0.07, 0.12, 0.54, C.white); put(s, u - 0.8, u + 0.8, 0.61, 0.68, 0.12, 0.54, C.white); put(s, u - 0.8, u - 0.73, 0.07, 0.61, 0.12, 0.54, C.white); put(s, u + 0.73, u + 0.8, 0.07, 0.61, 0.12, 0.54, C.white); put(s, u + 0.66, u + 0.72, 0.32, 0.36, 0.54, 0.72, C.steel); });
+        place(walls, (s, u) => { soft(s, u - 0.2, u + 0.2, 0, 0.18, 0.4, 0.8, C.white); put(s, u - 0.12, u + 0.12, 0.15, 0.45, 0, 0.3, C.white, true); soft(s, u - 0.19, u + 0.19, 0.16, 0.6, 0.3, 0.42, C.white); }, [0, 0.5, -0.5, 0.9, -0.9]);
+        place(inner, (s, u) => { put(s, u - 0.28, u + 0.28, 0, 0.42, 0.74, 0.86, C.white, true); put(s, u - 0.2, u + 0.2, 0.08, 0.36, 0.86, 0.864, C.steel); put(s, u - 0.05, u + 0.05, 0.05, 0.2, 0, 0.74, C.white); put(s, u - 0.015, u + 0.015, 0.03, 0.14, 0.86, 1, C.steel); put(s, u - 0.26, u + 0.26, 0, 0.015, 1.2, 1.85, C.sheet); spot('stand', s, u, 0.72, 2, false); }, [0, 0.5, -0.5, 0.9, -0.9]);
+        break;
+      case 'office':
+        if (!walls.length) tables('work', C.pine, 4);
+        for (const s of outer.concat(inner).slice(0, 2)) place([s], (q, u) => desk(q, u));
+        place(inner, books); plant(); picture();
+        break;
+      case 'meeting': place(inner, (s, u) => board(s, u, C.white)); tables('sit', C.dark, 4); plant(); break;
+      case 'boss':
+        if (i === 0) {
+          place(walls, (s, u) => { put(s, u - 0.8, u + 0.8, 0.55, 0.9, 0.05, 0.74, C.dark, true); put(s, u - 0.86, u + 0.86, 0.5, 0.97, 0.74, 0.79, C.wood); soft(s, u - 0.26, u + 0.26, 0.02, 0.44, 0.38, 0.48, C.black); soft(s, u - 0.26, u + 0.26, 0, 0.1, 0.48, 1.2, C.black); put(s, u - 0.03, u + 0.03, 0.2, 0.26, 0, 0.38, C.steel); put(s, u + 0.25, u + 0.65, 0.84, 0.86, 0.79, 1.05, C.black); put(s, u - 0.5, u - 0.2, 0.62, 0.84, 0.79, 0.8, C.white); spot('work', s, u, 0.27, 0, true); });
+          place(walls, flag, [1.2, -1.2, 0.9, -0.9]);
+        } else { place(walls, (s, u) => sofa(s, u, C.dark)); tables('sit', C.dark, 2); }
+        place(inner, books); rug(C.red, 0.9, 0.7); plant(); picture();
+        break;
+      case 'reception':
+        if (i === 0) place(walls, (s, u) => counter(s, u, C.white)); else place(walls, waiting);
+        place(inner, (s, u) => { put(s, u - 0.55, u + 0.55, 0, 0.025, 1.1, 1.85, C.pine); for (let k = 0; k < 4; k++) put(s, u - 0.47 + k * 0.25, u - 0.29 + k * 0.25, 0.025, 0.03, 1.22 + r(k) * 0.1, 1.5 + r(k + 9) * 0.25, k % 2 ? C.white : GOODS[k]); });
+        plant(); break;
+      case 'ward':
+        for (const s of walls.slice(0, 3)) if (place([s], (q, u) => bed(q, u, C.sheet, C.white), [0, 0.35, -0.35])) place([s], (q, u) => { put(q, u - 0.01, u + 0.01, 0.2, 0.22, 0.04, 1.75, C.steel); put(q, u - 0.14, u + 0.14, 0.1, 0.32, 0, 0.04, C.steel); put(q, u - 0.1, u + 0.1, 0.2, 0.22, 1.73, 1.75, C.steel); soft(q, u - 0.1, u - 0.01, 0.17, 0.25, 1.45, 1.72, C.screen); }, [1.3, -1.3, 1.15, -1.15]);
+        spot('work', walls[0] ?? 0, 0.3, 1.3, 2, false);
+        break;
+      case 'surgery':
+        place(walls, (s, u) => { soft(s, u - 0.9, u + 0.9, 0.3, 0.88, 0.78, 0.9, C.sheet, true); put(s, u - 0.9, u + 0.9, 0.32, 0.86, 0.72, 0.78, C.steel); put(s, u - 0.12, u + 0.12, 0.48, 0.7, 0, 0.72, C.steel); put(s, u - 0.3, u + 0.3, 0.32, 0.86, 2.15, 2.22, C.lamp, false, In.Lamp); put(s, u - 0.02, u + 0.02, 0.57, 0.61, 2.22, 2.87, C.steel); spot('work', s, u + 0.2, 1.12, 2, false); spot('sleep', s, u, 0.6, 1, false, 0.8); });
+        place(walls, (s, u) => { put(s, u - 0.6, u + 0.6, 0, 0.42, 0.08, 0.86, C.white, true); put(s, u - 0.62, u + 0.62, 0, 0.44, 0.86, 0.9, C.steel); monitor(s, u - 0.25, 0.14, 0.9); for (let k = 0; k < 4; k++) put(s, u + 0.12 + k * 0.1, u + 0.18 + k * 0.1, 0.12, 0.2, 0.9, 1.02, GOODS[k]); });
+        break;
+      case 'class':
+        if (i === 0) place(inner, (s, u) => { board(s, u, C.board); put(s, u - 0.7, u + 0.1, 0.035, 0.037, 1.65, 1.67, C.white); put(s, u - 0.7, u - 0.2, 0.035, 0.037, 1.45, 1.47, C.white); }); else place(inner, books);
+        tables('study', C.pine, 4); picture();
+        break;
+      case 'canteen': case 'dining':
+        if (i === 0) { place(walls, (s, u) => counter(s, u, C.wood)); place(inner, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.2, 1.55, 1.58, C.wood); for (let k = 0; k < 9; k++) { put(s, u - 0.64 + k * 0.15, u - 0.57 + k * 0.15, 0.06, 0.13, 1.58, 1.76, GOODS[k % 7]); put(s, u - 0.62 + k * 0.15, u - 0.59 + k * 0.15, 0.08, 0.11, 1.76, 1.84, C.dark); } }); }
+        tables('eat', C.dark, 4); picture(); plant();
+        break;
+      case 'shop':
+        if (i === 0) place(outer.concat(inner), (s, u) => counter(s, u, C.steel));
+        for (const s of inner) place([s], (q, u) => { shelf(q, u, GOODS); spot('browse', q, u + r(3) * 0.6 - 0.3, 0.8, 2, false); });
+        // A low freezer under the window.
+        place(outer, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.55, 0.06, 0.75, C.white, true); put(s, u - 0.66, u + 0.66, 0.04, 0.51, 0.75, 0.77, C.sheet); put(s, u - 0.7, u + 0.7, 0.55, 0.56, 0.3, 0.42, C.blue); spot('browse', s, u, 0.88, 2, false); });
+        break;
+      case 'storage':
+        for (const s of inner) place([s], (q, u) => shelf(q, u, [C.cardboard, C.pine, C.blue, C.cardboard])); all(outer, crates);
+        spot('work', walls[0] ?? 0, 0, 0.95, 2, false);
+        break;
+      case 'machines':
+        for (const s of inner.concat(outer).slice(0, 2)) place([s], (q, u) => machine(q, u, [C.green, C.blue, C.yellow][(i + s) % 3]));
+        if (!walls.length) tables('work', C.steel, 4);
+        all(walls, crates);
+        break;
+      case 'control':
+        for (const s of inner) place([s], (q, u) => { put(q, u - 0.98, u + 0.98, 0, 0.03, 1.35, 2.3, C.black); for (let k = 0; k < 3; k++) { put(q, u - 0.94 + k * 0.64, u - 0.34 + k * 0.64, 0.03, 0.034, 1.4, 2.25, C.board); for (let e = 0; e < 5; e++) put(q, u - 0.9 + k * 0.64, u - 0.86 + k * 0.64 + r(k * 9 + e) * 0.44, 0.034, 0.037, 1.48 + e * 0.15, 1.54 + e * 0.15, [C.screen, C.green, C.yellow][(k + e) % 3], false, In.Screen); } });
+        for (const s of walls) place([s], (q, u) => desk(q, u, 'work', 2));
+        break;
+      case 'cell':
+        place(walls, (s, u) => bed(s, u, C.steel, C.steel));
+        place(walls, (s, u) => { put(s, u - 0.12, u + 0.12, 0.05, 0.4, 0, 0.3, C.steel, true); soft(s, u - 0.18, u + 0.18, 0.05, 0.5, 0.3, 0.41, C.steel); }, [0, 0.6, -0.6, 1, -1]);
+        break;
+      case 'bunks':
+        for (const s of walls.slice(0, 2)) place([s], (q, u) => { bed(q, u, C.olive, C.steel); if (edges[q] !== 1) return; bed(q, u, C.olive, C.steel, 1.05); for (const p of [-1.03, 0.98]) for (const e of [0, 0.88]) put(q, u + p, u + p + 0.05, e, e + 0.05, 0, 1.6, C.steel); });
+        for (const u of [-0.46, 0, 0.46]) place(inner, (s, d) => locker(s, u + d, C.olive));
+        break;
+      case 'armory':
+        place(inner, (s, u) => { put(s, u - 0.9, u + 0.9, 0, 0.04, 0.4, 1.85, C.wood); put(s, u - 0.9, u + 0.9, 0.04, 0.2, 0.4, 0.45, C.wood); put(s, u - 0.9, u + 0.9, 0.04, 0.09, 1.2, 1.24, C.wood); for (let k = 0; k < 7; k++) { const p = u - 0.78 + k * 0.25; put(s, p, p + 0.03, 0.09, 0.13, 0.85, 1.6, C.black); put(s, p - 0.01, p + 0.04, 0.08, 0.16, 0.45, 0.85, C.dark); } spot('work', s, u, 0.7, 2, false); });
+        all(walls, (s, u) => { put(s, u - 0.6, u + 0.6, 0.02, 0.6, 0, 0.42, C.olive, true); put(s, u - 0.62, u + 0.62, 0, 0.62, 0.42, 0.48, C.olive); for (const p of [-0.35, 0.3]) put(s, u + p, u + p + 0.05, 0.62, 0.635, 0.3, 0.46, C.steel); });
+        break;
+      case 'garage':
+        place(walls, (s, u) => { put(s, u - 0.85, u + 0.85, 0, 0.58, 0.82, 0.88, C.wood, true); for (const p of [-0.82, 0.76]) for (const q of [0.03, 0.49]) put(s, u + p, u + p + 0.06, q, q + 0.06, 0, 0.82, C.steel); put(s, u - 0.82, u + 0.82, 0.05, 0.53, 0.2, 0.24, C.steel); put(s, u - 0.6, u - 0.2, 0.15, 0.4, 0.88, 1.06, C.red); if (edges[s] === 1) { put(s, u - 0.8, u + 0.8, 0, 0.02, 1.15, 1.85, C.steel); for (let k = 0; k < 6; k++) put(s, u - 0.68 + k * 0.25, u - 0.64 + k * 0.25, 0.02, 0.05, 1.3, 1.55 + r(k) * 0.2, k % 2 ? C.red : C.black); } spot('work', s, u, 0.9, 2, false); });
+        for (const u of [-0.46, 0, 0.46]) place(inner, (s, d) => locker(s, u + d, C.red));
+        all(outer, crates);
+        break;
+      case 'council':
+        if (i === 0) { place(walls, (s, u) => { put(s, u - 0.32, u + 0.32, 0.65, 0.95, 0, 1.08, C.dark, true); put(s, u - 0.36, u + 0.36, 0.6, 1, 1.08, 1.12, C.wood); spot('work', s, u, 0.35, 0, false); }); place(walls, flag, [1.2, -1.2, 0.9, -0.9]); }
+        tables('sit', C.dark, 4);
+        break;
+      case 'barn':
+        for (const s of walls) place([s], (q, u) => { for (const k of [-0.78, 0.02]) { soft(q, u + k, u + k + 0.76, 0.03, 0.55, 0, 0.42, C.yellow, true); } soft(q, u - 0.4, u + 0.36, 0.05, 0.53, 0.42, 0.82, C.yellow); spot('work', q, u, 0.95, 2, false); });
+        break;
+    }
+    if (!f.spots.some((s) => s.cell === c)) spot('stand', walls[0] ?? 0, 0.2, 1.3, 0, false);
+  }
+
+  // ---- moving about ---------------------------------------------------------------------------------
+
+  /** Height of the floor or the stairs under a point close to `y`, or null. */
+  private support(x: number, z: number, y: number): number | null {
+    const c = this.cellAt(x, z), rel = y - this.b.y;
+    if (c < 0) return null;
+    if (c === this.stairs && this.top > 0) {
+      const [cx, cz] = this.centre(c), [dx, dz] = DIR[this.stairSide], run = this.run();
+      const v = run / 2 - (x - cx) * dx - (z - cz) * dz, u = (z - cz) * dx - (x - cx) * dz;
+      const h = 1.5 * clamp((v - FIRST_STEP) / (run - LANDING - FIRST_STEP), 0, 1);
+      let best: number | null = null;
+      for (let k = 0; k < this.top; k++) {
+        const s = k * FLOOR + (u < 0 ? h : FLOOR - h);
+        if (Math.abs(s - rel) < STEP_UP && (best === null || Math.abs(s - rel) < Math.abs(best - rel)) && this.present(c, k)) best = s;
+      }
+      return best === null ? null : this.b.y + best;
+    }
+    const k = Math.round(rel / FLOOR);
+    return Math.abs(k * FLOOR - rel) < STEP_UP * 1.6 && this.present(c, k) ? this.b.y + k * FLOOR : null;
+  }
+
+  /** Where a person moving to (x, z) from height `y` ends up standing; null when something is in the way. */
+  static step(near: Interior[], x: number, z: number, y: number, ground: Ground): number | null {
+    let floor: number | null = null, over = false;
+    for (const i of near) {
+      const c = i.cellAt(x, z), rel = y - i.b.y;
+      const level = clamp(Math.floor((rel + 0.35) / FLOOR), 0, i.b.floors - 1);
+      for (const s of i.floor(level).solids) if (x > s.x0 - RADIUS && x < s.x1 + RADIUS && z > s.z0 - RADIUS && z < s.z1 + RADIUS) return null;
+      if (c < 0 || !i.planned(c, 0)) continue;
+      // Rubble where the ground floor used to be.
+      if (rel < 1 && !i.present(c, 0)) continue;
+      over = true;
+      floor = i.support(x, z, y);
+    }
+    if (over) return floor;
+    const g = ground(x, z);
+    return g > -0.9 && g - y < 1.3 && y - g < 1.6 ? g : null;
+  }
+
+  /** Waypoints between two spots, through doors and up the stairs; empty when there is no way. */
+  route(from: { cell: number; floor: number }, to: { cell: number; floor: number }): [number, number, number][] {
+    const start = from.floor * this.layer + from.cell, goal = to.floor * this.layer + to.cell;
+    const back = new Map<number, number>([[start, -1]]), queue = [start];
+    for (let k = 0; k < queue.length && !back.has(goal); k++) {
+      const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.floor(y);
+      const visit = (n: number): void => { if (!back.has(n)) { back.set(n, at); queue.push(n); } };
+      for (let s = 0; s < 4; s++) {
+        const n = this.next(c, s), e = this.edge(f, c, y, s);
+        if ((e === 0 || e === 2) && n !== this.stairs && c !== this.stairs && this.present(n, y)) visit(y * this.layer + n);
+      }
+      if (c === this.landing) for (const d of [-1, 1]) if (y + d >= 0 && y + d <= this.top && this.present(this.stairs, Math.min(y, y + d))) visit((y + d) * this.layer + c);
+    }
+    if (!back.has(goal)) return [];
+    const nodes: number[] = [];
+    for (let n = goal; n !== -1; n = back.get(n)!) nodes.unshift(n);
+    const out: [number, number, number][] = [];
+    const base = (n: number): number => this.b.y + Math.floor(n / this.layer) * FLOOR;
+    nodes.forEach((n, k) => {
+      const p = nodes[k - 1], [x, z] = this.centre(n % this.layer);
+      if (k && Math.floor(p / this.layer) !== Math.floor(n / this.layer)) {
+        const up = n > p, low = Math.min(base(n), base(p)), way = this.flights().map(([a, h, b]): [number, number, number] => [a, low + h, b]);
+        out.push(...(up ? way : way.reverse()));
+      } else if (k) { const [px, pz] = this.centre(p % this.layer); out.push([(x + px) / 2, base(n), (z + pz) / 2]); }
+      out.push([x, base(n), z]);
+    });
+    return out;
+  }
+  private flights(): [number, number, number][] {
+    const [cx, cz] = this.centre(this.stairs), [dx, dz] = DIR[this.stairSide], run = this.run(), q = 0.7;
+    const p = (u: number, v: number, h: number): [number, number, number] => [cx + dx * (run / 2 - v) - dz * u, h, cz + dz * (run / 2 - v) + dx * u];
+    return [p(-q, 0, 0), p(-q, FIRST_STEP, 0), p(-q, run - LANDING, 1.5), p(-q, run - LANDING / 2, 1.5), p(q, run - LANDING / 2, 1.5), p(q, run - LANDING, 1.5), p(q, FIRST_STEP, 3), p(q, 0, 3)];
+  }
+
+  /** Every place someone can be at, on all floors that can be reached. */
+  spots(): Spot[] {
+    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots); }
+    return this.all;
+  }
+  private all: Spot[] | null = null;
+
+  // ---- mesh ---------------------------------------------------------------------------------------
+
+  write(m: MeshWriter, from: number, to: number): void {
+    const { b, layer } = this;
+    m.slot = b.slot; m.flags = 0;
+    for (let y = Math.max(0, from); y <= Math.min(b.floors - 1, to); y++) {
+      const f = this.floor(y);
+      for (const p of f.pieces) {
+        m.lamp = this.centre(p.cell);
+        if (p.mat === In.Soft) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
+        else m.box(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat, p.y0 > b.y + y * FLOOR + 0.3);
+      }
+      m.lamp = null;
+      const lo = b.y + y * FLOOR, hi = lo + FLOOR;
+      for (const { cell, side, type } of f.panes) {
+        const state = (b.glass[y * layer + cell] >> (side * 2)) & 3;
+        if (!state) continue;
+        const [cx, cz] = this.centre(cell), [dx, dz] = DIR[side], x = cell % this.nx, z = Math.floor(cell / this.nx);
+        const px = cx + dx * (this.sx / 2 - 0.05), pz = cz + dz * (this.sz / 2 - 0.05), k = dx ? z : x;
+        const ax = dx ? px : cx - this.sx / 2, bx = dx ? px : cx + this.sx / 2, az = dz ? pz : cz - this.sz / 2, bz = dz ? pz : cz + this.sz / 2;
+        m.flags = state | type << 2;
+        m.quad([ax, lo, az], [bx, lo, bz], [bx, hi, bz], [ax, hi, az], [dx, 0, dz], C.white, In.Pane, [k, y, k + 1, y + 1]);
+        m.flags = 0;
+      }
+    }
+  }
+}
+
+const cache = new WeakMap<Building, Interior>();

@@ -1,0 +1,363 @@
+use crate::catalog::*;
+use crate::map::terrain;
+use crate::people::WAGE;
+use crate::types::*;
+use crate::world::World;
+
+const SALES_TAX: f64 = 0.05;
+
+impl World {
+    /// The state pays; when the treasury is empty it issues money, and `minted` records it.
+    pub fn state_pays(&mut self, country: u16, amount: f64) -> f64 {
+        let Some(c) = self.countries.get_mut(country as usize) else { return 0.0 };
+        if c.cash < amount {
+            let issue = amount - c.cash;
+            c.cash += issue;
+            self.minted += issue;
+        }
+        c.cash -= amount;
+        amount
+    }
+
+    pub fn city_pays(&mut self, city: u16, amount: f64) -> f64 {
+        let Some(k) = city.checked_sub(1).map(|k| k as usize).filter(|&k| k < self.cities.len()) else { return 0.0 };
+        if self.cities[k].cash < amount {
+            let country = self.cities[k].country;
+            let grant = self.state_pays(country, amount - self.cities[k].cash.max(0.0) + 500.0);
+            self.cities[k].cash += grant;
+        }
+        self.cities[k].cash -= amount;
+        amount
+    }
+
+    fn tax(&self, city: u16) -> f64 {
+        self.cities
+            .get(city.wrapping_sub(1) as usize)
+            .and_then(|c| self.countries.get(c.country as usize))
+            .map_or(0.13, |c| c.tax as f64)
+    }
+
+    /// Salary for a finished shift and everything the shift produced.
+    pub fn pay_shift(&mut self, i: usize, place: Handle) {
+        let Some(b) = self.b(place) else { return };
+        let (def, company, city, powered) = (self.def(b).clone(), b.company, b.city, b.powered);
+        let health = b.integrity();
+        let skill = self.people[i].skill;
+        let gross = WAGE * (0.6 + 0.4 * skill as f64);
+        let k = city.wrapping_sub(1) as usize;
+        if k >= self.cities.len() {
+            return;
+        }
+        let paid = if def.public {
+            match def.role {
+                Role::Barracks | Role::AirDefense | Role::DroneBase | Role::Government => {
+                    let country = self.cities[k].country;
+                    self.state_pays(country, gross)
+                }
+                _ => self.city_pays(city, gross),
+            }
+        } else {
+            let Some(c) = self.companies.get_mut(company.wrapping_sub(1) as usize) else {
+                self.quit_job(i);
+                return;
+            };
+            let paid = gross.min(c.cash.max(0.0));
+            c.cash -= paid;
+            c.spent += paid;
+            paid
+        };
+        let tax = paid * self.tax(city);
+        self.people[i].money += paid - tax;
+        self.cities[k].cash += tax;
+        self.people[i].skill = (skill + 0.001).min(2.0);
+        if paid < gross * 0.5 {
+            self.quit_job(i);
+        }
+        if def.role == Role::Producer {
+            let q = def.rate * skill * health * if powered { 1.0 } else if def.output as usize == FOOD { 0.7 } else { 0.35 };
+            self.produce(k, company, &def, q);
+        }
+    }
+
+    fn produce(&mut self, k: usize, company: u16, def: &Def, mut q: f32) {
+        let city = &mut self.cities[k];
+        let Some(firm) = self.companies.get_mut(company.wrapping_sub(1) as usize) else { return };
+        if def.input_rate > 0.0 {
+            let good = def.input as usize;
+            q = q.min(city.stock[good] / def.input_rate);
+            let need = q * def.input_rate;
+            let cost = (need * city.price[good]) as f64;
+            let part = if cost > 0.0 { (firm.cash / cost).clamp(0.0, 1.0) } else { 1.0 };
+            q *= part as f32;
+            city.stock[good] -= need * part as f32;
+            firm.cash -= cost * part;
+            firm.spent += cost * part;
+            city.market += cost * part;
+        }
+        let good = def.output as usize;
+        let value = (q * city.price[good] * 0.85) as f64;
+        let paid = value.min(city.market.max(0.0));
+        city.market -= paid;
+        firm.cash += paid;
+        firm.income += paid;
+        city.stock[good] += q;
+    }
+
+    /// Retail purchase: the market gets the wholesale price, the shop its margin, the city the tax.
+    pub fn buy(&mut self, i: usize, place: Handle, good: usize, want: f32, markup: f32) {
+        let Some((company, bcity)) = self.b(place).map(|b| (b.company, b.city)) else { return };
+        let Some(city) = self.cities.get_mut(bcity.wrapping_sub(1) as usize) else { return };
+        let price = (city.price[good] * markup) as f64 * (1.0 + SALES_TAX);
+        let c = &mut self.people[i];
+        let mut q = want.min(city.stock[good]).min((c.money / price) as f32).max(0.0);
+        if good == FOOD {
+            q = q.floor();
+        }
+        if q <= 0.0 {
+            return;
+        }
+        let total = q as f64 * price;
+        let wholesale = (q * city.price[good]) as f64;
+        let tax = total * SALES_TAX / (1.0 + SALES_TAX);
+        c.money -= total;
+        city.stock[good] -= q;
+        city.cash += tax;
+        city.market += wholesale;
+        let margin = total - tax - wholesale;
+        match self.companies.get_mut(company.wrapping_sub(1) as usize) {
+            Some(f) => {
+                f.cash += margin;
+                f.income += margin;
+            }
+            None => city.market += margin,
+        }
+        match good {
+            FOOD if markup > 2.0 => {
+                c.hunger = (c.hunger - 0.8).max(0.0);
+                c.joy = (c.joy + 0.15).min(1.0);
+            }
+            FOOD => c.meals = (c.meals + q as u8).min(30),
+            _ => c.joy = (c.joy + 0.12 * q).min(1.0),
+        }
+    }
+
+    /// Utilities, and support for people without income.
+    pub fn pay_bills(&mut self, i: usize, city: u16) {
+        let Some(k) = city.checked_sub(1).map(|k| k as usize).filter(|&k| k < self.cities.len()) else { return };
+        let bill = self.people[i].money.clamp(0.0, 4.0);
+        self.people[i].money -= bill;
+        self.cities[k].cash += bill;
+        if self.people[i].job == 0 {
+            let help = self.city_pays(city, 8.0 + 4.0 * self.cities[k].price[FOOD] as f64);
+            self.people[i].money += help;
+        }
+        // The wealthy deposit part of their savings with local business.
+        let extra = self.people[i].money - 3000.0;
+        if extra > 0.0 {
+            self.people[i].money -= extra * 0.1;
+            self.cities[k].market += extra * 0.1;
+        }
+        if !self.people[i].has_car && self.people[i].money > 1500.0 {
+            self.people[i].money -= 900.0;
+            self.cities[k].market += 900.0;
+            self.people[i].has_car = true;
+        }
+    }
+
+    /// Free food from the city for a hungry person.
+    pub fn food_aid(&mut self, city: u16, want: f32) -> u8 {
+        let Some(k) = city.checked_sub(1).map(|k| k as usize).filter(|&k| k < self.cities.len()) else { return 0 };
+        let q = want.min(self.cities[k].stock[FOOD]).floor().max(0.0);
+        let price = (q * self.cities[k].price[FOOD]) as f64;
+        self.city_pays(city, price);
+        self.cities[k].stock[FOOD] -= q;
+        self.cities[k].market += price;
+        q as u8
+    }
+
+    pub fn found_company(&mut self, building: usize, owner: Handle) {
+        let b = &self.buildings[building];
+        let (city, kind, h) = (b.city, b.kind, self.bh(building));
+        let k = city.wrapping_sub(1) as usize;
+        if k >= self.cities.len() || self.defs[kind as usize].public {
+            return;
+        }
+        // Start capital: a city loan counted as part of the money supply.
+        let country = self.cities[k].country;
+        let jobs = self.defs[kind as usize].jobs as f64;
+        let cash = self.state_pays(country, jobs * WAGE * 6.0 + 500.0);
+        let seed = self.rng.next();
+        let firm = Company {
+            alive: true,
+            seed,
+            city,
+            owner,
+            cash,
+            income: 0.0,
+            spent: 0.0,
+            losses: 0,
+            kind,
+            buildings: vec![h],
+        };
+        let id = match self.companies.iter().position(|c| !c.alive) {
+            Some(id) => {
+                self.companies[id] = firm;
+                id
+            }
+            None if self.companies.len() < 60_000 => {
+                self.companies.push(firm);
+                self.companies.len() - 1
+            }
+            None => return,
+        };
+        self.buildings[building].company = id as u16 + 1;
+        let (x, z) = self.center_of(building);
+        self.emit(Event::CompanyFounded, x, 0.0, z, id as f32, 0.0, 0.0);
+    }
+
+    fn close_company(&mut self, id: usize) {
+        let c = &mut self.companies[id];
+        c.alive = false;
+        let (cash, city) = (std::mem::take(&mut c.cash), c.city);
+        for h in std::mem::take(&mut c.buildings) {
+            if let Some(b) = self.b_mut(h) {
+                b.company = 0;
+            }
+        }
+        if let Some(c) = self.cities.get_mut(city.wrapping_sub(1) as usize) {
+            c.market += cash;
+        }
+        self.emit(Event::Bankruptcy, 0.0, 0.0, 0.0, id as f32, city as f32, 0.0);
+    }
+
+    /// Books of one company, once a day.
+    pub fn company_day(&mut self, id: usize) {
+        if !self.companies[id].alive {
+            return;
+        }
+        let city = self.companies[id].city;
+        let rate = self.tax(city);
+        let energy: f64 = self.companies[id].buildings.iter().filter_map(|&h| self.b(h)).map(|b| self.def(b).demand as f64 * 0.1).sum();
+        let c = &mut self.companies[id];
+        let energy = energy.min(c.cash.max(0.0));
+        c.cash -= energy;
+        c.spent += energy;
+        let profit = c.income - c.spent;
+        let tax = (profit * rate).max(0.0).min(c.cash.max(0.0));
+        c.cash -= tax;
+        c.losses = if profit < 0.0 { c.losses + 1 } else { 0 };
+        c.income = 0.0;
+        c.spent = 0.0;
+        let reserve = c.buildings.len() as f64 * 6000.0 + 4000.0;
+        let dividend = ((c.cash - reserve) * 0.25).max(0.0);
+        let owner = c.owner;
+        c.cash -= dividend;
+        let broke = c.buildings.is_empty() || (c.losses > 6 && c.cash < 200.0);
+        if let Some(t) = self.cities.get_mut(city.wrapping_sub(1) as usize) {
+            t.cash += tax + energy;
+        }
+        if let Some(p) = self.p_mut(owner).filter(|p| p.state != State::Corpse) {
+            p.money += dividend;
+        } else if let Some(t) = self.cities.get_mut(city.wrapping_sub(1) as usize) {
+            t.market += dividend;
+        }
+        if broke {
+            self.close_company(id);
+        }
+    }
+
+    /// Prices follow the ratio between stock and what the city consumes.
+    pub fn market_day(&mut self, k: usize) {
+        let people = self.cities[k].stats.people as f32;
+        const DAYS: [f32; GOOD_COUNT] = [10.0, 3.0, 2.0, 3.0, 0.4, 2.0];
+        let country = self.cities[k].country;
+        let c = &mut self.cities[k];
+        for g in 0..GOOD_COUNT {
+            let target = (people * DAYS[g]).max(20.0);
+            let gap = ((target - c.stock[g]) / target).clamp(-1.0, 1.0);
+            c.price[g] = (c.price[g] * (1.0 + 0.08 * gap)).clamp(BASE_PRICE[g] * 0.5, BASE_PRICE[g] * 2.5);
+        }
+        c.stock[SERVICE] *= 0.7;
+        // Food spoils above a two-month reserve.
+        c.stock[FOOD] = c.stock[FOOD].min(people * 60.0 + 200.0);
+        for g in [GOODS, MATERIALS, FUEL, ARMS] {
+            c.stock[g] = c.stock[g].min(people * 20.0 + 500.0);
+        }
+        // State arms orders and money to keep the wholesale market liquid.
+        let arms = (c.stock[ARMS] * 0.1).min(20.0) as f64 * c.price[ARMS] as f64;
+        let share = (c.cash - people as f64 * 40.0).max(0.0) * 0.2;
+        c.cash -= share;
+        let floor = people as f64 * 120.0;
+        let lack = (floor - c.market).max(0.0) * 0.5 + arms;
+        if let Some(s) = self.countries.get_mut(country as usize) {
+            s.cash += share;
+        }
+        let paid = self.state_pays(country, lack);
+        self.cities[k].market += paid;
+        // An overfull market returns money to the state.
+        let over = (self.cities[k].market - floor * 1.5).max(0.0) * 0.2;
+        self.cities[k].market -= over;
+        if let Some(s) = self.countries.get_mut(country as usize) {
+            s.cash += over;
+        }
+    }
+
+    /// Goods flow from cheap to expensive cities, except across a front line.
+    pub fn trade_day(&mut self) {
+        let n = self.cities.len();
+        for a in 0..n {
+            for step in 1..=3.min(n.saturating_sub(1)) {
+                let b = (a + step) % n;
+                if !self.cities[a].alive || !self.cities[b].alive {
+                    continue;
+                }
+                let (ca, cb) = (self.cities[a].country as usize, self.cities[b].country as usize);
+                if ca != cb && self.countries[ca].war[cb] {
+                    continue;
+                }
+                for g in 0..SERVICE {
+                    let (from, to) = if self.cities[a].price[g] < self.cities[b].price[g] { (a, b) } else { (b, a) };
+                    if self.cities[to].price[g] < self.cities[from].price[g] * 1.05 {
+                        continue;
+                    }
+                    let price = (self.cities[from].price[g] + self.cities[to].price[g]) as f64 * 0.5;
+                    let reserve = self.cities[from].stats.people as f32 * if g == FOOD { 6.0 } else { 0.5 };
+                    let q = ((self.cities[from].stock[g] - reserve) * 0.25)
+                        .max(0.0)
+                        .min((self.cities[to].market.max(0.0) * 0.2 / price) as f32);
+                    let paid = q as f64 * price;
+                    self.cities[from].stock[g] -= q;
+                    self.cities[to].stock[g] += q;
+                    self.cities[to].market -= paid;
+                    self.cities[from].market += paid;
+                }
+            }
+        }
+    }
+
+    /// Pays for construction out of the city budget; materials come from the market.
+    pub fn pay_construction(&mut self, k: usize, cost: f32) -> bool {
+        if self.cities[k].stock[MATERIALS] < cost {
+            return false;
+        }
+        let price = (cost * self.cities[k].price[MATERIALS]) as f64;
+        self.city_pays(k as u16 + 1, price);
+        let c = &mut self.cities[k];
+        c.stock[MATERIALS] -= cost;
+        c.market += price;
+        true
+    }
+
+    pub fn clear_ruins(&mut self, k: usize) {
+        let (cx, cz) = (self.cities[k].cx, self.cities[k].cz);
+        for _ in 0..40 {
+            let (x, z) = (cx + self.rng.below(81) as i32 - 40, cz + self.rng.below(81) as i32 - 40);
+            if let Some(i) = self.map.idx(x, z) {
+                if matches!(self.map.kind[i], terrain::RUBBLE | terrain::SCORCHED) && self.map.building[i] == 0 {
+                    self.map.kind[i] = self.map.natural_kind(i);
+                    self.map.touch(i);
+                }
+            }
+        }
+    }
+}

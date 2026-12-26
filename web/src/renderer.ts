@@ -1,0 +1,905 @@
+import { Interior } from './interior';
+import { Occupants } from './occupants';
+import { SOUND } from './protocol';
+import { SpriteAtlas } from './atlas';
+import { smokeSources, writeBuilding, type Building } from './buildings';
+import type { Camera } from './camera';
+import { Program, texture, type GL } from './gl';
+import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, type Vec3 } from './math';
+import { MeshWriter } from './mesh';
+import * as models from './models';
+import { P, Particles } from './particles';
+import { AGENT_WORDS, CELL, CHUNK, DEBRIS_WORDS, EVENT_WORDS, EventKind, HEADER, PROJECTILE_WORDS, type Frame, type GameEvent } from './protocol';
+import * as S from './shaders';
+
+export type Quality = 'low' | 'medium' | 'high';
+const PROFILE = {
+  low: { shadows: false, trees: 260, near: 45, scale: 0.75, detail: 420 },
+  medium: { shadows: true, trees: 480, near: 80, scale: 1, detail: 700 },
+  high: { shadows: true, trees: 900, near: 130, scale: 1.5, detail: 1100 },
+};
+const SHADOW = 2048;
+
+interface Model { vao: WebGLVertexArrayObject; count: number }
+interface Chunk {
+  x: number; z: number; lo: number; hi: number;
+  vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
+  dirty: boolean; slots: Set<number>; propsDirty: boolean;
+  props: { model: Model; count: number; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
+}
+export interface Hud { fps: number; draws: number; triangles: number; scale: number }
+
+export class Renderer {
+  readonly gl: GL;
+  readonly particles: Particles;
+  size = 0;
+  heights = new Float32Array(0);
+  cells = new Uint32Array(0);
+  readonly buildings = new Map<number, Building>();
+  flags: Uint8Array = new Uint8Array(0);
+  quality: Quality = 'high';
+  /** Lets the renderer lower `quality` when a smaller resolution is not enough. */
+  adaptive = true;
+  politics = 0;
+  readonly occupants = new Occupants();
+  private occupantVbo: WebGLBuffer | null = null;
+  private occupantVao: WebGLVertexArrayObject | null = null;
+  /** Rooms of the buildings next to the camera. */
+  private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number }>();
+  private readonly open = new Int32Array(4).fill(-1);
+  /** Pressure fronts on screen: centre and radius, zero when idle. */
+  private readonly waves = new Float32Array(16);
+  private readonly waveReach = new Float32Array(4);
+  private nextWave = 0;
+  private lastFrame = -1e9;
+  private frameMs = 0;
+  hud: Hud = { fps: 0, draws: 0, triangles: 0, scale: 1 };
+  hour = 12;
+  private night = 0;
+  private words: Uint32Array = new Uint32Array(HEADER);
+  private floats: Float32Array = new Float32Array(this.words.buffer);
+  private alpha = 0;
+  private clock = 0;
+  private readonly programs: Record<string, Program> = {};
+  private readonly models: Record<string, Model & { data: Float32Array; vbo: WebGLBuffer }> = {};
+  private chunks: Chunk[] = [];
+  private per = 0;
+  private cellTex!: WebGLTexture; private heightTex!: WebGLTexture; private flagTex!: WebGLTexture;
+  private readonly shadowTex: WebGLTexture; private readonly shadowFbo: WebGLFramebuffer;
+  private readonly agentVbo: WebGLBuffer; private readonly propVbo: WebGLBuffer;
+  private readonly grids: { vao: WebGLVertexArrayObject; count: number }[] = [];
+  private readonly quad: WebGLVertexArrayObject; private readonly empty: WebGLVertexArrayObject;
+  private readonly writer = new MeshWriter();
+  private readonly agentVaos = new Map<string, WebGLVertexArrayObject>();
+  private readonly propVaos = new Map<string, WebGLVertexArrayObject>();
+  private readonly flashes = new Float32Array(24);
+  private readonly flashLife = new Float32Array(6);
+  private readonly atlas: SpriteAtlas;
+  private spriteVbo: WebGLBuffer; private spriteVao: WebGLVertexArrayObject; private spriteCount = 0; private spritesDirty = true;
+  private readonly shotVbo: WebGLBuffer; private readonly shotVao: WebGLVertexArrayObject;
+  private low: { fbo: WebGLFramebuffer; tex: WebGLTexture; depth: WebGLRenderbuffer; w: number; h: number } | null = null;
+  private readonly smokers = new Map<number, [number, number, number, number][]>();
+  private smokeAt = 0;
+  private slow = 0;
+  private readonly countries = new Float32Array(192);
+  private readonly uniforms = new Float32Array(192);
+  private propData = new Float32Array(4096 * 12);
+
+  constructor(readonly canvas: HTMLCanvasElement) {
+    const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance', stencil: false });
+    if (!gl) throw new Error('WebGL2 не поддерживается этим браузером');
+    this.gl = gl;
+    const add = (name: string, vs: string, fs: string): void => { this.programs[name] = new Program(gl, vs, fs); };
+    add('terrain', S.TERRAIN_VS, S.TERRAIN_FS); add('water', S.WATER_VS, S.WATER_FS);
+    add('building', S.BUILDING_VS, S.BUILDING_FS); add('buildingShadow', S.BUILDING_VS, S.EMPTY_FS);
+    add('agent', S.AGENT_VS, S.SHADE_FS); add('agentShadow', S.AGENT_VS, S.EMPTY_FS);
+    add('prop', S.PROP_VS, S.SHADE_FS); add('propShadow', S.PROP_VS, S.EMPTY_FS);
+    add('sky', S.SKY_VS, S.SKY_FS); add('particle', S.PARTICLE_VS, S.PARTICLE_FS);
+    add('pixelGround', S.SKY_VS, S.PIXEL_GROUND_FS); add('pixelBuilding', S.PIXEL_BUILDING_VS, S.PIXEL_BUILDING_FS);
+    add('pixelAgent', S.PIXEL_AGENT_VS, S.PIXEL_AGENT_FS); add('pixelShot', S.PIXEL_SHOT_VS, S.PIXEL_SHOT_FS); add('blit', S.SKY_VS, S.BLIT_FS);
+
+    this.particles = new Particles(gl);
+    this.atlas = new SpriteAtlas(gl);
+    this.empty = gl.createVertexArray()!;
+    this.quad = gl.createVertexArray()!;
+    gl.bindVertexArray(this.quad);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    for (const step of [1, 2, 4]) this.grids.push(this.grid(step));
+    const build = { person: models.person(), personFar: models.personFar(), car: models.car(), tank: models.tank(), drone: models.drone(), missile: models.missile(), chunk: models.chunk(), broadleaf: models.broadleaf(), conifer: models.conifer(), broadleafFar: models.broadleafFar(), coniferFar: models.coniferFar(), lamp: models.lamp() };
+    for (const [name, m] of Object.entries(build)) {
+      const vbo = gl.createBuffer()!, data = new Float32Array(m.data);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      this.models[name] = { vao: this.empty, count: m.count, data, vbo };
+    }
+    this.agentVbo = gl.createBuffer()!;
+    this.propVbo = gl.createBuffer()!;
+    this.shotVbo = gl.createBuffer()!;
+    this.shotVao = this.instanced(this.shotVbo, [[0, 4]], 16);
+    this.spriteVbo = gl.createBuffer()!;
+    this.spriteVao = this.instanced(this.spriteVbo, [[0, 4], [1, 4], [2, 3]], 44);
+
+    this.shadowTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW, SHADOW);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    this.shadowFbo = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shadowTex, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (let k = 0; k < 64; k++) {
+      const h = (k * 0.618034) % 1;
+      const c = [0, 1, 2].map((i) => clamp(Math.abs(((h + (3 - i) / 3) % 1) * 6 - 3) - 1, 0, 1) * 0.62 + 0.2);
+      this.countries.set(c, k * 3);
+      this.uniforms.set(c.map((v) => v * 0.42 + 0.12), k * 3);
+    }
+  }
+
+  private instanced(vbo: WebGLBuffer, attrs: [number, number][], stride: number): WebGLVertexArrayObject {
+    const gl = this.gl, vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    let at = 0;
+    for (const [loc, n] of attrs) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride, at);
+      gl.vertexAttribDivisor(loc, 1);
+      at += n * 4;
+    }
+    gl.bindVertexArray(null);
+    return vao;
+  }
+
+  private grid(step: number): { vao: WebGLVertexArrayObject; count: number } {
+    const gl = this.gl, n = CHUNK / step, v: number[] = [], idx: number[] = [];
+    for (let z = 0; z <= n; z++) for (let x = 0; x <= n; x++) v.push(x * step, z * step, 0);
+    const w = n + 1;
+    // The diagonal matches `Map::ground` in the core.
+    for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) {
+      const a = z * w + x, b = a + 1, c = a + w, d = c + 1;
+      idx.push(a, c, d, a, d, b);
+    }
+    // Skirts hide the cracks between levels of detail.
+    const rim: number[] = [];
+    for (let k = 0; k < n; k++) rim.push(k);
+    for (let k = 0; k < n; k++) rim.push(k * w + n);
+    for (let k = n; k > 0; k--) rim.push(n * w + k);
+    for (let k = n; k > 0; k--) rim.push(k * w);
+    const base = v.length / 3;
+    for (const r of rim) v.push(v[r * 3], v[r * 3 + 1], 1);
+    for (let k = 0; k < rim.length; k++) {
+      const j = (k + 1) % rim.length;
+      idx.push(rim[k], rim[j], base + j, rim[k], base + j, base + k);
+    }
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, count: idx.length };
+  }
+
+  // ---- world data ---------------------------------------------------------------------------
+
+  reset(size: number): void {
+    const gl = this.gl;
+    for (const c of this.chunks) this.freeChunk(c);
+    for (const t of [this.cellTex, this.heightTex, this.flagTex]) if (t) gl.deleteTexture(t);
+    this.size = size;
+    this.per = Math.ceil(size / CHUNK);
+    this.heights = new Float32Array((size + 1) * (size + 1));
+    this.cells = new Uint32Array(size * size);
+    this.buildings.clear();
+    this.occupants.clear();
+    for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
+    this.rooms.clear();
+    this.smokers.clear();
+    this.cellTex = texture(gl, gl.RGBA8UI, size, size, gl.NEAREST);
+    this.heightTex = texture(gl, gl.R32F, size + 1, size + 1, gl.NEAREST);
+    this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
+    this.chunks = [];
+    for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
+      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [] });
+    }
+    this.spritesDirty = true;
+  }
+
+  private freeChunk(c: Chunk): void {
+    const gl = this.gl;
+    if (c.vao) gl.deleteVertexArray(c.vao);
+    if (c.vbo) gl.deleteBuffer(c.vbo);
+    this.freeProps(c);
+  }
+  private freeProps(c: Chunk): void {
+    for (const p of c.props) { this.gl.deleteBuffer(p.vbo); this.gl.deleteVertexArray(p.vao); if (p.far) this.gl.deleteVertexArray(p.far.vao); }
+    c.props = [];
+  }
+
+  /** Same surface as the terrain mesh, for cameras and picking. */
+  ground = (x: number, z: number): number => {
+    const n = this.size;
+    if (!n) return 0;
+    const gx = clamp(x / CELL, 0, n - 0.001), gz = clamp(z / CELL, 0, n - 0.001);
+    const xi = Math.floor(gx), zi = Math.floor(gz), fx = gx - xi, fz = gz - zi, w = n + 1, h = this.heights;
+    const a = h[zi * w + xi], b = h[zi * w + xi + 1], c = h[(zi + 1) * w + xi], d = h[(zi + 1) * w + xi + 1];
+    return fx >= fz ? a + (b - a) * fx + (d - b) * fz : a + (d - c) * fx + (c - a) * fz;
+  };
+
+  apply(f: Frame): void {
+    const gl = this.gl;
+    this.words = f.words;
+    this.floats = new Float32Array(f.words.buffer);
+    this.hour = this.floats[2];
+    if (f.chunks) this.applyChunks(f.chunks);
+    if (f.buildings) this.applyBuildings(f.buildings);
+    this.flags = f.flags;
+    if (f.flags.length) {
+      gl.bindTexture(gl.TEXTURE_2D, this.flagTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      const rows = Math.ceil(f.flags.length / 1024);
+      const padded = new Uint8Array(rows * 1024);
+      padded.set(f.flags);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, Math.min(rows, 64), gl.RED_INTEGER, gl.UNSIGNED_BYTE, padded);
+    }
+    const agents = this.words[4] + this.words[5] + this.words[6] + this.words[7];
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.words, gl.STREAM_DRAW, HEADER, agents * AGENT_WORDS);
+  }
+
+  private applyChunks(data: Uint32Array): void {
+    const gl = this.gl, floats = new Float32Array(data.buffer), n = this.size, w = n + 1;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    let at = 1;
+    for (let k = 0; k < data[0]; k++) {
+      const c = this.chunks[data[at++]];
+      const x0 = c.x * CHUNK, z0 = c.z * CHUNK;
+      const cells = data.subarray(at, at + CHUNK * CHUNK);
+      gl.bindTexture(gl.TEXTURE_2D, this.cellTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, CHUNK, CHUNK, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer, data.byteOffset + at * 4, CHUNK * CHUNK * 4));
+      let trees = false;
+      for (let z = 0; z < CHUNK; z++) for (let x = 0; x < CHUNK; x++) {
+        const v = cells[z * CHUNK + x], i = (z0 + z) * n + x0 + x;
+        // Lamps going dark must not rebuild the forest.
+        if ((this.cells[i] ^ v) & 0x5fff) trees = true;
+        this.cells[i] = v;
+      }
+      at += CHUNK * CHUNK;
+      const side = CHUNK + 1, h = floats.subarray(at, at + side * side);
+      gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, side, side, gl.RED, gl.FLOAT, h);
+      c.lo = 1e9; c.hi = -1e9;
+      for (let z = 0; z < side; z++) for (let x = 0; x < side; x++) {
+        const v = h[z * side + x], i = (z0 + z) * w + x0 + x;
+        if (this.heights[i] !== v) trees = true;
+        this.heights[i] = v;
+        c.lo = Math.min(c.lo, v); c.hi = Math.max(c.hi, v);
+      }
+      if (trees) c.propsDirty = true;
+      at += side * side;
+    }
+  }
+
+  private applyBuildings(d: Uint32Array): void {
+    const f = new Float32Array(d.buffer);
+    let at = 1;
+    for (let k = 0; k < d[0]; k++) {
+      const slot = d[at];
+      const old = this.buildings.get(slot);
+      if (old) { const c = this.chunkOf(old); c.slots.delete(slot); c.dirty = true; this.buildings.delete(slot); this.smokers.delete(slot); }
+      const alive = d[at + 1] === 1;
+      if (alive) {
+        const total = d[at + 6] * 2 * d[at + 7] * 2 * d[at + 8];
+        const b: Building = {
+          slot, kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9],
+          seed: d[at + 10], y: f[at + 11], progress: f[at + 12], handle: d[at + 14], integrity: f[at + 15],
+          modules: new Uint8Array(d.buffer, (at + 16) * 4, total).slice(),
+          glass: new Uint8Array(d.buffer, (at + 16 + Math.ceil(total / 4)) * 4, total).slice(),
+        };
+        at += 16 + Math.ceil(total / 4) * 2;
+        this.buildings.set(slot, b);
+        const c = this.chunkOf(b);
+        c.slots.add(slot);
+        c.dirty = true;
+        const smoke = smokeSources(b);
+        if (smoke.length) this.smokers.set(slot, smoke);
+      } else at += 16;
+    }
+    this.spritesDirty = true;
+  }
+  private chunkOf(b: Building): Chunk { return this.chunks[Math.floor(b.z / CHUNK) * this.per + Math.floor(b.x / CHUNK)]; }
+
+  /** Turns simulation events into light, fire and dust. */
+  effect(e: GameEvent): void {
+    const p = this.particles, t = this.clock, r = (): number => Math.random() * 2 - 1;
+    if (e.kind === EventKind.Explosion) {
+      p.explosion(t, e.x, e.y, e.z, e.a);
+      this.flash(e.x, e.y + 2, e.z, e.a * 2.2);
+      this.waveReach[this.nextWave] = e.a * (4 + Math.min(4, e.b / 150));
+      this.waves.set([e.x, e.y, e.z, 1], this.nextWave * 4);
+      this.nextWave = (this.nextWave + 1) % 4;
+    } else if (e.kind === EventKind.Glass) {
+      for (let k = 0; k < Math.min(60, e.a * 2); k++) p.emit(P.Glass, t, e.x + r() * 6, e.y + Math.random() * 8, e.z + r() * 6, r() * 5, r() * 2, r() * 5, 2 + Math.random(), 0.12, e.y - 2.9);
+    } else if (e.kind === EventKind.Collapse) {
+      for (let k = 0; k < Math.min(40, 6 + e.a * 2); k++) p.emit(P.Dust, t, e.x + r() * 7, e.y + Math.random() * 4, e.z + r() * 7, r() * 7, Math.random() * 3, r() * 7, 2.5 + Math.random() * 3, 2.2);
+    } else if (e.kind === EventKind.Shot) {
+      const y = this.ground(e.a, e.b) + 1.2, d: Vec3 = [e.a - e.x, y - e.y, e.b - e.z], l = Math.hypot(...d) || 1, v = 180;
+      p.emit(P.Tracer, t, e.x, e.y, e.z, (d[0] / l) * v, (d[1] / l) * v, (d[2] / l) * v, Math.max(0.08, l / v), 0.07);
+      p.emit(P.Fire, t, e.x + (d[0] / l) * 0.9, e.y, e.z + (d[2] / l) * 0.9, 0, 0, 0, 0.09, e.c ? 1.4 : 0.22);
+      if (e.c) this.flash(e.x, e.y + 1, e.z, 6);
+    } else if (e.kind === EventKind.Intercept) {
+      p.explosion(t, e.x, e.y, e.z, e.a ? 6 : 2.5);
+      if (e.a) this.flash(e.x, e.y, e.z, 14);
+    } else if (e.kind === EventKind.Meltdown) {
+      for (let k = 0; k < 90; k++) p.emit(P.Smoke, t + k * 0.12, e.x + r() * 6, e.y + 5, e.z + r() * 6, r() * 5, 14 + Math.random() * 10, r() * 5, 14, 9);
+      this.flash(e.x, e.y + 20, e.z, 90);
+    }
+  }
+  private flash(x: number, y: number, z: number, power: number): void {
+    let k = 0;
+    for (let i = 1; i < 6; i++) if (this.flashLife[i] < this.flashLife[k]) k = i;
+    this.flashes.set([x, y, z, power], k * 4);
+    this.flashLife[k] = 1;
+  }
+
+  // ---- frame ----------------------------------------------------------------------------------
+
+  /** `alpha` is the position between the previous and the current simulation frame. */
+  render(cam: Camera, dt: number, alpha: number, hide: number): void {
+    this.alpha = alpha;
+    this.clock += dt;
+    const gl = this.gl;
+    const now = performance.now(), took = now - this.lastFrame;
+    this.lastFrame = now;
+    // Averaging durations, not rates: a few quick frames must not hide the slow ones.
+    if (took < 5000) this.frameMs = lerp(this.frameMs || took, took, 0.1);
+    this.hud.fps = this.frameMs ? 1000 / this.frameMs : 0;
+    this.hud.draws = 0; this.hud.triangles = 0;
+    // Resolution follows the frame rate, so weak machines stay smooth.
+    this.slow = clamp(this.slow + (dt > 0.0225 ? Math.min(8, dt / 0.0225) : -0.4), -60, 40);
+    if (this.slow >= 40) {
+      if (this.hud.scale > 0.61 || this.quality === 'low') this.hud.scale = Math.max(0.5, this.hud.scale - 0.1);
+      else if (this.adaptive) { this.quality = this.quality === 'high' ? 'medium' : 'low'; this.hud.scale = 1; }
+      this.slow = 0;
+    }
+    else if (this.slow <= -60) { this.hud.scale = Math.min(1, this.hud.scale + 0.05); this.slow = 0; }
+    const px = cam.mode === 'pixel' ? devicePixelRatio : Math.min(devicePixelRatio, PROFILE[this.quality].scale) * this.hud.scale;
+    const w = Math.max(1, Math.round(this.canvas.clientWidth * px)), h = Math.max(1, Math.round(this.canvas.clientHeight * px));
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+    cam.width = w; cam.height = h;
+    cam.update(this.ground);
+    for (let k = 0; k < 6; k++) { this.flashLife[k] = Math.max(0, this.flashLife[k] - dt * 3); this.flashes[k * 4 + 3] *= Math.exp(-dt * 6); if (!this.flashLife[k]) this.flashes[k * 4 + 3] = 0; }
+    for (let k = 0; k < 4; k++) {
+      const at = k * 4 + 3;
+      if (this.waves[at] > 0) this.waves[at] += dt * SOUND;
+      if (this.waves[at] > this.waveReach[k]) this.waves[at] = 0;
+    }
+    this.smoke();
+    this.particles.flush();
+    if (!this.size) { gl.clearColor(0.05, 0.08, 0.12, 1); gl.clear(gl.COLOR_BUFFER_BIT); return; }
+    this.enter(cam);
+    this.rebuild(cam);
+    if (cam.mode === 'pixel') this.renderPixel(cam);
+    else this.render3d(cam, hide);
+  }
+
+  private smoke(): void {
+    if (this.clock < this.smokeAt) return;
+    this.smokeAt = this.clock + 0.25;
+    for (const [slot, list] of this.smokers) {
+      if (!((this.flags[slot] ?? 0) & 1)) continue;
+      for (const [x, y, z, s] of list) this.particles.emit(s > 0 ? P.Smoke : P.Steam, this.clock, x + Math.random() - 0.5, y, z + Math.random() - 0.5, Math.random(), 4.5, Math.random() - 0.5, 7, Math.abs(s) * 1.5);
+    }
+    for (let k = 0; k < this.flags.length; k++) if (this.flags[k] & 2) {
+      const b = this.buildings.get(k);
+      if (!b) continue;
+      const x = (b.x + Math.random() * b.w) * CELL, z = (b.z + Math.random() * b.d) * CELL, y = b.y + Math.random() * b.floors * 3;
+      this.particles.emit(P.Fire, this.clock, x, y, z, 0, 2.5, 0, 0.9, 1.3);
+      this.particles.emit(P.Smoke, this.clock, x, y + 1, z, 0, 4, 0, 5, 1.6);
+    }
+  }
+
+  /** Opens the buildings within reach of the camera: doors ajar, rooms and furniture drawn. */
+  private enter(cam: Camera): void {
+    const gl = this.gl, near: [number, Building][] = [];
+    if (cam.mode === 'person' || cam.mode === 'free') {
+      const [x, y, z] = cam.eye;
+      for (const b of this.buildings.values()) {
+        const d = Math.hypot(Math.max(b.x * CELL - x, 0, x - (b.x + b.w) * CELL), Math.max(b.z * CELL - z, 0, z - (b.z + b.d) * CELL));
+        if (d < 13 && y < b.y + b.floors * 3 + 4 && Interior.of(b)) near.push([d, b]);
+      }
+      near.sort((a, b) => a[0] - b[0]);
+      near.length = Math.min(near.length, 3);
+    }
+    cam.close = near.length > 0;
+    this.open.fill(-1);
+    near.forEach(([, b], k) => { this.open[k] = b.slot; });
+    for (const [slot, r] of this.rooms) if (!this.open.includes(slot)) {
+      const b = this.buildings.get(slot);
+      if (b?.open) { b.open = false; this.chunkOf(b).dirty = true; }
+      gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao);
+      this.rooms.delete(slot);
+    }
+    for (const [, b] of near) {
+      if (!b.open) { b.open = true; this.chunkOf(b).dirty = true; }
+      const from = clamp(Math.floor((cam.eye[1] - b.y) / 3), 0, b.floors - 1) - 1;
+      let r = this.rooms.get(b.slot);
+      if (r && r.b === b && r.from === from) continue;
+      const vbo = r?.vbo ?? gl.createBuffer()!, vao = r?.vao ?? this.buildingVao(vbo);
+      this.writer.reset();
+      Interior.of(b)!.write(this.writer, from, from + 2);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, this.writer.data(), gl.DYNAMIC_DRAW);
+      this.rooms.set(b.slot, (r = { b, from, vao, vbo, count: this.writer.count }));
+    }
+  }
+
+  private drawOccupants(p: Program, vp: Mat4, hide: number): void {
+    const o = this.occupants, gl = this.gl;
+    if (!o.count) return;
+    const powered = (this.flags[this.open[0]] ?? 0) & 1;
+    p.use().m('u_vp', vp).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
+    if (!this.occupantVao) {
+      this.occupantVbo = gl.createBuffer()!;
+      this.occupantVao = gl.createVertexArray()!;
+      gl.bindVertexArray(this.occupantVao);
+      this.modelAttribs(this.models.person.vbo);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
+      for (const a of [3, 4, 5]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
+      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 0);
+      gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, 28, 16);
+      gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 28, 24);
+    }
+    gl.bindVertexArray(this.occupantVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, this.models.person.count, o.count);
+    this.hud.draws++; this.hud.triangles += (this.models.person.count / 3) * o.count;
+  }
+
+  private buildingVao(vbo: WebGLBuffer): WebGLVertexArrayObject {
+    const gl = this.gl, vao = gl.createVertexArray()!, s = MeshWriter.STRIDE;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    for (let k = 0; k < 5; k++) gl.enableVertexAttribArray(k);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, s, 0);
+    gl.vertexAttribPointer(1, 4, gl.BYTE, true, s, 12);
+    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, s, 16);
+    gl.vertexAttribPointer(3, 2, gl.FLOAT, false, s, 20);
+    gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, s, 28);
+    gl.bindVertexArray(null);
+    return vao;
+  }
+
+  private rebuild(cam: Camera): void {
+    const gl = this.gl, start = performance.now();
+    const order = this.chunks.filter((c) => c.dirty);
+    if (!order.length || cam.mode === 'pixel') return;
+    const cx = cam.x / CELL / CHUNK - 0.5, cz = cam.z / CELL / CHUNK - 0.5;
+    order.sort((a, b) => Math.hypot(a.x - cx, a.z - cz) - Math.hypot(b.x - cx, b.z - cz));
+    for (const c of order) {
+      const m = this.writer;
+      m.reset();
+      for (const s of c.slots) writeBuilding(m, this.buildings.get(s)!, false);
+      c.count = m.count;
+      for (const s of c.slots) writeBuilding(m, this.buildings.get(s)!, true);
+      c.farAt = c.count; c.farCount = m.count - c.count;
+      if (!c.vao) {
+        c.vbo = gl.createBuffer()!; c.vao = this.buildingVao(c.vbo);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, c.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, m.data(), gl.DYNAMIC_DRAW);
+      c.dirty = false;
+      if (performance.now() - start > 5) break;
+    }
+  }
+
+  private buildProps(c: Chunk): void {
+    const gl = this.gl;
+    c.propsDirty = false;
+    this.freeProps(c);
+    const lists: Record<string, number[]> = { broadleaf: [], conifer: [], lamp: [] };
+    const n = this.size;
+    for (let z = c.z * CHUNK; z < (c.z + 1) * CHUNK; z++) for (let x = c.x * CHUNK; x < (c.x + 1) * CHUNK; x++) {
+      const v = this.cells[z * n + x], kind = v & 255, f = (v >> 8) & 255;
+      if (f & 16) {
+        if ((x + z) % 2 === 0 || x % 3 === 0 && z % 3 === 0) {
+          const s = (x + z) % 2 === 0 ? 1 : -1, px = (x + 0.5) * CELL + 3.3 * s, pz = (z + 0.5) * CELL + 3.3 * s;
+          lists.lamp.push(px, this.ground(px, pz), pz, s > 0 ? -2.36 : 0.78, 1, 1, 1, 0, 0, 0, 0, 1);
+        }
+        continue;
+      }
+      const wild = kind === 4 ? 2 + (hash(x * 31 + z * 977) % 2) : (kind === 3 || kind === 5) && !(f & 64) && rand(x * 733 + z * 91) < 0.05 ? 1 : 0;
+      const park = f & 64 ? 0 : wild;
+      for (let k = 0; k < park; k++) {
+        const s = x * 7919 + z * 104729 + k * 31337;
+        const px = (x + 0.12 + rand(s) * 0.76) * CELL, pz = (z + 0.12 + rand(s + 1) * 0.76) * CELL, size = 0.8 + rand(s + 2) * 0.7;
+        const y = this.ground(px, pz);
+        const pine = rand(Math.floor(x / 5) * 17 + Math.floor(z / 5) * 311) + rand(s + 3) * 0.3 > (y > 9 ? 0.35 : 0.75);
+        const t = rand(s + 4);
+        (pine ? lists.conifer : lists.broadleaf).push(px, y - 0.1, pz, rand(s + 5) * 6.28, size, size * (0.9 + t * 0.35), size, 0,
+          pine ? 0.20 + t * 0.06 : 0.30 + t * 0.16, pine ? 0.34 + t * 0.06 : 0.42 + t * 0.09, pine ? 0.22 : 0.17, 1);
+      }
+    }
+    for (const [name, list] of Object.entries(lists)) {
+      if (!list.length) continue;
+      const vbo = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(list), gl.STATIC_DRAW);
+      const model = this.models[name];
+      const low = this.models[`${name}Far`];
+      c.props.push({ model, count: list.length / 12, vbo, vao: this.propVao(model, vbo, 0), far: low && { model: low, vao: this.propVao(low, vbo, 0) } });
+    }
+  }
+
+  private modelAttribs(vbo: WebGLBuffer): void {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    for (let k = 0; k < 3; k++) gl.enableVertexAttribArray(k);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+  }
+  private propVao(model: Model & { vbo?: WebGLBuffer }, vbo: WebGLBuffer, offset: number): WebGLVertexArrayObject {
+    const gl = this.gl, vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    this.modelAttribs(model.vbo!);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    for (let k = 0; k < 3; k++) {
+      gl.enableVertexAttribArray(3 + k);
+      gl.vertexAttribPointer(3 + k, 4, gl.FLOAT, false, 48, offset + k * 16);
+      gl.vertexAttribDivisor(3 + k, 1);
+    }
+    gl.bindVertexArray(null);
+    return vao;
+  }
+
+  private drawAgents(p: Program, vp: Mat4, hide: number, classes: number[]): void {
+    const gl = this.gl;
+    p.use().m('u_vp', vp).f('u_alpha', this.alpha).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night);
+    this.bindWorld(p);
+    gl.uniform3fv(p.loc('u_uniform'), this.uniforms);
+    gl.vertexAttrib1f(5, -999);
+    const names = ['person', 'personFar', 'car', 'tank'];
+    let offset = 0;
+    for (let k = 0; k < 4; k++) {
+      const count = this.words[4 + k];
+      if (count && classes.includes(k)) {
+        const model = this.models[names[k]];
+        let vao = this.agentVaos.get(names[k]);
+        if (!vao) {
+          this.agentVaos.set(names[k], (vao = gl.createVertexArray()!));
+          gl.bindVertexArray(vao);
+          this.modelAttribs(model.vbo);
+          for (const a of [3, 4]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
+        }
+        gl.bindVertexArray(vao);
+        this.agentPointers(offset);
+        p.i('u_class', k);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, count);
+        this.hud.draws++; this.hud.triangles += (model.count / 3) * count;
+      }
+      offset += count;
+    }
+  }
+  private agentPointers(first: number): void {
+    const gl = this.gl, s = AGENT_WORDS * 4;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, s, first * s);
+    gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, s, first * s + 16);
+  }
+
+  /** Projectiles and debris: few enough to interpolate on the CPU. */
+  private looseObjects(p: Program, vp: Mat4): void {
+    const gl = this.gl, f = this.floats, u = this.words, a = this.alpha;
+    let at = HEADER + (u[4] + u[5] + u[6] + u[7]) * AGENT_WORDS;
+    const shots = u[8], debris = u[9];
+    const need = (shots + debris) * 12;
+    if (!need) return;
+    if (this.propData.length < need) this.propData = new Float32Array(need * 2);
+    const d = this.propData;
+    const lists: [string, number, number][] = [];
+    const order: number[][] = [[], []];
+    for (let k = 0; k < shots; k++) order[u[at + k * PROJECTILE_WORDS + 6] === 0 ? 0 : 1].push(at + k * PROJECTILE_WORDS);
+    let o = 0;
+    for (const [i, name] of ['drone', 'missile'].entries()) {
+      const first = o;
+      for (const s of order[i]) {
+        const v: Vec3 = [f[s + 3] - f[s], f[s + 4] - f[s + 1], f[s + 5] - f[s + 2]], l = Math.hypot(...v) || 1;
+        const kind = u[s + 6], k = kind === 0 ? 1.25 : kind === 3 ? 0.35 : kind === 2 ? 0.8 : kind === 4 ? 1.3 : 1.5;
+        const x = lerp(f[s], f[s + 3], a), y = lerp(f[s + 1], f[s + 4], a), z = lerp(f[s + 2], f[s + 5], a);
+        d.set([x, y, z, Math.atan2(v[0], v[2]), k, k, k, -Math.asin(clamp(v[1] / l, -1, 1)), 0.32, 0.34, 0.36, 1], o * 12);
+        if (vp !== null && (kind === 1 || kind === 2) && Math.random() < 0.6) this.particles.emit(P.Steam, this.clock, x, y, z, 0, 0, 0, 1.6, 0.5);
+        o++;
+      }
+      lists.push([name, first, o - first]);
+    }
+    at += shots * PROJECTILE_WORDS;
+    const first = o;
+    for (let k = 0; k < debris; k++, at += DEBRIS_WORDS) {
+      const g = 0.32 + (k % 7) * 0.035;
+      d.set([lerp(f[at], f[at + 3], a), lerp(f[at + 1], f[at + 4], a), lerp(f[at + 2], f[at + 5], a), f[at + 6], f[at + 8], f[at + 9], f[at + 10], f[at + 7], g * 1.1, g, g * 0.92, 1], o * 12);
+      o++;
+    }
+    lists.push(['chunk', first, debris]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.propVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, d, gl.STREAM_DRAW, 0, o * 12);
+    p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night).i('u_wind', 0);
+    for (const [name, start, count] of lists) {
+      if (!count) continue;
+      const model = this.models[name];
+      let vao = this.propVaos.get(name);
+      if (!vao) this.propVaos.set(name, (vao = this.propVao(model, this.propVbo, 0)));
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.propVbo);
+      for (let k = 0; k < 3; k++) gl.vertexAttribPointer(3 + k, 4, gl.FLOAT, false, 48, start * 48 + k * 16);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, count);
+      this.hud.draws++; this.hud.triangles += (model.count / 3) * count;
+    }
+  }
+
+  private bind(unit: number, tex: WebGLTexture): void {
+    this.gl.activeTexture(this.gl.TEXTURE0 + unit);
+    this.gl.bindTexture(this.gl.TEXTURE_2D, tex);
+  }
+  private bindWorld(p: Program): void { p.i('u_cells', 1).i('u_heights', 2).f('u_n', this.size); }
+
+  private sun(): { dir: Vec3; col: Vec3; sky: Vec3; ground: Vec3; fog: Vec3 } {
+    const a = ((this.hour - 6) / 12) * Math.PI;
+    const h = Math.sin(a);
+    const day = clamp(h * 3.2 + 0.25, 0, 1), warm = clamp(1 - Math.abs(h) * 2.6, 0, 1);
+    this.night = 1 - clamp(h * 4 + 0.5, 0, 1);
+    const moon = h < -0.06;
+    const dir = norm([Math.cos(a) * (moon ? -0.8 : 0.8), Math.max(0.16, Math.abs(h)), 0.42]);
+    const mix = (x: Vec3, y: Vec3, t: number): Vec3 => [lerp(x[0], y[0], t), lerp(x[1], y[1], t), lerp(x[2], y[2], t)];
+    const col = moon ? ([0.16, 0.21, 0.34] as Vec3) : mix(mix([0.1, 0.07, 0.06], [2.5, 2.3, 2.0], day), [2.1, 1.05, 0.5], warm * day);
+    const sky = mix([0.045, 0.07, 0.14], mix([0.52, 0.72, 1.05], [0.55, 0.52, 0.7], warm), day);
+    const fog = mix([0.03, 0.045, 0.085], mix([0.62, 0.74, 0.88], [0.92, 0.56, 0.36], warm * 0.8), day);
+    return { dir, col, sky, ground: mix([0.02, 0.022, 0.03], [0.26, 0.24, 0.2], day), fog };
+  }
+
+  private render3d(cam: Camera, hide: number): void {
+    const gl = this.gl, profile = PROFILE[this.quality], sun = this.sun();
+    this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex);
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    // One shadow map fitted to what matters: the street in first person, the district from above.
+    const iso = cam.mode === 'iso';
+    const span = iso ? clamp(cam.zoom * 1.5, 120, 900) : cam.mode === 'person' ? 170 : clamp((cam.eye[1] - this.ground(cam.eye[0], cam.eye[2])) * 5, 190, 800);
+    const fx = iso ? cam.x : cam.eye[0] + cam.dir[0] * span * 0.36, fz = iso ? cam.z : cam.eye[2] + cam.dir[2] * span * 0.36;
+    const light = lookTo([0, 0, 0], [-sun.dir[0], -sun.dir[1], -sun.dir[2]]);
+    const texel = span / SHADOW, fy = this.ground(fx, fz);
+    const lx = light[0] * fx + light[4] * fy + light[8] * fz, ly = light[1] * fx + light[5] * fy + light[9] * fz;
+    light[12] = -Math.round(lx / texel) * texel; light[13] = -Math.round(ly / texel) * texel; light[14] = -(light[2] * fx + light[6] * fy + light[10] * fz);
+    const shadowVP = mul(ortho(span, span, -600, 600), light);
+    const near = this.chunks.map((c) => {
+      const s = CHUNK * CELL, x0 = c.x * s, z0 = c.z * s;
+      const dx = Math.max(x0 - cam.eye[0], 0, cam.eye[0] - x0 - s), dz = Math.max(z0 - cam.eye[2], 0, cam.eye[2] - z0 - s);
+      return { c, x0, z0, s, dist: Math.hypot(dx, dz, Math.max(0, cam.eye[1] - c.hi) * 0.8) };
+    });
+    const build = (list: typeof near, p: Program, vp: Mat4): void => {
+      p.use().m('u_vp', vp).i('u_flags', 3);
+      for (const { c, dist } of list) {
+        if (!c.vao || !c.count) continue;
+        gl.bindVertexArray(c.vao);
+        const far = dist > profile.detail;
+        gl.drawArrays(gl.TRIANGLES, far ? c.farAt : 0, far ? c.farCount : c.count);
+        this.hud.draws++; this.hud.triangles += (far ? c.farCount : c.count) / 3;
+      }
+    };
+    const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {
+      p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night);
+      for (const { c, dist } of list) {
+        if (dist > reach) continue;
+        if (c.propsDirty) this.buildProps(c);
+        for (const q of c.props) {
+          if (q.model === this.models.lamp && dist > 260) continue;
+          p.i('u_wind', q.model === this.models.lamp ? 0 : 1);
+          const { model, vao } = q.far && dist >= full ? q.far : q;
+          gl.bindVertexArray(vao);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, q.count);
+          this.hud.draws++; this.hud.triangles += (model.count / 3) * q.count;
+        }
+      }
+    };
+    if (profile.shadows) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+      gl.viewport(0, 0, SHADOW, SHADOW);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.5, 3);
+      const cast = near.filter(({ c, x0, z0, s }) => visible(shadowVP, x0, c.lo, z0, x0 + s, c.hi + 45, z0 + s));
+      build(cast, this.programs.buildingShadow, shadowVP);
+      props(cast, this.programs.propShadow, shadowVP, 420, 0);
+      this.drawAgents(this.programs.agentShadow, shadowVP, 0, span < 400 ? [0, 1, 2, 3] : [2, 3]);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    gl.viewport(0, 0, cam.width, cam.height);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    this.bind(4, this.shadowTex);
+    const common = (p: Program): Program => {
+      p.use().f('u_sunDir', ...sun.dir).f('u_sunCol', ...sun.col).f('u_skyCol', ...sun.sky).f('u_groundCol', ...sun.ground).f('u_fogCol', ...sun.fog)
+        .f('u_eye', ...cam.eye).f('u_fog', iso ? 0.35 / (cam.zoom + 900) : 1 / 3400).f('u_night', this.night).f('u_time', this.clock)
+        .m('u_shadowVP', shadowVP).i('u_shadow', 4).f('u_shadowOn', profile.shadows ? 1 : 0).v4('u_flash', this.flashes).v4('u_wave', this.waves);
+      return p;
+    };
+    const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);
+    gl.uniform4iv(common(this.programs.building).loc('u_open'), this.open);
+    build(seen, this.programs.building, cam.vp);
+    for (const r of this.rooms.values()) {
+      gl.bindVertexArray(r.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, r.count);
+      this.hud.draws++; this.hud.triangles += r.count / 3;
+    }
+    common(this.programs.agent);
+    this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
+    this.drawOccupants(this.programs.agent, cam.vp, hide);
+    common(this.programs.prop);
+    this.looseObjects(this.programs.prop, cam.vp);
+    props(seen, common(this.programs.prop), cam.vp, iso ? profile.trees * 1.7 : profile.trees, 60);
+    const terrain = common(this.programs.terrain).m('u_vp', cam.vp).f('u_politics', this.politics);
+    this.bindWorld(terrain);
+    gl.uniform3fv(terrain.loc('u_country'), this.countries);
+    for (const { c, dist } of seen) {
+      const g = this.grids[dist < 500 ? 0 : dist < 1300 ? 1 : 2];
+      terrain.f('u_origin', c.x * CHUNK, c.z * CHUNK);
+      gl.bindVertexArray(g.vao);
+      gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_SHORT, 0);
+      this.hud.draws++; this.hud.triangles += g.count / 3;
+    }
+    const t = Math.tan(cam.fov / 2);
+    gl.depthFunc(gl.LEQUAL);
+    common(this.programs.sky).f('u_right', ...(cam.right.map((v) => v * t * cam.aspect) as Vec3)).f('u_up', ...(cam.up.map((v) => v * t) as Vec3)).f('u_fwd', ...cam.dir);
+    gl.bindVertexArray(this.empty);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    const water = common(this.programs.water).m('u_vp', cam.vp);
+    this.bindWorld(water);
+    gl.bindVertexArray(this.quad);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.drawParticles(cam, sun.sky.map((v, k) => clamp(v * 0.7 + sun.col[k] * 0.25, 0.05, 1.1)) as Vec3);
+    gl.disable(gl.BLEND);
+    this.hud.draws += 3;
+  }
+
+  private drawParticles(cam: Camera, ambient: Vec3, view?: [number, number, number, number]): void {
+    if (!this.particles.alive(this.clock)) return;
+    const gl = this.gl;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    const p = this.programs.particle.use().m('u_vp', cam.vp).f('u_right', ...cam.right).f('u_up', ...cam.up).f('u_clock', this.clock).f('u_ambient', ...ambient).f('u_flat', view ? 1 : 0);
+    if (view) p.f('u_view2', ...view);
+    gl.bindVertexArray(this.particles.vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particles.capacity);
+    gl.depthMask(true);
+    this.hud.draws++;
+  }
+
+  // ---- pixel view -------------------------------------------------------------------------------
+
+  private buildSprites(): void {
+    const gl = this.gl;
+    this.spritesDirty = false;
+    const d: number[] = [];
+    for (const b of this.buildings.values()) {
+      const s = this.atlas.get(b);
+      d.push(b.x * CELL, (b.z + b.d) * CELL - s.h, s.w, s.h, s.x, s.y, s.w, s.h, b.slot, b.integrity, b.progress);
+    }
+    this.spriteCount = d.length / 11;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.DYNAMIC_DRAW);
+  }
+
+  /** Pixels of the art per metre stay whole numbers, so nothing shimmers while moving. */
+  pixelScale(cam: Camera): number {
+    const exact = cam.height / cam.zoom;
+    return exact >= 1 ? Math.max(1, Math.round(exact)) : 1 / Math.min(8, Math.max(1, Math.round(1 / exact)));
+  }
+
+  private renderPixel(cam: Camera): void {
+    const gl = this.gl;
+    this.sun();
+    if (this.spritesDirty) this.buildSprites();
+    const scale = this.pixelScale(cam), size = Math.max(1, scale), metres = Math.max(1, 1 / scale);
+    const w = Math.ceil(cam.width / size) + 2, h = Math.ceil(cam.height / size) + 2;
+    if (!this.low || this.low.w !== w || this.low.h !== h) {
+      if (this.low) { gl.deleteFramebuffer(this.low.fbo); gl.deleteTexture(this.low.tex); gl.deleteRenderbuffer(this.low.depth); }
+      const tex = texture(gl, gl.RGBA8, w, h, gl.NEAREST), fbo = gl.createFramebuffer()!, depth = gl.createRenderbuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      this.low = { fbo, tex, depth, w, h };
+    }
+    const wide = (w - 2) * metres, tall = (h - 2) * metres;
+    const left = cam.x - wide / 2, top = cam.z - tall / 2;
+    const x0 = Math.floor(left / metres) * metres, z0 = Math.floor(top / metres) * metres;
+    // Centre and half size; the vertical half size is negative because z grows downwards.
+    const view: [number, number, number, number] = [x0 + (w * metres) / 2, z0 + (h * metres) / 2, (w * metres) / 2, -(h * metres) / 2];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.low.fbo);
+    gl.viewport(0, 0, w, h);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex); this.bind(5, this.atlas.tex);
+    const ground = this.programs.pixelGround.use().f('u_view2', ...view).f('u_night', this.night).f('u_time', this.clock).f('u_politics', this.politics);
+    this.bindWorld(ground);
+    gl.uniform3fv(ground.loc('u_country'), this.countries);
+    gl.bindVertexArray(this.empty);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.enable(gl.DEPTH_TEST);
+    this.programs.pixelBuilding.use().f('u_view2', ...view).f('u_n', this.size).f('u_night', this.night).f('u_time', this.clock).i('u_atlas', 5).i('u_flags', 3);
+    gl.bindVertexArray(this.spriteVao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.spriteCount);
+    const agent = this.programs.pixelAgent.use().f('u_view2', ...view).f('u_n', this.size).f('u_night', this.night).f('u_alpha', this.alpha).f('u_clock', this.clock);
+    gl.uniform3fv(agent.loc('u_uniform'), this.uniforms);
+    let vao = this.agentVaos.get('pixel');
+    if (!vao) {
+      this.agentVaos.set('pixel', (vao = gl.createVertexArray()!));
+      gl.bindVertexArray(vao);
+      for (const a of [3, 4]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
+    }
+    gl.bindVertexArray(vao);
+    let first = 0;
+    for (let k = 0; k < 4; k++) {
+      const n = this.words[4 + k];
+      if (n) { this.agentPointers(first); agent.i('u_class', k); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n); }
+      first += n;
+    }
+    this.pixelShots(view);
+    gl.disable(gl.DEPTH_TEST);
+    const l = lerp(1, 0.5, this.night);
+    this.drawParticles(cam, [l, l, l], view);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, cam.width, cam.height);
+    gl.disable(gl.BLEND);
+    this.bind(6, this.low.tex);
+    const visW = cam.width / size / w, visH = cam.height / size / h;
+    const shift = Math.round(((left - x0) / metres) * size) / size / w, down = Math.round(((top - z0) / metres) * size) / size / h;
+    this.programs.blit.use().i('u_src', 6).f('u_scale', visW, visH).f('u_shift', shift, 1 - down - visH);
+    gl.bindVertexArray(this.empty);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.hud.draws = 9;
+    this.hud.triangles = (this.spriteCount + first) * 2;
+  }
+
+  private pixelShots(view: [number, number, number, number]): void {
+    const gl = this.gl, f = this.floats, u = this.words, a = this.alpha, d: number[] = [];
+    let at = HEADER + (u[4] + u[5] + u[6] + u[7]) * AGENT_WORDS;
+    for (let k = 0; k < u[8]; k++, at += PROJECTILE_WORDS) {
+      const x = lerp(f[at], f[at + 3], a), y = lerp(f[at + 1], f[at + 4], a), z = lerp(f[at + 2], f[at + 5], a);
+      d.push(x, this.ground(x, z), z, -1, x, y, z, u[at + 6]);
+    }
+    for (let k = 0; k < u[9]; k++, at += DEBRIS_WORDS) d.push(lerp(f[at], f[at + 3], a), lerp(f[at + 1], f[at + 4], a), lerp(f[at + 2], f[at + 5], a), 8);
+    if (!d.length) return;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    this.programs.pixelShot.use().f('u_view2', ...view);
+    gl.bindVertexArray(this.shotVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.shotVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, d.length / 4);
+    gl.disable(gl.BLEND);
+  }
+
+  readEvents(f: Frame): GameEvent[] {
+    const u = f.words, v = new Float32Array(u.buffer);
+    let at = HEADER + (u[4] + u[5] + u[6] + u[7]) * AGENT_WORDS + u[8] * PROJECTILE_WORDS + u[9] * DEBRIS_WORDS;
+    const out: GameEvent[] = [];
+    for (let k = 0; k < u[10]; k++, at += EVENT_WORDS) out.push({ kind: v[at], x: v[at + 1], y: v[at + 2], z: v[at + 3], a: v[at + 4], b: v[at + 5], c: v[at + 6] });
+    return out;
+  }
+}

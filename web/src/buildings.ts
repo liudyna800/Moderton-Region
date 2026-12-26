@@ -9,7 +9,7 @@ export interface Building {
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
   y: number; progress: number; integrity: number;
-  /** One byte per module: bit 0 present, bits 1-2 wear, bits 3-6 opening width, bit 7 destroyed. */
+  /** One byte per module: bit 0 present, bits 1-2 wear, bits 3-6 opening width (15 = fallen facade), bit 7 destroyed. */
   modules: Uint8Array;
   /** Two bits per side N, E, S, W: whole, cracked, broken, boarded. */
   glass: Uint8Array;
@@ -58,7 +58,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const at = (x: number, y: number, z: number): number =>
     x < 0 || z < 0 || y < 0 || x >= nx || z >= nz || y >= floors ? 0 : b.modules[y * layer + z * nx + x];
   const has = (x: number, y: number, z: number): boolean => (at(x, y, z) & 1) === 1;
-  const solid = b.integrity > 0.55 && built;
+  const solid = (b.style === 0 || b.integrity > 0.55) && built;
 
   const wallMat = !built ? Mat.Concrete : b.style === 5 ? Mat.Curtain : Mat.Wall;
   const inside = far ? null : Interior.of(b);
@@ -93,20 +93,37 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
             const key = (j: number): number => {
               const x = alongX ? j : line, z = alongX ? line : j;
               const v = at(x, y, z);
-              if (!(v & 1) || has(x + dx, y, z + dz)) return -1;
-              const open = at(x + dx, y, z + dz) & 128;
-              if (inside?.breached(z * nx + x, y, side)) return 128 + j * 256;
+              // A missing neighbour in the plan is the only place a facade can exist.
+              if (!(v & 1) || (at(x + dx, y, z + dz) & 129)) return -1;
+              if ((b.scars[y * layer + z * nx + x] & (4 << side)) && (v >> 3 & 15) === 15) return 256 + j * 512 + 128;
+              if (inside?.breached(z * nx + x, y, side)) return 128 + j * 512;
               if (y === 0 && side === b.side && inside?.entry === z * nx + x) return 32;
               const c = z * nx + x;
-              if (inside?.blank(c, y)) return 64 | (open ? 16 : 0);
+              if (inside?.blank(c, y)) return 64;
               const blown = inside?.blown(c, y, side);
               const soot = inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1));
-              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3) | (open ? 16 : 0);
+              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
             };
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
-            if (inside && v >= 0 && v & 128) {
+            if (v >= 0 && (v & 384) === 384) {
+              // The panel fell away. Leave the slab edge and a pile at the foot
+              // of the facade, even after the moving debris has settled.
+              const x = alongX ? k : line, z = alongX ? line : k;
+              const px = x0 + (x + .5) * sx + dx * sx / 2, pz = z0 + (z + .5) * sz + dz * sz / 2;
+              const span = alongX ? sx : sz, seed = hash(b.seed + (y * layer + z * nx + x) * 4 + side);
+              const halfX = alongX ? span / 2 : .12, halfZ = alongX ? .12 : span / 2;
+              m.box(px-halfX, hi-.14, pz-halfZ, px+halfX, hi, pz+halfZ, rgb(0x625b54), Mat.Concrete, true);
+              for (let j = 0; j < 9; j++) {
+                const n = seed + j * 5, u = (rand(n) - .5) * span, out = .32 + rand(n+1) * 1.65;
+                const size = .09 + rand(n+2) * .24, cx = px + dx*out - dz*u, cz = pz + dz*out + dx*u;
+                const angle = rand(n+3) * 6.28, c = Math.cos(angle), s = Math.sin(angle);
+                m.move = [c,0,s,cx, 0,1,0,y0, -s,0,c,cz];
+                m.box(-size,-.13,-size*.62,size,size*(1.75-out*.6),size*.62,rand(n+4)<.4 ? wall : rgb(0x766f66),Mat.Concrete);
+              }
+              m.move = null;
+            } else if (inside && v >= 0 && v & 128) {
               // Broken masonry instead of a flat cut; the paint of the room shows on its inner side.
               const x = alongX ? k : line, z = alongX ? line : k, w = alongX ? sx : sz, [px, pz] = inside.centre(z * nx + x), o = (alongX ? sz : sx) / 2, lamp: [number, number] = [px, pz];
               tornPlate(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + FLOOR / 2 + h, pz + dz * (o - d) + dx * u], w, FLOOR, 0.24, hash(b.seed + (y * layer + z * nx + x) * 4 + side),
@@ -114,7 +131,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
             } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
               m.flags = (v & 15) | ((v >>> 20) & 48); m.info = (v >>> 8) & 65535;
-              const mat = v & 16 ? Mat.Interior : v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+              const mat = v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
               const n: [number, number, number] = [dx, 0, dz];
               const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, y + 1];
               const uv: [number, number, number, number] = [k, v0, e, v1];

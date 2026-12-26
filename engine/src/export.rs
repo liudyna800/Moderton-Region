@@ -220,7 +220,8 @@ impl World {
                 let planned = shape(style, b.seed, g.nx, g.nz, g.floors, x, y, z);
                 let byte = match &b.damage {
                     None => planned as u8,
-                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 | openings.map_or(0, |sizes| (sizes[k] & 15) << 3),
+                    Some(d) if d.hp[k] == 1 => 1 | (3 << 1) | (15 << 3),
+                    Some(d) if d.hp[k] > 0 => 1 | (3 - d.hp[k] / 64) << 1 | openings.map_or(0, |sizes| sizes[k].min(14) << 3),
                     Some(_) => (planned as u8) << 7,
                 };
                 word |= (byte as u32) << (k % 4 * 8);

@@ -170,6 +170,45 @@ impl World {
         }
     }
 
+    // Only the original outer faces fall. Neighbouring rooms keep their partitions.
+    fn drop_facade(&mut self, i: usize, k: usize, animate: bool) {
+        let b = &self.buildings[i];
+        let (g, seed, style, base) = (b.grid(), b.seed, self.def(b).style, b.y);
+        let (x, y, z) = (k % g.nx, k / (g.nx * g.nz), k / g.nx % g.nz);
+        let c = g.center(x, y, z, base);
+        let mut mask = 3;
+        for (side, (dx, dz)) in [(0, -1), (1, 0), (0, 1), (-1, 0)].into_iter().enumerate() {
+            let (u, v) = ((x as i32 + dx) as usize, (z as i32 + dz) as usize);
+            if u < g.nx && v < g.nz && shape(style, seed, g.nx, g.nz, g.floors, u, y, v) { continue; }
+            mask |= 4 << side;
+            if animate {
+                let (a, b) = (dx as f32, dz as f32);
+                let pos = [c[0] + a * (g.sx * 0.5 + 0.6), c[1], c[2] + b * (g.sz * 0.5 + 0.6)];
+                self.throw_module(pos, [a * 2.4, -1.0, b * 2.4], style, &g);
+            }
+        }
+        self.scars.entry(i as u32).or_insert_with(|| vec![0; g.nx * g.nz * g.floors])[k] |= mask;
+    }
+
+    pub(crate) fn restore_frames(&mut self) {
+        self.unstable.clear();
+        for i in 0..self.buildings.len() {
+            let b = &self.buildings[i];
+            if !b.alive || b.damage.is_none() || b.floors == 0 { continue; }
+            let (g, style, seed) = (b.grid(), self.def(b).style, b.seed);
+            let d = self.buildings[i].damage.as_mut().unwrap();
+            let mut missing = Vec::new();
+            for (k, hp) in d.hp.iter_mut().enumerate() {
+                let (x, y, z) = (k % g.nx, k / (g.nx * g.nz), k / g.nx % g.nz);
+                if *hp == 0 && shape(style, seed, g.nx, g.nz, g.floors, x, y, z) {
+                    *hp = 1;
+                    missing.push(k);
+                }
+            }
+            for k in missing { self.drop_facade(i, k, false); }
+        }
+    }
+
     fn blast_building(&mut self, i: usize, at: [f32; 3], radius: f32, power: f32) {
         let def = self.def(&self.buildings[i]).clone();
         if def.floors == 0 {
@@ -189,6 +228,7 @@ impl World {
         let mut d = self.buildings[i].damage.take().expect("opened");
         let seed = self.buildings[i].seed;
         let mut scar = self.scars.remove(&(i as u32)).unwrap_or_else(|| vec![0; d.hp.len()]);
+        let mut failed = Vec::new();
         let (mut lost, mut touched) = (0u32, false);
         for fy in 0..g.floors {
             for fz in 0..g.nz {
@@ -205,7 +245,7 @@ impl World {
                         let loss = power * f * f.sqrt() / def.strength;
                         touched = true;
                         scar[k] = scar[k].max(scar[k] & !3 | if loss > 90.0 { 3 } else if loss > 35.0 { 2 } else { (loss > 8.0) as u8 });
-                        // A hit tears the outer walls open, sometimes the partitions behind them, rarely the floor.
+                        // A hit tears the outer walls open, sometimes the partitions behind them.
                         let mut torn = 0;
                         for (side, n) in [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)].into_iter().enumerate() {
                             let (ox, oz) = (fx as i32 + n.0 as i32, fz as i32 + n.1 as i32);
@@ -235,26 +275,17 @@ impl World {
                             widths[k] = widths[k].max(width);
                         }
                         lost += torn;
-                        // Zero removes a whole module from the world. Homes retain
-                        // their frame even when the walls and contents are destroyed.
-                        let hp = if loss > 400.0 { 0.0 } else { d.hp[k] as f32 - loss * 0.5 };
+                        // Zero is reserved for empty space in the original building plan.
+                        let hp = if loss > 400.0 { 1 } else { ((d.hp[k] as f32 - loss * 0.5) as u8).max(1) };
+                        if hp == 1 && d.hp[k] > 1 {
+                            lost += 1;
+                            failed.push(k);
+                        }
+                        d.hp[k] = hp;
                         if torn > 0 {
                             let inv = (5.0 * f + 2.0) / dist.max(0.5);
                             self.throw_module(c, [v[0] * inv, v[1] * inv + 1.5, v[2] * inv], def.style, &g);
                         }
-                        if def.role == Role::Home {
-                            d.hp[k] = (hp as u8).max(1);
-                            continue;
-                        }
-                        if hp <= 0.0 {
-                            d.hp[k] = 0;
-                            lost += 1;
-                            let push = 9.0 * f + 2.0;
-                            let inv = push / dist.max(0.5);
-                            self.throw_module(c, [v[0] * inv, v[1] * inv + 3.0, v[2] * inv], def.style, &g);
-                            continue;
-                        }
-                        d.hp[k] = hp as u8;
                     }
                 }
             }
@@ -263,13 +294,11 @@ impl World {
         if scar.iter().any(|&s| s != 0) {
             self.scars.insert(i as u32, scar);
         }
+        for k in failed { self.drop_facade(i, k, true); }
         if touched {
             self.changed.insert(i as u32);
         }
         if lost > 0 {
-            if def.role != Role::Home {
-                self.unstable.insert(i as u32);
-            }
             self.hurt_occupants(i, lost);
             self.ignite(i, 48.0);
         }
@@ -624,7 +653,6 @@ impl World {
     }
 
     fn burn(&mut self, i: usize) {
-        let keep_frame = self.def(&self.buildings[i]).role == Role::Home;
         let city = self.buildings[i].city;
         let brigades = self.cities.get(city.wrapping_sub(1) as usize).map_or(0, |c| {
             c.buildings
@@ -648,17 +676,14 @@ impl World {
                 .max_by_key(|&j| (scars[j] & 60 != 0, 255 - d.hp[j]))
         });
         let k = focus.unwrap_or(start);
-        let mut lost = false;
-        if d.hp[k] > 0 {
+        let previous = d.hp[k];
+        if previous > 0 {
             d.glass[k] = 0b10101010;
-            d.hp[k] = d.hp[k].saturating_sub(if focus.is_some() { 9 } else { 60 }).max(keep_frame as u8);
-            lost = d.hp[k] == 0;
+            d.hp[k] = d.hp[k].saturating_sub(if focus.is_some() { 9 } else { 60 }).max(1);
         }
+        let failed = previous > 1 && d.hp[k] == 1;
         if AUTO_REPAIR { self.glazing.entry(i as u32).or_insert(0); }
         self.changed.insert(i as u32);
-        if lost {
-            self.unstable.insert(i as u32);
-        }
         if out {
             self.buildings[i].fire = 0.0;
             self.burning.remove(&(i as u32));
@@ -669,6 +694,7 @@ impl World {
                 self.ignite(j as usize - 1, 40.0);
             }
         }
+        if failed { self.drop_facade(i, k, true); }
     }
 
     /// Rebuilds a few walls, bottom storeys first.

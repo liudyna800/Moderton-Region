@@ -218,10 +218,10 @@ export class Interior {
   private scar(c: number, y: number): number { return this.present(c, y) ? this.b.scars[y * this.layer + c] : 0; }
   /** 0 tidy to 3 everything thrown about. */
   mess(c: number, y: number): number { return this.scar(c, y) & 3; }
-  /** The outer wall is torn open, or what stood behind this wall is gone. */
+  /** Only walls on the original perimeter can be breached. */
   breached(c: number, y: number, side: number): boolean {
     const n = this.next(c, side);
-    return this.planned(n, y) ? !this.present(n, y) : (this.scar(c, y) >> (2 + side) & 1) === 1;
+    return !this.planned(n, y) && (this.scar(c, y) >> (2 + side) & 1) === 1;
   }
   blown(c: number, y: number, side: number): boolean {
     const pane = (this.b.glass[y * this.layer + c] >> (side * 2)) & 3;

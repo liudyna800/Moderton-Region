@@ -381,3 +381,23 @@ fn impact_affects_occupants_and_drops_debris_outside() {
     run(&mut w, 70);
     assert!(w.debris.iter().filter(|d| d.rest && d.pos[0] < g.x0).count() >= 8);
 }
+
+#[test]
+fn loading_old_damage_preserves_the_plan_and_opens_only_outer_walls() {
+    let mut w = world(1, 1, 700);
+    let h = find(&w, APARTMENT);
+    let g = w.b(h).unwrap().grid();
+    let p = g.center(1, 1, 0, w.b(h).unwrap().y);
+    w.explode(p[0], p[1], p[2], 4.0, 1.0);
+    let k = g.index(1, 1, 0);
+    let d = w.b_mut(h).unwrap().damage.as_mut().unwrap();
+    let plan: Vec<_> = d.hp.iter().map(|&v| v > 0).collect();
+    d.hp[k] = 0;
+    w.unstable.insert(slot(h) as u32);
+    let mut restored = World::load(&w.save()).unwrap();
+    run(&mut restored, 30);
+    let d = restored.b(h).unwrap().damage.as_ref().unwrap();
+    assert_eq!(plan, d.hp.iter().map(|&v| v > 0).collect::<Vec<_>>());
+    assert_eq!(d.hp[k], 1);
+    assert_eq!(restored.scars[&(slot(h) as u32)][k] & 60, 4);
+}

@@ -187,3 +187,24 @@ test('vents stay on the torn facade, nearby frames disappear and distant cracks 
   b.glass[index] = 1;
   assert.ok(!inside.blown(cell, 1, 0));
 });
+
+test('a fallen outer wall never turns adjacent rooms into facades', async () => {
+  const { MeshWriter } = await bundle('mesh.ts'), { writeBuilding } = await bundle('buildings.ts');
+  const base = buildings.find(b => b.kind === 1 && b.floors >= 3);
+  const b = { ...base, modules: base.modules.slice(), scars: base.scars.slice() };
+  const nx = b.w*2, layer = nx*b.d*2, k = layer*(b.floors-1)+1;
+  b.modules[k] = 127;
+  b.scars[k] = 7;
+  const interior = Interior.of(b);
+  assert.ok(interior.breached(1, b.floors-1, 0));
+  assert.ok(!interior.breached(0, b.floors-1, 1));
+  const mesh = new MeshWriter();
+  writeBuilding(mesh,b,false);
+  const data = mesh.data().slice(), vertices = new Float32Array(data.buffer);
+  let roof = false;
+  for (let i=0; i<data.length; i+=32) {
+    assert.notEqual(data[i+19], 21, 'no new torn facade on an interior wall');
+    if (data[i+19] === 1 && Math.abs(vertices[i/4+1] - (b.y + b.floors*3)) < .001) roof = true;
+  }
+  assert.ok(roof);
+});

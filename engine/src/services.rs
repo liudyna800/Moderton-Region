@@ -58,7 +58,23 @@ const DAY: u32 = 14_400;
 /// Portions of rubble or pallets on one truck.
 pub const CAPACITY: u32 = 10;
 /// Bays along the kerb, metres from the entrance.
-const BAYS: [f32; 9] = [0.0, -9.5, 9.5, -19.0, 19.0, -28.5, 28.5, -38.0, 38.0];
+const BAYS: [f32; 13] = [0.0, -14.0, 14.0, -28.0, 28.0, -42.0, 42.0, -56.0, 56.0, -70.0, 70.0, -84.0, 84.0];
+/// Middle of a parked vehicle and of the lane, metres from the centre of the street.
+const KERB: f32 = 4.2;
+const LANE: f32 = 1.8;
+/// Metres per tick gained and lost by a vehicle in one tick.
+const PULL: f32 = 0.025;
+const BRAKE: f32 = 0.04;
+/// Bits next to the progress of a bay: furniture is back, rubbish is swept up.
+pub const TIDY: u8 = 0x40;
+pub const SWEPT: u8 = 0x80;
+/// Worker indoors: on the way to a bay, busy there, on the way out.
+const CLIMB: u8 = 20;
+const BUSY: u8 = 21;
+const LEAVE: u8 = 22;
+const OUTSIDE: u16 = u16::MAX;
+/// Everything a crew of builders gets done in a shift is spread over this many ticks.
+const SHIFT: u32 = 3000;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Waste {
@@ -77,11 +93,45 @@ pub struct Hand {
     step: u8,
     t: u16,
     carry: u8,
+    /// Bay the worker is at or going to, the one before, ticks of the way and the job there.
+    #[serde(skip)]
+    bay: u16,
+    #[serde(skip)]
+    from: u16,
+    #[serde(skip)]
+    go: u16,
+    #[serde(skip)]
+    job: u8,
+}
+
+/// How long the recovery of a building takes, by the severity of the damage.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Plan {
+    pub since: u32,
+    /// Days to clear the rubble and board up the windows, then to rebuild.
+    pub first: f32,
+    pub days: f32,
+    pub total: u32,
+    pub left: u32,
+    /// Next shift of the builders.
+    pub due: u32,
+}
+
+/// A vehicle on the street as an obstacle for others.
+#[derive(Clone, Copy)]
+pub struct Car {
+    pub x: f32,
+    pub z: f32,
+    sin: f32,
+    cos: f32,
+    half: f32,
+    /// Trip id, 0 for private cars.
+    pub id: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Trip {
-    id: u32,
+    pub id: u32,
     pub duty: Duty,
     pub phase: Phase,
     pub base: Handle,
@@ -93,12 +143,16 @@ pub struct Trip {
     next: u16,
     pub x: f32,
     pub z: f32,
-    yaw: f32,
+    pub yaw: f32,
     bay: u8,
     pub load: u32,
     timer: u32,
     step: u8,
     rounds: u8,
+    #[serde(skip)]
+    v: f32,
+    #[serde(skip)]
+    pub wait: u16,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,9 +196,23 @@ pub struct Dispatch {
     /// Occupied places along the kerb.
     #[serde(skip)]
     bays: Vec<(f32, f32)>,
-    /// Heaps with a truck that can take more.
+    /// Heaps with a truck that can take more, and where it stands.
     #[serde(skip)]
-    ready: BTreeSet<Handle>,
+    ready: BTreeMap<Handle, f32>,
+    /// Buildings with a shift of builders at work.
+    #[serde(skip)]
+    shifts: BTreeSet<Handle>,
+    /// Saved next to this struct.
+    #[serde(skip)]
+    pub plans: BTreeMap<Handle, Plan>,
+    /// Bays somebody already works in.
+    #[serde(skip)]
+    claims: BTreeSet<(Handle, u16)>,
+    #[serde(skip)]
+    pub cars: Vec<Car>,
+    /// Crossings taken by a service vehicle: road cell -> trip.
+    #[serde(skip)]
+    crossings: BTreeMap<usize, u32>,
 }
 
 impl Dispatch {
@@ -152,7 +220,7 @@ impl Dispatch {
         self.fleet
             .iter()
             .filter(|t| t.duty == Fire && t.target == h && t.phase == Work)
-            .map(|t| t.crew.iter().filter(|c| c.step == 9).count())
+            .map(|t| t.crew.iter().filter(|c| c.step == 9 || c.step == BUSY && c.job == 1).count())
             .sum()
     }
     /// Share of the rubble already taken away, in quarters so that the mesh is not rebuilt for every shovel.
@@ -221,6 +289,7 @@ impl World {
             b.fault = u32::MAX;
         }
         self.services.tidy.remove(&h);
+        self.plan(h);
     }
 
     pub fn record_demolition(&mut self, i: usize, rubble: bool) {
@@ -229,6 +298,7 @@ impl World {
         self.services.cuts.remove(&h);
         self.services.tidy.remove(&h);
         self.services.works.remove(&h);
+        self.services.plans.remove(&h);
         self.services.filled.remove(&h);
         if !rubble || self.buildings[i].floors == 0 || self.buildings[i].city == 0 {
             self.services.waste.remove(&h);
@@ -266,6 +336,7 @@ impl World {
             }
         }
         if gone && self.b(h).is_none() {
+            self.services.plans.remove(&h);
             self.services.waste.remove(&h);
         }
         n
@@ -302,35 +373,192 @@ impl World {
         b.alive && b.progress >= 1.0 && b.floors > 0 && b.reactor.is_none() && b.damage.is_some() && b.integrity() < 0.3
     }
 
-    fn needs_repair(&self, i: usize) -> bool {
+    /// Nothing burns, falls or waits for the excavator, so people may work inside.
+    fn safe(&self, i: usize) -> bool {
         let b = &self.buildings[i];
-        if !b.alive || self.condemned(i) || b.fire > 0.0 || b.progress < 1.0 || self.unstable.contains(&(i as u32))
-            || self.services.waste.get(&self.bh(i)).is_some_and(|w| w.left > 0)
-        {
-            return false;
-        }
-        b.fault == u32::MAX || self.scars.contains_key(&(i as u32)) || b.damage.as_ref().is_some_and(|d| {
-            d.hp.iter().map(|&v| v as u32).sum::<u32>() < d.whole
-                || d.glass.iter().any(|&v| v != 0) && (self.tick >= d.glaze || open_window(d))
-        })
+        b.alive && !self.condemned(i) && b.fire <= 0.0 && b.progress >= 1.0 && b.floors > 0 && !self.unstable.contains(&(i as u32))
+    }
+    fn needs_repair(&self, i: usize) -> bool {
+        self.safe(i) && self.repair_state(i) > 1
     }
 
-    /// 0 whole, 1 rubble, 2 rooms, 3 wiring, 4 boards, then `Stage`.
+    /// 0 whole, 1 rubble, 2 rooms, 3 wiring, 4 boards, then `Stage`. Boards come first, they are cheap.
     pub fn repair_state(&self, i: usize) -> u8 {
-        let h = self.bh(i);
         let b = &self.buildings[i];
-        if self.services.waste.get(&h).is_some_and(|w| w.left > 0) {
+        let scar = self.scars.get(&(i as u32));
+        if b.damage.is_none() && scar.is_none() && b.fault != u32::MAX && !self.services.waste.contains_key(&self.bh(i)) {
+            return 0;
+        }
+        let h = self.bh(i);
+        let works = self.services.works.get(&h);
+        if b.damage.as_ref().is_some_and(|d| d.glass.iter().enumerate().any(|(j, &v)| open_window(v, scar.map_or(0, |s| s[j])))) {
+            4
+        } else if self.services.waste.get(&h).is_some_and(|w| w.left > 0) {
             1
-        } else if !self.needs_repair(i) && !self.scars.contains_key(&(i as u32)) {
-            if b.damage.is_some() { Stage::Glass as u8 } else { 0 }
-        } else if self.scars.contains_key(&(i as u32)) && self.services.tidy.get(&h).copied().unwrap_or(0) < 4 {
+        } else if scar.is_some_and(|s| s.iter().enumerate().any(|(j, &v)| v & 3 != 0 && works.is_none_or(|w| w[j] & TIDY == 0))) {
             2
         } else if b.fault == u32::MAX {
             3
-        } else if b.damage.as_ref().is_some_and(|d| open_window(d)) {
-            4
+        } else if b.damage.is_none() && scar.is_none() {
+            0
         } else {
             self.repair_stage(i) as u8
+        }
+    }
+
+    /// Jobs left in a bay for a state, or in all states together.
+    fn jobs(&self, i: usize, j: usize) -> [u32; 9] {
+        let b = &self.buildings[i];
+        let g = b.grid();
+        let v = self.scars.get(&(i as u32)).map_or(0, |s| s[j]);
+        let w = self.services.works.get(&self.bh(i)).map_or(0, |w| w[j]);
+        let (hp, glass) = b.damage.as_ref().map_or((255, 0), |d| (d.hp[j], d.glass[j]));
+        let gone = hp == 0;
+        let weak = hp < 255 && crate::destruction::shape(self.def(b).style, b.seed, g.nx, g.nz, g.floors, j % g.nx, j / (g.nx * g.nz), j / g.nx % g.nz);
+        let gone = gone && weak;
+        [
+            (v & 3 != 0 && w & TIDY == 0) as u32,
+            0,
+            open_window(glass, v) as u32,
+            (v & 3 == 3 && w & 7 == 0) as u32,
+            weak as u32,
+            if gone { 4 } else if v & 60 != 0 { (crate::destruction::BRICKED + 1).saturating_sub((w & 7).max(1)) as u32 } else { 0 },
+            (gone || v & 192 != 0) as u32,
+            (gone || v != 0) as u32,
+            (glass != 0 && (0..4).any(|s| glass >> (s * 2) & 3 != pane::WHOLE)) as u32,
+        ]
+    }
+
+    /// Estimates how long the recovery takes; called again after every new hit.
+    fn plan(&mut self, h: Handle) {
+        let tick = self.tick;
+        let heap = self.services.waste.get(&h).map_or(0, |w| w.total);
+        let mut p = self.services.plans.remove(&h).unwrap_or(Plan { since: tick, ..Default::default() });
+        let mut severity = 0.0;
+        if self.b(h).is_some() {
+            let i = slot(h);
+            let g = self.buildings[i].grid();
+            let n = g.nx * g.nz * g.floors;
+            p.left = (self.buildings[i].fault == u32::MAX) as u32 + (0..n).map(|j| self.jobs(i, j).iter().enumerate().map(|(k, &v)| if k == 2 { 0 } else { v }).sum::<u32>()).sum::<u32>();
+            let torn = self.scars.get(&(i as u32)).map_or(0, |s| s.iter().filter(|&&v| v > 3).count()) as f32 / n as f32;
+            severity = ((1.0 - self.buildings[i].integrity()) * 1.4 + torn * 0.6).clamp(0.0, 1.0);
+            p.days = if torn == 0.0 && severity < 0.01 { 6.0 } else { 30.0 + 90.0 * severity };
+            p.total = p.left.max(1);
+        }
+        let first = (1.0 + 4.0 * severity).max(1.0 + heap as f32 / 30.0).min(5.0);
+        if first > p.first {
+            p.first = first;
+            p.since = tick;
+        }
+        self.services.plans.insert(h, p);
+    }
+
+    /// Rubble leaves evenly over the days of the plan.
+    fn heap_due(&self, h: Handle) -> bool {
+        let Some(w) = self.services.waste.get(&h).filter(|w| w.left > 0) else { return false };
+        let Some(p) = self.services.plans.get(&h) else { return true };
+        let gone = (self.tick - p.since) as f32 / (p.first * 0.8 * self.cfg.day_ticks as f32);
+        w.left as f32 >= w.total as f32 * (1.0 - gone)
+    }
+
+    /// Poor cities rebuild slower: 0.8 with a full purse, up to 2.5 with an empty one.
+    pub fn strain(&self, k: usize) -> f32 {
+        let c = &self.cities[k];
+        let purse = c.cash as f32 / (c.stats.people.max(50) as f32 * 60.0);
+        (2.5 - 1.7 * purse).clamp(0.8, 2.5)
+    }
+    /// Days until the building is whole again.
+    pub fn repair_days(&self, i: usize) -> f32 {
+        let state = self.repair_state(i);
+        let Some(p) = self.services.plans.get(&self.bh(i)).filter(|_| state != 0) else { return 0.0 };
+        let k = self.buildings[i].city.wrapping_sub(1) as usize;
+        let gone = (self.tick - p.since) as f32 / self.cfg.day_ticks as f32;
+        let first = if matches!(state, 1 | 4) { (p.first - gone).max(0.5) } else { 0.0 };
+        first + p.days * p.left as f32 / p.total.max(1) as f32 * if k < self.cities.len() { self.strain(k) } else { 1.0 }
+    }
+
+    /// Jobs for the next shift and the pause after it.
+    fn shift(&self, h: Handle) -> (u32, u32) {
+        let i = slot(h);
+        let day = self.cfg.day_ticks as f32;
+        let Some(p) = self.services.plans.get(&h) else { return (6, day as u32) };
+        if self.repair_state(i) == 4 {
+            let g = self.buildings[i].grid();
+            let open = (0..g.nx * g.nz * g.floors).filter(|&j| self.jobs(i, j)[2] > 0).count() as f32;
+            let days = (p.first - (self.tick - p.since) as f32 / day).max(0.4);
+            return ((open / (days * 2.0)).ceil().clamp(6.0, 24.0) as u32, (day * 0.3) as u32);
+        }
+        let days = p.days * self.strain(self.buildings[i].city as usize - 1);
+        let quota = (p.total as f32 / days).ceil().max(4.0);
+        // Furniture is quickly put in order.
+        let more = if self.repair_state(i) == 2 { 4.0 } else { 1.0 };
+        ((quota * more) as u32, (days * quota / p.total as f32 * day) as u32)
+    }
+
+    /// The nearest bay with work, from the bottom up, and what to do there.
+    fn next_job(&self, h: Handle, near: u16) -> Option<(u16, u8)> {
+        let i = slot(h);
+        self.b(h)?;
+        if !self.needs_repair(i) {
+            return None;
+        }
+        let state = self.repair_state(i);
+        if state == 3 {
+            let e = self.entry(i);
+            return (!self.services.claims.contains(&(h, e))).then_some((e, 3));
+        }
+        let g = self.buildings[i].grid();
+        let layer = g.nx * g.nz;
+        let at = if near == OUTSIDE { self.entry(i) } else { near } as usize;
+        (0..layer * g.floors)
+            .filter(|&j| self.jobs(i, j)[state as usize - 2] > 0 && !self.services.claims.contains(&(h, j as u16)))
+            .min_by_key(|&j| (j / layer, (j % g.nx).abs_diff(at % g.nx) + (j / g.nx % g.nz).abs_diff(at / g.nx % g.nz)))
+            .map(|j| (j as u16, state))
+    }
+    /// The nearest littered bay.
+    fn next_mess(&self, h: Handle) -> Option<u16> {
+        let i = slot(h);
+        self.b(h).filter(|_| self.safe(i))?;
+        let works = self.services.works.get(&h);
+        let s = self.scars.get(&(i as u32))?;
+        let hp = self.buildings[i].damage.as_ref().map(|d| &d.hp);
+        (0..s.len()).find(|&j| (s[j] & 3 > 1 || hp.is_some_and(|hp| hp[j] == 0) && s[j] != 0) && works.is_none_or(|w| w[j] & SWEPT == 0) && !self.services.claims.contains(&(h, j as u16))).map(|j| j as u16)
+    }
+    fn mark(&mut self, h: Handle, j: u16, bits: u8) {
+        let n = self.buildings[slot(h)].grid();
+        let n = n.nx * n.nz * n.floors;
+        self.services.works.entry(h).or_insert_with(|| vec![0; n])[j as usize] |= bits;
+        self.services.stale.insert(slot(h) as u32);
+    }
+
+    /// Ground floor bay next to the entrance.
+    fn entry(&self, i: usize) -> u16 {
+        let b = &self.buildings[i];
+        let g = b.grid();
+        let x = (((b.door.0 - g.x0) / g.sx).max(0.0) as usize).min(g.nx - 1);
+        let z = (((b.door.1 - g.z0) / g.sz).max(0.0) as usize).min(g.nz - 1);
+        (z * g.nx + x) as u16
+    }
+    /// Sends a worker through the building to a bay, or out of it.
+    fn climb(&mut self, w: &mut Hand, h: Handle, to: u16) {
+        let i = slot(h);
+        let g = self.buildings[i].grid();
+        let place = |j: u16| {
+            let j = if j == OUTSIDE { self.entry(i) } else { j } as usize;
+            ((j % g.nx) as f32 * g.sx, (j / (g.nx * g.nz)) as f32, (j / g.nx % g.nz) as f32 * g.sz)
+        };
+        let (a, b) = (place(w.bay), place(to));
+        let door = if w.bay == OUTSIDE || to == OUTSIDE { 6.0 } else { 0.0 };
+        // Stairs are never next to the bay itself.
+        let way = door + (a.0 - b.0).abs() + (a.2 - b.2).abs() + (a.1 - b.1).abs() * 13.0 + if a.1 != b.1 { 8.0 } else { 0.0 };
+        w.from = w.bay;
+        w.bay = to;
+        w.go = (way / (WALK * 0.85)).clamp(8.0, 700.0) as u16;
+        w.step = if to == OUTSIDE { LEAVE } else { CLIMB };
+        w.t = 0;
+        self.hide(w.who, true);
+        if to != OUTSIDE {
+            self.services.claims.insert((h, to));
         }
     }
 
@@ -347,42 +575,68 @@ impl World {
         j.unwrap_or(0) / (g.nx * g.nz)
     }
     fn needs_crane(&self, i: usize) -> bool {
-        self.buildings[i].floors >= 3 && matches!(self.repair_state(i), 6 | 7)
+        self.buildings[i].floors >= 3 && matches!(self.repair_state(i), 6 | 7) && self.buildings[i].integrity() < 0.985
     }
 
-    /// One finished job of a builder: rooms, wiring, boards, walls and at last new glass.
-    fn fix_one(&mut self, h: Handle) {
+    /// One finished job of a builder in one bay. False when the city could not supply it.
+    fn fix(&mut self, h: Handle, j: u16, state: u8) -> bool {
         let i = slot(h);
-        if self.b(h).is_none() || !self.needs_repair(i) {
-            return;
-        }
         let k = self.buildings[i].city.wrapping_sub(1) as usize;
-        if k >= self.cities.len() {
-            return;
+        if self.b(h).is_none() || k >= self.cities.len() {
+            return false;
         }
-        let d = self.buildings[i].damage.as_ref();
-        let boards = d.is_some_and(|d| open_window(d));
-        let tidy = self.services.tidy.get(&h).copied().unwrap_or(0);
-        if self.scars.contains_key(&(i as u32)) && tidy < 4 {
-            self.services.tidy.insert(h, tidy + 1);
-        } else if self.buildings[i].fault == u32::MAX {
-            if self.pay_construction(k, 1.0) {
-                self.buildings[i].fault = 0;
-            }
-        } else if boards {
-            self.mend_glass(h);
-        } else if self.repair_stage(i) != Stage::Glass {
-            self.repair(k, i);
-        } else {
-            self.mend_glass(h);
+        // Boards cost next to nothing, a new frame is the dearest.
+        let (goods, wages) = match state {
+            4 => (0.02, 0.2),
+            2 | 5 => (0.0, 6.0),
+            3 => (1.0, 60.0),
+            6 => (2.0, 150.0),
+            7 => (0.3, 25.0),
+            10 => (0.5, 60.0),
+            _ => (0.4, 35.0),
+        };
+        if goods > 0.0 && self.cities[k].stock[MATERIALS] < goods && state != 4 {
+            return false;
         }
-        if !self.scars.contains_key(&(i as u32)) {
-            self.services.tidy.remove(&h);
-            if self.b(h).is_some_and(|b| b.damage.is_none()) {
-                self.services.waste.remove(&h);
-            }
+        if goods > 0.0 {
+            self.pay_construction(k, goods);
+        }
+        self.city_pays(k as u16 + 1, wages);
+        self.cities[k].market += wages;
+        match state {
+            2 => self.mark(h, j, TIDY | SWEPT),
+            3 => self.buildings[i].fault = 0,
+            _ => self.repair_bay(i, j as usize, state),
+        }
+        let left = if state == 4 { 0 } else { 1 };
+        if let Some(p) = self.services.plans.get_mut(&h) {
+            p.left = p.left.saturating_sub(left);
+        }
+        if self.repair_state(i) == 0 {
+            self.services.plans.remove(&h);
+            self.services.waste.remove(&h);
+            self.services.works.remove(&h);
         }
         self.services.stale.insert(i as u32);
+        true
+    }
+
+    /// Crews indoors when the game was saved start again from the door.
+    pub fn restore_crews(&mut self) {
+        let mut fleet = std::mem::take(&mut self.services.fleet);
+        for t in &mut fleet {
+            t.v = 0.0;
+            for w in t.crew.iter_mut().filter(|_| t.phase == Work) {
+                if w.step >= CLIMB || t.duty == Repair {
+                    (w.step, w.carry) = (0, 0);
+                    self.hide(w.who, false);
+                    if let Some(c) = self.p_mut(w.who) {
+                        (c.x, c.z) = t.aim;
+                    }
+                }
+            }
+        }
+        self.services.fleet = fleet;
     }
 
     // ---- casualties ------------------------------------------------------------------------
@@ -446,6 +700,7 @@ impl World {
     // ---- dispatch --------------------------------------------------------------------------
 
     fn dispatch(&mut self) {
+        let day = (7.0..18.0).contains(&self.hour());
         let mut calls: Vec<(Duty, u16, Handle, u32, (f32, f32))> = vec![];
         let mut bases: BTreeMap<(u16, u8), Vec<Handle>> = BTreeMap::new();
         for (i, b) in self.buildings.iter().enumerate() {
@@ -468,16 +723,20 @@ impl World {
                 if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) && b.integrity() > 0.35 {
                     bases.entry((b.city, b.kind)).or_default().push(h);
                 }
-                if self.needs_repair(i) && (self.cities[b.city as usize - 1].stock[MATERIALS] >= 3.0 || matches!(self.repair_state(i), 2 | 5)) {
-                    calls.push((Repair, b.city, h, b.access, b.door));
-                    if self.needs_crane(i) {
+                if self.needs_repair(i) && (self.cities[b.city as usize - 1].stock[MATERIALS] >= 3.0 || matches!(self.repair_state(i), 2 | 4 | 5)) {
+                    let here = self.services.fleet.iter().any(|t| t.duty == Repair && t.target == h && matches!(t.phase, Out | Work));
+                    // Builders come for a shift and leave until the next one is due.
+                    if day && !here && self.services.plans.get(&h).is_none_or(|p| self.tick >= p.due) {
+                        calls.push((Repair, b.city, h, b.access, b.door));
+                    }
+                    if here && self.needs_crane(i) {
                         calls.push((Crane, b.city, h, b.access, b.door));
                     }
                 }
             }
         }
         for (&h, w) in &self.services.waste {
-            if w.left > 0 && self.b(h).is_none_or(|b| b.fire <= 0.0 && !self.condemned(slot(h)) && !self.unstable.contains(&(slot(h) as u32))) {
+            if day && self.heap_due(h) && self.b(h).is_none_or(|b| b.fire <= 0.0 && !self.condemned(slot(h)) && !self.unstable.contains(&(slot(h) as u32))) {
                 calls.push((Haul, w.city, h, w.road, w.door));
                 if w.left >= 8 && self.services.fleet.iter().any(|t| t.duty == Haul && t.target == h) {
                     calls.push((Loader, w.city, h, w.road, w.door));
@@ -521,14 +780,19 @@ impl World {
         let mut sent = 0;
         // One vehicle at a time through every gate.
         let mut gates: BTreeSet<Handle> = BTreeSet::new();
+        for t in &self.services.fleet {
+            let door = self.b(t.base).map_or((0.0, 0.0), |b| b.door);
+            if (t.x - door.0).hypot(t.z - door.1) < 16.0 {
+                gates.insert(t.base);
+            }
+        }
         for (duty, city, target, road, aim) in calls {
             if sent >= 8 {
                 break;
             }
             let most = match duty {
                 Fire => 2,
-                Repair if self.buildings[slot(target)].floors >= 4 => 2,
-                Haul => self.services.waste.get(&target).map_or(0, |w| w.left.div_ceil(CAPACITY).min(3) as usize),
+                Haul => self.services.waste.get(&target).map_or(0, |w| w.left.div_ceil(CAPACITY).min(2) as usize),
                 _ => 1,
             };
             let now = running.entry((duty, target)).or_default();
@@ -571,7 +835,20 @@ impl World {
                 self.people[i].goal = 0;
                 self.movers.push(i as u32);
             }
-            let door = self.buildings[slot(base)].door;
+            let start = self.site(self.buildings[slot(base)].access, self.buildings[slot(base)].door);
+            let (door, out) = (start.at(9.5, 0.0), angle((-start.n.0, -start.n.1)));
+            let mut load = if duty == Supply { CAPACITY } else { 0 };
+            if duty == Repair {
+                let (jobs, pause) = self.shift(target);
+                load = jobs;
+                let now = self.tick;
+                if self.services.plans.get(&target).is_none() {
+                    self.plan(target);
+                }
+                if let Some(p) = self.services.plans.get_mut(&target) {
+                    p.due = now + pause;
+                }
+            }
             self.services.next += 1;
             let mut t = Trip {
                 id: self.services.next,
@@ -586,12 +863,14 @@ impl World {
                 next: 0,
                 x: door.0,
                 z: door.1,
-                yaw: 0.0,
+                yaw: out,
                 bay: 0,
-                load: if matches!(duty, Supply | Repair) { CAPACITY } else { 0 },
+                load,
                 timer: 0,
                 step: 0,
                 rounds: 0,
+                v: 0.0,
+                wait: 0,
             };
             self.drive_out(&mut t);
             self.services.fleet.push(t);
@@ -599,10 +878,63 @@ impl World {
         }
     }
 
-    /// Right-hand lane along a route.
-    fn lane(&mut self, from: u32, to: u32) -> Vec<(f32, f32)> {
-        let path = self.roads.route(&self.map, from as usize, to as usize).unwrap_or_default();
-        (0..path.len()).map(|leg| self.corner(&path, leg, 1.8)).collect()
+    /// Corners of the right-hand lane along a route, without its first cell.
+    fn corners(&self, path: &[u32]) -> Vec<(f32, f32)> {
+        (1..path.len()).map(|leg| self.corner(path, leg, LANE)).collect()
+    }
+    fn heading(&self, path: &[u32]) -> Option<(f32, f32)> {
+        let (a, b) = (self.map.xz(path[0] as usize), self.map.xz(*path.get(1)? as usize));
+        Some(((b.0 - a.0).signum() as f32, (b.1 - a.1).signum() as f32))
+    }
+    /// From the kerb into the lane and on; turns round only where the block cannot be circled.
+    fn pull_out(&mut self, t: &Trip, to: u32) -> Vec<(f32, f32)> {
+        let f = { let (s, c) = t.yaw.sin_cos(); if s.abs() > c.abs() { (s.signum(), 0.0) } else { (0.0, c.signum()) } };
+        let n = (-f.1, f.0);
+        let s = Site { r: self.map.center(t.road as usize), n, d: f };
+        let (out, along) = ((t.x - s.r.0) * n.0 + (t.z - s.r.1) * n.1, (t.x - s.r.0) * f.0 + (t.z - s.r.1) * f.1);
+        let mut path = self.roads.route(&self.map, t.road as usize, to as usize).unwrap_or_default();
+        let length = |w: &World, p: &[u32]| p.windows(2).map(|q| { let (a, b) = (w.map.xz(q[0] as usize), w.map.xz(q[1] as usize)); (a.0 - b.0).abs() + (a.1 - b.1).abs() }).sum::<i32>();
+        let back = |d: (f32, f32)| d.0 * f.0 + d.1 * f.1 < -0.5;
+        let mut points = vec![(t.x, t.z), s.at(out, along + 2.0)];
+        if path.len() > 1 && self.heading(&path).is_some_and(back) {
+            let dir = crate::map::DIRS.iter().position(|d| (d.0 as f32, d.1 as f32) == f).unwrap_or(0);
+            let mut c = t.road as usize;
+            for _ in 0..30 {
+                match self.map.step(c, dir).filter(|&j| self.map.road[j]) {
+                    Some(j) => c = j,
+                    None => break,
+                }
+                if self.map.road_mask(c).count_ones() > 2 {
+                    break;
+                }
+            }
+            let round = if c == t.road as usize { vec![] } else { self.roads.route(&self.map, c, to as usize).unwrap_or_default() };
+            let fits = round.len() > 1 && !self.heading(&round).is_some_and(back) && length(self, &round) < length(self, &path) + 40;
+            if fits {
+                let straight = self.heading(&round) == Some(f);
+                path = std::iter::once(t.road).chain(round.into_iter().skip(straight as usize)).collect();
+            } else {
+                if out < 1.0 {
+                    points.extend([s.at(LANE + 0.6, along + 8.0), s.at(LANE + 0.6, along + 12.0)]);
+                }
+                let far = if out < 1.0 { 12.0 } else { 6.0 };
+                points.extend([s.at(-LANE - 0.4, along + far), s.at(-LANE, along + far - 7.0)]);
+                points.extend(self.corners(&path));
+                return points;
+            }
+        }
+        let corners = self.corners(&path);
+        if self.heading(&path) == Some(f) {
+            let ahead = corners.first().map_or(20.0, |c| (c.0 - t.x) * f.0 + (c.1 - t.z) * f.1);
+            if ahead > 5.0 {
+                points.push(s.at(LANE, along + (ahead - 4.0).min(9.0)));
+            }
+        } else if path.len() > 1 {
+            // The street bends right here.
+            points = vec![(t.x, t.z), self.corner(&path, 0, LANE)];
+        }
+        points.extend(corners);
+        points
     }
     fn site(&self, road: u32, aim: (f32, f32)) -> Site {
         let r = self.map.center(road as usize);
@@ -618,14 +950,81 @@ impl World {
         Site { r, n, d: (n.1, -n.0) }
     }
     fn drive_out(&mut self, t: &mut Trip) {
-        let from = self.buildings[slot(t.base)].access;
-        t.way = self.lane(from, t.road);
-        t.way.pop();
-        (t.phase, t.next, t.timer, t.step) = (Out, 0, 0, 0);
+        let b = &self.buildings[slot(t.base)];
+        let (from, door) = (b.access, b.door);
+        let s = self.site(from, door);
+        let path = self.roads.route(&self.map, from as usize, t.road as usize).unwrap_or_default();
+        let mut points = vec![(t.x, t.z)];
+        if (t.x - door.0).hypot(t.z - door.1) > 8.0 {
+            // From the tipping place through the gate.
+            points.push(s.at(9.5, 0.0));
+        }
+        if let Some(a) = self.heading(&path) {
+            let sign = a.0 * s.d.0 + a.1 * s.d.1;
+            if sign.abs() > 0.5 {
+                points.extend([s.at(LANE * sign, 0.0), s.at(LANE * sign, sign * 4.5)]);
+            } else {
+                points.push((s.r.0 - a.1 * LANE, s.r.1 + a.0 * LANE));
+            }
+        } else {
+            points.push(s.at(LANE, 0.0));
+        }
+        let mut corners = self.corners(&path);
+        // The last stretch depends on the place at the kerb.
+        corners.pop();
+        points.extend(corners);
+        t.way = smooth(&points);
+        (t.phase, t.next, t.timer, t.step, t.v, t.wait) = (Out, 1, 0, 0, 0.0, 0);
         for h in &mut t.crew {
             (h.step, h.t, h.carry) = (0, 0, 0);
         }
     }
+
+    /// Picks a free place at the kerb and draws the way into it.
+    fn park(&mut self, t: &mut Trip, s: &Site) -> bool {
+        let e = t.way.last().copied().unwrap_or((t.x, t.z));
+        let run = (s.r.0 - e.0) * s.d.0 + (s.r.1 - e.1) * s.d.1;
+        let fwd = if run < -6.0 { -1.0 } else { 1.0 };
+        let along = |p: (f32, f32)| ((p.0 - e.0) * s.d.0 + (p.1 - e.1) * s.d.1) * fwd;
+        let mask = self.map.road_mask(t.road as usize);
+        let order: &[usize] = match (t.duty, fwd > 0.0) {
+            (Medic | Morgue | Funeral | Police | Crane, true) => &[2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 0],
+            (Medic | Morgue | Funeral | Police | Crane, false) => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0],
+            (_, true) => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            (_, false) => &[0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11],
+        };
+        // Nobody blocks the gate of another crew.
+        let city = self.buildings[slot(t.base)].city as usize - 1;
+        let yards: Vec<(f32, f32)> = self.cities[city].buildings.iter().map(|&j| &self.buildings[j as usize])
+            .filter(|b| matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) && b.door != t.aim).map(|b| b.door).collect();
+        let need = if t.wait > 150 { 3.0 } else { 9.0 };
+        let fits = |&&b: &&usize| {
+            let p = s.at(KERB, BAYS[b]);
+            let side = s.at(LANE, BAYS[b]);
+            !yards.iter().any(|y| (y.0 - p.0).hypot(y.1 - p.1) < 9.0) && self.kerb_free(p) && along(p) >= need && (b == 0 || self.map.at(side.0, side.1).is_some_and(|c| self.map.road[c] && self.map.road_mask(c) == mask))
+        };
+        let Some(&bay) = order.iter().find(fits) else { return false };
+        t.bay = bay as u8;
+        let b = BAYS[bay];
+        let place = if t.duty == Loader { s.at(7.4, -5.2) } else { s.at(KERB, b) };
+        let mut points = vec![(t.x, t.z)];
+        points.extend(t.way.iter().skip(t.next as usize));
+        let lane = s.at(LANE * fwd, b - fwd * if fwd > 0.0 { 9.0 } else { 12.0 });
+        if along(lane) > 2.0 {
+            points.push(lane);
+        } else if points.len() > 1 && run.abs() > 6.0 {
+            points.pop();
+        }
+        if t.duty != Loader {
+            points.push(s.at(KERB, b - fwd * 2.5));
+            self.services.bays.push(place);
+        }
+        points.push(place);
+        t.way = smooth(&points);
+        (t.next, t.step) = (1, 1);
+        true
+    }
+
     fn goal_of(&self, t: &Trip) -> Handle {
         // The hearse goes on to the cemetery.
         if t.duty == Funeral && t.load > 0 {
@@ -639,24 +1038,159 @@ impl World {
     fn drive_back(&mut self, t: &mut Trip) {
         let b = &self.buildings[slot(self.goal_of(t))];
         let (to, door, kind, open) = (b.access, b.door, b.kind, b.floors == 0);
-        t.way = self.lane(t.road, to);
-        t.way.push(door);
+        let mut points = self.pull_out(t, to);
+        let s = self.site(to, door);
+        if points.len() > 2 {
+            points.pop();
+        }
+        let e = *points.last().expect("starts somewhere");
+        let run = (s.r.0 - e.0) * s.d.0 + (s.r.1 - e.1) * s.d.1;
+        if run.abs() > 7.0 {
+            points.push(s.at(LANE * run.signum(), -run.signum() * 4.5));
+        }
+        points.extend([s.at(LANE * if run < 0.0 { -1.0 } else { 1.0 }, 0.0), s.at(9.5, 0.0)]);
         if open {
             // Straight onto the open ground.
-            let s = self.site(to, door);
-            let (deep, side) = if kind == DUMP { (12.0 + (t.id / 2 % 2) as f32 * 9.0, (t.id % 2) as f32 * 3.4 - 1.7) } else { (10.0, 0.0) };
-            t.way.push((door.0 + s.n.0 * deep + s.d.0 * side, door.1 + s.n.1 * deep + s.d.1 * side));
+            let (deep, side) = if kind == DUMP { (18.0 + (t.id / 2 % 2) as f32 * 9.0, (t.id % 2) as f32 * 3.4 - 1.7) } else { (16.0, 0.0) };
+            points.push(s.at(deep, side));
         }
-        (t.phase, t.next, t.timer) = (Back, 0, 0);
+        t.way = smooth(&points);
+        (t.phase, t.next, t.timer, t.v, t.wait) = (Back, 1, 0, 0.0, 0);
     }
 
-    /// Moves a vehicle; true once it stands on the point.
-    fn roll(t: &mut Trip, to: (f32, f32), speed: f32) -> bool {
+    /// Half the length of a vehicle.
+    pub fn half(duty: Duty) -> f32 {
+        match duty {
+            Fire | Haul | Supply | Crane => 4.2,
+            Loader => 1.9,
+            Demolish => 2.2,
+            _ => 2.7,
+        }
+    }
+
+    /// Drives along the way with inertia: slower into bends, never into anything. True at its end.
+    fn steer(&mut self, t: &mut Trip, most: f32) -> bool {
+        let half = Self::half(t.duty);
+        let reach = half + t.v * t.v / (2.0 * BRAKE) + 5.0;
+        // What lies ahead: bends, the end of the way and other vehicles.
+        let near: Vec<Car> = self.services.cars.iter().filter(|c| c.id != t.id && (c.x - t.x).abs() < reach + 8.0 && (c.z - t.z).abs() < reach + 8.0).copied().collect();
+        let tight = t.wait > 60;
+        let mut top = most;
+        let (mut at, mut s, mut last) = ((t.x, t.z), 0.0f32, None::<f32>);
+        let mut free = f32::MAX;
+        let mut probe = 1.0f32;
+        let here = self.map.at(t.x, t.z);
+        for k in t.next as usize..t.way.len() {
+            let p = t.way[k];
+            let (dx, dz) = (p.0 - at.0, p.1 - at.1);
+            let l = dx.hypot(dz);
+            if l < 1e-3 {
+                continue;
+            }
+            let to = dx.atan2(dz);
+            if let Some(from) = last {
+                let bend = ((to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI).abs();
+                if bend > 0.02 {
+                    // Sideways 3 m/s2 at most.
+                    let v = (0.03 * l.max(0.5) / bend).sqrt().max(0.22);
+                    top = top.min((v * v + 2.0 * BRAKE * s).sqrt());
+                }
+            }
+            last = Some(to);
+            while probe < s + l && free == f32::MAX && probe < reach {
+                let q = (at.0 + dx / l * (probe - s), at.1 + dz / l * (probe - s));
+                let hit = near.iter().any(|c| {
+                    let ends = [c.half - 1.1, 0.0, 1.1 - c.half];
+                    ends.iter().any(|e| (c.x + c.sin * e - q.0).hypot(c.z + c.cos * e - q.1) < if tight { 2.0 } else { 2.2 })
+                });
+                let cell = self.map.at(q.0, q.1).filter(|&c| probe >= half && t.wait < 200 && Some(c) != here && self.map.road[c] && self.map.road_mask(c).count_ones() > 2);
+                if let Some(c) = cell {
+                    // One at a time over a crossing.
+                    match self.services.crossings.get(&c) {
+                        Some(&id) if id != t.id => free = (probe - half - 1.6).max(0.0),
+                        None if probe < half + 3.0 + t.v * t.v / (2.0 * BRAKE) => {
+                            self.services.crossings.insert(c, t.id);
+                        }
+                        _ => {}
+                    }
+                }
+                if hit && free == f32::MAX && !(probe < half - 0.5 && tight) {
+                    free = (probe - half - if tight { 0.0 } else { 0.4 }).max(0.0);
+                }
+                probe += 1.2;
+            }
+            s += l;
+            at = p;
+            if s > reach {
+                break;
+            }
+        }
+        if s <= reach {
+            top = top.min((2.0 * BRAKE * s).sqrt().max(0.06));
+        }
+        // Two that block each other for half a minute squeeze past.
+        if free < f32::MAX && t.wait < 400 {
+            top = top.min((2.0 * BRAKE * free).sqrt());
+            if free < 0.05 {
+                top = 0.0;
+            }
+        }
+        let held = t.wait;
+        t.wait = if free == f32::MAX { t.wait.saturating_sub(4) } else if top < 0.05 { t.wait.saturating_add(1) } else { t.wait };
+        t.v = if top > t.v { (t.v + PULL).min(top) } else { top.max(t.v - 2.0 * BRAKE) };
+        let mut left = t.v;
+        let old = (t.x, t.z);
+        let (next, yaw) = (t.next, t.yaw);
+        while left > 0.0 {
+            let Some(&p) = t.way.get(t.next as usize) else { break };
+            let d = (p.0 - t.x).hypot(p.1 - t.z);
+            if d <= left {
+                (t.x, t.z) = p;
+                left -= d;
+                t.next += 1;
+            } else {
+                t.x += (p.0 - t.x) / d * left;
+                t.z += (p.1 - t.z) / d * left;
+                left = 0.0;
+            }
+        }
+        // The rear axle follows the front one.
+        let axle = half * 0.5;
+        let mut look = axle;
+        let mut front = (t.x, t.z);
+        for &p in &t.way[(t.next as usize).min(t.way.len())..] {
+            let d = (p.0 - front.0).hypot(p.1 - front.1);
+            if d >= look {
+                front = (front.0 + (p.0 - front.0) / d * look, front.1 + (p.1 - front.1) / d * look);
+                break;
+            }
+            look -= d;
+            front = p;
+        }
+        let rear = (old.0 - t.yaw.sin() * axle, old.1 - t.yaw.cos() * axle);
+        let d = (front.0 - rear.0, front.1 - rear.1);
+        if d.0.hypot(d.1) > axle {
+            let most = ((t.x - old.0).hypot(t.z - old.1) * 0.4).min(0.12);
+            turn(&mut t.yaw, angle(d), most);
+        }
+        // Nobody ever drives into anybody; only those who already touch may come apart.
+        let body = |x: f32, z: f32, yaw: f32, half: f32| [-1.0, -0.33, 0.33, 1.0].map(|k| (x + yaw.sin() * k * (half - 1.1), z + yaw.cos() * k * (half - 1.1)));
+        let gap = |a: [(f32, f32); 4], c: &Car| a.iter().flat_map(|p| [-1.0, -0.33, 0.33, 1.0].map(|k| (c.x + c.sin * k * (c.half - 1.1) - p.0).hypot(c.z + c.cos * k * (c.half - 1.1) - p.1))).fold(f32::MAX, f32::min);
+        if t.wait < 400 {
+            let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
+            if near.iter().any(|c| { gap(now, c) < 1.9 && gap(was, c) >= 1.9 }) {
+                (t.x, t.z, t.next, t.yaw, t.v) = (old.0, old.1, next, yaw, 0.0);
+                t.wait = held + 1;
+                return false;
+            }
+        }
+        t.next as usize >= t.way.len()
+    }
+
+    /// Slow machines on site: straight ahead or in reverse, without turning on the spot.
+    fn shift_to(t: &mut Trip, to: (f32, f32), speed: f32) -> bool {
         let (dx, dz) = (to.0 - t.x, to.1 - t.z);
         let d = dx.hypot(dz);
-        if d > 0.05 {
-            turn(&mut t.yaw, dx.atan2(dz), 0.35);
-        }
         if d <= speed {
             (t.x, t.z) = to;
             return true;
@@ -675,24 +1209,65 @@ impl World {
         }
     }
 
-    /// Service vehicles take their place in the lane like everybody else.
-    fn clear_ahead(&mut self, t: &Trip, to: (f32, f32), speed: f32) -> bool {
-        let Some(driver) = t.crew.first().map(|w| slot(w.who)) else { return true };
-        let (dx, dz) = (to.0 - t.x, to.1 - t.z);
-        let d = dx.hypot(dz);
-        if d < 0.05 {
-            return true;
+    /// A service vehicle right in front of a private car.
+    pub(crate) fn blocked(&self, x: f32, z: f32, heading: (f32, f32)) -> bool {
+        let l = heading.0.hypot(heading.1).max(1e-3);
+        let (s, c) = (heading.0 / l, heading.1 / l);
+        self.services.cars.iter().take_while(|o| o.id != 0).any(|o| {
+            if (o.x - x).abs() > 12.0 || (o.z - z).abs() > 12.0 {
+                return false;
+            }
+            let ends = [o.half - 1.0, 0.0, 1.0 - o.half];
+            // Whoever is already touching drives on.
+            !ends.iter().any(|e| (o.x + o.sin * e - x).hypot(o.z + o.cos * e - z) < 2.6) && ends.iter().any(|e| {
+                let (dx, dz) = (o.x + o.sin * e - x, o.z + o.cos * e - z);
+                let ahead = dx * s + dz * c;
+                ahead > 0.5 && ahead < 6.5 && (dx * c - dz * s).abs() < 1.9
+            })
+        })
+    }
+    /// Whether a private car would drive into a service vehicle with this step.
+    pub(crate) fn collides(&self, from: (f32, f32), to: (f32, f32)) -> bool {
+        let l = (to.0 - from.0).hypot(to.1 - from.1).max(1e-4);
+        let (s, c) = ((to.0 - from.0) / l, (to.1 - from.1) / l);
+        self.services.cars.iter().take_while(|o| o.id != 0).any(|o| {
+            if (o.x - to.0).abs() > 9.0 || (o.z - to.1).abs() > 9.0 {
+                return false;
+            }
+            let gap = |p: (f32, f32)| [-1.1, 0.0, 1.1].iter().flat_map(|k| [-1.0, -0.33, 0.33, 1.0].map(|e: f32| (o.x + o.sin * e * (o.half - 1.1) - p.0 - s * k).hypot(o.z + o.cos * e * (o.half - 1.1) - p.1 - c * k))).fold(f32::MAX, f32::min);
+            gap(to) < 1.9 && gap(from) >= 1.9
+        })
+    }
+    /// Everything on wheels, service vehicles first.
+    fn survey(&mut self, fleet: &[Trip]) {
+        let mut cars = std::mem::take(&mut self.services.cars);
+        cars.clear();
+        for t in fleet.iter().filter(|t| t.phase != Unload) {
+            let (sin, cos) = t.yaw.sin_cos();
+            cars.push(Car { x: t.x, z: t.z, sin, cos, half: Self::half(t.duty), id: t.id });
         }
-        let step = speed.min(d);
-        let (x, z) = (t.x + dx / d * step, t.z + dz / d * step);
-        if !self.map.at(x, z).is_some_and(|c| self.map.road[c]) {
-            self.release_lane(driver);
-            return true;
+        if !cars.is_empty() {
+            for &i in &self.movers {
+                let c = &self.people[i as usize];
+                if c.alive && c.state == State::Moving && c.ride != Ride::Foot {
+                    let (sin, cos) = c.heading.sin_cos();
+                    cars.push(Car { x: c.x, z: c.z, sin, cos, half: 2.2, id: 0 });
+                }
+            }
         }
-        self.claim_lane(driver, x, z, dx, dz)
+        self.services.cars = cars;
+        self.services.crossings.clear();
+        for t in fleet.iter().filter(|t| matches!(t.phase, Out | Back)) {
+            let l = Self::half(t.duty);
+            for k in [0.0, l, -l] {
+                if let Some(c) = self.map.at(t.x + t.yaw.sin() * k, t.z + t.yaw.cos() * k).filter(|&c| self.map.road[c] && self.map.road_mask(c).count_ones() > 2) {
+                    self.services.crossings.entry(c).or_insert(t.id);
+                }
+            }
+        }
     }
     fn kerb_free(&self, p: (f32, f32)) -> bool {
-        self.services.bays.iter().all(|b| (b.0 - p.0).hypot(b.1 - p.1) > 8.4)
+        self.services.bays.iter().all(|b| (b.0 - p.0).hypot(b.1 - p.1) > 11.0)
     }
 
     /// Walks a worker; true on arrival.
@@ -727,99 +1302,124 @@ impl World {
     /// One tick of the whole crew; true when there is nothing left to do here.
     fn work(&mut self, t: &mut Trip, s: &Site) -> bool {
         let bay = BAYS[t.bay as usize];
-        let rear = s.at(3.9, bay - 4.2);
+        // Vehicles may stand facing either way.
+        let fwd = if t.yaw.sin() * s.d.0 + t.yaw.cos() * s.d.1 < 0.0 { -1.0 } else { 1.0 };
+        if !matches!(t.duty, Loader | Demolish) {
+            turn(&mut t.yaw, angle((s.d.0 * fwd, s.d.1 * fwd)), 0.02);
+        }
+        let rear = s.at(KERB, bay - (Self::half(t.duty) + 0.6) * fwd);
+        let gate = s.at(6.2, 0.0);
         let h = t.target;
         let mut crew = std::mem::take(&mut t.crew);
+        let crew_size = crew.len();
         let done = match t.duty {
             Haul => {
-                let mut busy = false;
-                if t.bay == 0 {
-                    t.load = (t.load + self.services.scoop.remove(&h).unwrap_or(0)).min(CAPACITY + 2);
-                    let mut held = crew.iter().filter(|w| w.carry != 0).count() as u32;
-                    for (k, w) in crew.iter_mut().enumerate() {
-                        let side = k as f32 - 1.0;
-                        w.t += 1;
-                        match w.step {
-                            0 => {
-                                if self.services.waste.get(&h).is_none_or(|x| x.left == 0) || t.load + held >= CAPACITY {
-                                    continue;
-                                }
-                                if self.walk(w.who, s.at(6.3, -5.4 + side * 1.1)) {
-                                    self.face(w.who, s.at(8.0, -5.4 + side * 1.1));
-                                    (w.step, w.t) = (1, 0);
-                                }
-                            }
-                            1 if w.t >= 16 => {
-                                w.carry = if self.take_waste(h, 1) > 0 { RUBBLE } else { 0 };
-                                held += (w.carry != 0) as u32;
-                                w.step = if w.carry != 0 { 2 } else { 0 };
-                            }
-                            2 => {
-                                if self.walk(w.who, (rear.0 + s.n.0 * side * 0.7, rear.1 + s.n.1 * side * 0.7)) {
-                                    self.face(w.who, (t.x, t.z));
-                                    (w.step, w.t) = (3, 0);
-                                }
-                            }
-                            3 if w.t >= 7 => {
-                                t.load += 1;
-                                held -= 1;
-                                (w.step, w.carry) = (0, 0);
-                            }
-                            _ => {}
-                        }
+                t.load = (t.load + self.services.scoop.remove(&h).unwrap_or(0)).min(CAPACITY + 2);
+                let mut held: u32 = crew.iter().filter(|w| w.carry != 0 || w.step >= CLIMB).map(|w| w.job.max(1) as u32).sum();
+                for (k, w) in crew.iter_mut().enumerate() {
+                    let side = k as f32 - 1.0;
+                    w.t = w.t.saturating_add(1);
+                    if w.step >= CLIMB && self.b(h).is_none() {
+                        self.hide(w.who, false);
+                        (w.step, w.carry) = (0, 0);
                     }
-                    busy = held > 0;
+                    match w.step {
+                        0 => {
+                            let left = self.services.waste.get(&h).map_or(0, |x| x.left);
+                            if left == 0 || t.load + held >= CAPACITY {
+                                continue;
+                            }
+                            // Most of the crew clears the storeys, one loads what fell outside.
+                            if (k > 0 || crew_size == 1) && self.next_mess(h).is_some() {
+                                if self.walk(w.who, gate) {
+                                    let j = self.next_mess(h).expect("checked");
+                                    w.bay = OUTSIDE;
+                                    w.job = 2.min(CAPACITY - t.load - held) as u8;
+                                    held += w.job as u32;
+                                    self.climb(w, h, j);
+                                }
+                            } else if self.walk(w.who, s.at(6.3, -5.4 + side * 1.1)) {
+                                self.face(w.who, s.at(8.0, -5.4 + side * 1.1));
+                                (w.step, w.t) = (1, 0);
+                            }
+                        }
+                        1 if w.t >= 30 => {
+                            w.job = self.take_waste(h, 1) as u8;
+                            w.carry = if w.job > 0 { RUBBLE } else { 0 };
+                            held += w.job as u32;
+                            w.step = if w.carry != 0 { 2 } else { 0 };
+                        }
+                        CLIMB if w.t >= w.go => (w.step, w.t) = (BUSY, 0),
+                        BUSY if w.t >= 90 => {
+                            self.mark(h, w.bay, SWEPT);
+                            w.job = self.take_waste(h, w.job as u32) as u8;
+                            w.carry = if w.job > 0 { RUBBLE } else { 0 };
+                            self.climb(w, h, OUTSIDE);
+                        }
+                        LEAVE if w.t >= w.go => {
+                            self.hide(w.who, false);
+                            if let Some(c) = self.p_mut(w.who) {
+                                (c.x, c.z) = gate;
+                            }
+                            w.step = if w.carry != 0 { 2 } else { 0 };
+                        }
+                        2 => {
+                            // Over the side of the truck.
+                            if self.walk(w.who, s.at(KERB + 1.75, bay + side * 1.3)) {
+                                self.face(w.who, s.at(KERB, bay + side * 1.3));
+                                (w.step, w.t) = (3, 0);
+                            }
+                        }
+                        3 if w.t >= 7 => {
+                            t.load += w.job as u32;
+                            held = held.saturating_sub(w.job as u32);
+                            (w.step, w.carry, w.job) = (0, 0, 0);
+                        }
+                        _ => {}
+                    }
                 }
+                let busy = held > 0 || crew.iter().any(|w| w.step >= CLIMB);
                 let left = self.services.waste.get(&h).map_or(0, |w| w.left) + self.services.scoop.get(&h).copied().unwrap_or(0);
                 !busy && (t.load >= CAPACITY || left == 0 && (t.load > 0 || t.timer > 20))
             }
             Loader => {
                 // A small loader runs between the heap and the side of the truck.
-                let ready = self.services.ready.contains(&h);
-                match t.step {
-                    0 => {
-                        if Self::roll(t, s.at(6.9, -2.6), 0.32) {
-                            turn(&mut t.yaw, angle((-s.d.0, -s.d.1)), 0.25);
-                            if ready && t.timer > 14 {
-                                let n = self.take_waste(h, 2);
-                                if n > 0 {
-                                    (t.load, t.step, t.timer) = (n, 1, 0);
-                                }
-                            }
-                        } else {
-                            t.timer = 0;
+                let truck = self.services.ready.get(&h).copied();
+                let (to, face) = match t.step {
+                    0 => (s.at(7.4, -5.2), (s.d.0 * -1.0, s.d.1 * -1.0)),
+                    _ => (s.at(7.4, truck.unwrap_or(-4.0) + 1.0), (-s.n.0, -s.n.1)),
+                };
+                let off = (angle(face) - t.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                if !Self::shift_to(t, to, 0.14) {
+                    t.timer = 0;
+                } else if off.abs() > 0.02 {
+                    turn(&mut t.yaw, angle(face), 0.06);
+                    t.timer = 0;
+                } else if truck.is_some() && t.timer > 20 {
+                    if t.step == 0 {
+                        // Leaves the storeys to those who clear them by hand.
+                        let inside = self.next_mess(h).is_some();
+                        let left = self.services.waste.get(&h).map_or(0, |w| w.left);
+                        let n = if inside && left < 12 { 0 } else { self.take_waste(h, 2) };
+                        if n > 0 {
+                            (t.load, t.step, t.timer) = (n, 1, 0);
                         }
-                    }
-                    _ => {
-                        if Self::roll(t, s.at(7.2, -0.9), 0.32) {
-                            turn(&mut t.yaw, angle((-s.n.0, -s.n.1)), 0.25);
-                            if ready && t.timer > 14 {
-                                *self.services.scoop.entry(h).or_default() += t.load;
-                                (t.load, t.step, t.timer) = (0, 0, 0);
-                            }
-                        } else {
-                            t.timer = 0;
-                        }
+                    } else {
+                        *self.services.scoop.entry(h).or_default() += t.load;
+                        (t.load, t.step, t.timer) = (0, 0, 0);
                     }
                 }
                 // The operator stays in the cab.
                 for w in &crew {
                     self.hide(w.who, true);
                 }
-                t.load == 0 && self.services.waste.get(&h).is_none_or(|w| w.left == 0) || t.timer > 2500
+                t.load == 0 && (self.services.waste.get(&h).is_none_or(|w| w.left == 0) || t.timer > 700) || t.timer > 2500
             }
-            Supply | Repair => {
-                let washing = t.duty == Repair && self.b(h).is_some() && self.repair_state(slot(h)) == Stage::Clean as u8;
-                let site = if t.duty == Supply { self.b(h).is_some_and(|b| b.progress < 1.0) } else { self.b(h).is_some() && self.needs_repair(slot(h)) };
+            Supply => {
+                let site = self.b(h).is_some_and(|b| b.progress < 1.0);
                 let mut busy = false;
                 for (k, w) in crew.iter_mut().enumerate() {
                     let side = k as f32 - 1.0;
-                    let inside = t.duty == Repair && k % 2 == 1;
-                    let place = match (t.duty, inside) {
-                        (Supply, _) => s.at(7.3, 3.2 + side * 0.8),
-                        (_, true) => s.at(6.2, 0.0),
-                        _ => s.at(7.9, if k == 0 { -3.6 } else { 3.8 }),
-                    };
                     w.t += 1;
                     match w.step {
                         0 if site && t.load > 0 => {
@@ -828,39 +1428,80 @@ impl World {
                                 (w.step, w.t, w.carry) = (1, 0, PLANKS);
                             }
                         }
-                        1 => {
-                            if self.walk(w.who, place) {
-                                (w.step, w.t) = (2, 0);
-                                if inside {
-                                    self.hide(w.who, true);
-                                }
-                                if t.duty == Supply {
-                                    *self.services.delivered.entry(h).or_default() += 1;
-                                    (w.step, w.carry) = (0, 0);
-                                } else {
-                                    self.face(w.who, s.at(12.0, if k == 0 { -3.6 } else { 3.8 }));
-                                    w.carry = 0;
-                                    if washing && !inside {
-                                        w.step = 9;
-                                    }
-                                }
+                        1 if self.walk(w.who, s.at(7.3, 3.2 + side * 0.8)) => {
+                            *self.services.delivered.entry(h).or_default() += 1;
+                            (w.step, w.carry, w.t) = (0, 0, 0);
+                        }
+                        _ => {}
+                    }
+                    busy |= w.step != 0;
+                }
+                let done = !busy && (t.load == 0 || !site);
+                self.services.shipments += (done && t.load == 0) as u32;
+                done
+            }
+            Repair => {
+                // What is done in a shift is limited, so every job takes its time.
+                let over = t.timer > SHIFT + 1500 || self.hour() > 20.0;
+                let boards = self.b(h).is_some() && self.repair_state(slot(h)) == 4;
+                let long = if boards { 90 } else { (SHIFT * crew_size as u32 / self.shift(h).0.max(1)).clamp(120, 900) } as u16;
+                let mut busy = false;
+                for (k, w) in crew.iter_mut().enumerate() {
+                    let side = k as f32 - 1.5;
+                    w.t = w.t.saturating_add(1);
+                    if w.step >= CLIMB && (self.b(h).is_none() || !self.safe(slot(h))) {
+                        self.hide(w.who, false);
+                        (w.step, w.carry) = (0, 0);
+                    }
+                    match w.step {
+                        0 if !over && t.load > 0 && self.next_job(h, OUTSIDE).is_some() => {
+                            if self.walk(w.who, (rear.0 + s.n.0 * side * 0.6, rear.1 + s.n.1 * side * 0.6)) && w.t > 12 {
+                                (w.step, w.t, w.carry) = (1, 0, PLANKS);
                             }
                         }
-                        2 | 9 if w.t >= 70 => {
+                        1 if self.walk(w.who, gate) => {
+                            w.bay = OUTSIDE;
+                            match self.next_job(h, OUTSIDE).filter(|_| t.load > 0) {
+                                Some((j, job)) => {
+                                    t.load -= 1;
+                                    w.job = job;
+                                    self.climb(w, h, j);
+                                }
+                                None => (w.step, w.carry) = (0, 0),
+                            }
+                        }
+                        CLIMB if w.t >= w.go => (w.step, w.t, w.carry) = (BUSY, 0, 0),
+                        BUSY if w.t >= long => {
+                            self.fix(h, w.bay, w.job);
+                            self.services.claims.remove(&(h, w.bay));
+                            // On to the next bay without going down for it.
+                            match self.next_job(h, w.bay).filter(|_| t.load > 0 && !over) {
+                                Some((j, job)) => {
+                                    t.load -= 1;
+                                    w.job = job;
+                                    if j == w.bay {
+                                        w.t = 0;
+                                        self.services.claims.insert((h, j));
+                                    } else {
+                                        self.climb(w, h, j);
+                                    }
+                                }
+                                None if self.b(h).is_some() => self.climb(w, h, OUTSIDE),
+                                None => {}
+                            }
+                        }
+                        LEAVE if w.t >= w.go => {
                             self.hide(w.who, false);
-                            self.fix_one(h);
+                            if let Some(c) = self.p_mut(w.who) {
+                                (c.x, c.z) = gate;
+                            }
                             (w.step, w.t) = (0, 0);
                         }
                         _ => {}
                     }
                     busy |= w.step != 0;
                 }
-                if !busy && (t.load == 0 || !site) {
-                    self.services.shipments += (t.duty == Supply && t.load == 0) as u32;
-                    true
-                } else {
-                    false
-                }
+                !busy && (t.load == 0 || over || t.timer > 20 && self.next_job(h, OUTSIDE).is_none())
             }
             Fire => {
                 let burning = self.b(h).is_some_and(|b| b.fire > 0.0);
@@ -878,25 +1519,47 @@ impl World {
                 let alone = crew.len() == 1;
                 for (k, w) in crew.iter_mut().enumerate() {
                     w.t += 1;
-                    let post = s.at(5.6, bay + 1.6 - k as f32 * 2.4);
+                    let post = s.at(6.1, bay + (1.6 - k as f32 * 2.4) * fwd);
                     match w.step {
-                        // Somebody always holds the hose unless the crew is a single person.
+                        // Somebody always holds the hose; a single person takes turns at the hose and inside.
                         0 | 9 => {
-                            if waiting && (k > 0 || alone) {
+                            let turn = k > 0 || alone && (!burning || w.step == 9 && w.t > 240);
+                            if waiting && turn || burning && k == 1 {
                                 (w.step, w.t) = (1, 0);
                             } else if self.walk(w.who, post) {
+                                if burning && w.step == 0 {
+                                    w.t = 0;
+                                }
                                 w.step = if burning { 9 } else { 0 };
                                 self.face(w.who, s.at(12.0, 0.0));
                             }
                         }
                         1 => {
-                            if self.walk(w.who, s.at(6.2, 0.0)) {
-                                self.hide(w.who, true);
-                                (w.step, w.t) = (2, 0);
+                            if self.b(h).is_none() {
+                                w.step = 0;
+                            } else if self.walk(w.who, gate) {
+                                // One goes in with a hose, the others search the storeys.
+                                let i = slot(h);
+                                let g = self.buildings[i].grid();
+                                let n = g.nx * g.nz * g.floors;
+                                w.job = (burning && k == 1) as u8;
+                                w.bay = OUTSIDE;
+                                let j = if w.job == 1 { self.seat_of_fire(i) } else { self.rng.below(n) as u16 };
+                                self.climb(w, h, j);
                             }
                         }
-                        2 if w.t >= 40 && t.timer % 5 == 0 => {
+                        CLIMB | BUSY | LEAVE if self.b(h).is_none() => {
                             self.hide(w.who, false);
+                            w.step = 0;
+                        }
+                        CLIMB if w.t >= w.go => (w.step, w.t) = (BUSY, 0),
+                        BUSY if w.job == 1 && burning => {}
+                        BUSY if w.t >= 30 => self.climb(w, h, OUTSIDE),
+                        LEAVE if w.t >= w.go && t.timer % 5 == 0 => {
+                            self.hide(w.who, false);
+                            if let Some(c) = self.p_mut(w.who) {
+                                (c.x, c.z) = gate;
+                            }
                             w.step = 0;
                             // Those who can walk are shown the way out, one casualty is carried.
                             let mut shown = 0;
@@ -904,7 +1567,7 @@ impl World {
                                 if self.people[i].state != State::Inside {
                                     continue;
                                 }
-                                let door = s.at(6.2, 0.0);
+                                let door = gate;
                                 if self.people[i].health < 0.45 {
                                     if w.carry == 0 {
                                         self.carry_out(i, door);
@@ -927,7 +1590,7 @@ impl World {
                             }
                         }
                         3 => {
-                            let to = s.at(4.7, bay + 6.5 + k as f32 * 1.4);
+                            let to = s.at(5.6, bay + (6.5 + k as f32 * 1.4) * fwd);
                             let there = self.walk(w.who, to);
                             // The casualty is carried in the arms.
                             let (x, z, yaw) = self.p(w.who).map_or((to.0, to.1, 0.0), |c| (c.x, c.z, c.heading));
@@ -943,15 +1606,15 @@ impl World {
                         }
                         _ => {}
                     }
-                    busy |= matches!(w.step, 1..=3);
+                    busy |= matches!(w.step, 1..=3) || w.step >= CLIMB;
                 }
                 !burning && !busy && !waiting && t.timer > 30
             }
             Medic | Morgue | Funeral => self.bearers(t, &mut crew, s, rear),
             Police => {
                 for w in &crew {
-                    if self.walk(w.who, s.at(2.6, bay + 3.4)) {
-                        self.face(w.who, s.at(2.6, bay + 20.0));
+                    if self.walk(w.who, s.at(KERB - 1.4, bay + 3.4 * fwd)) {
+                        self.face(w.who, s.at(KERB - 1.4, bay + 20.0 * fwd));
                     }
                 }
                 t.timer > 200 && self.b(h).is_none_or(|b| b.fire <= 0.0)
@@ -960,12 +1623,13 @@ impl World {
                 for (k, w) in crew.iter().enumerate() {
                     if k == 0 {
                         self.hide(w.who, true);
-                    } else if self.walk(w.who, s.at(7.0, bay - 3.0)) {
+                    } else if self.walk(w.who, s.at(6.6, bay - 3.0)) {
                         self.face(w.who, s.at(9.0, 0.0));
                     }
                 }
                 let i = slot(h);
-                let busy = self.b(h).is_some() && self.needs_crane(i);
+                let shift = self.services.shifts.contains(&h);
+                let busy = self.b(h).is_some() && self.needs_crane(i) && (shift || t.timer < 60);
                 if busy && t.timer % 20 == 1 {
                     t.load = self.wall_floor(i) as u32 + 1;
                 }
@@ -976,9 +1640,7 @@ impl World {
                 if self.b(h).is_none() || self.buildings[i].fire > 0.0 || self.unstable.contains(&(i as u32)) || !self.condemned(i) {
                     true
                 } else {
-                    if Self::roll(t, s.at(5.2, -2.0), 0.25) {
-                        turn(&mut t.yaw, angle(s.n), 0.1);
-                    }
+                    turn(&mut t.yaw, angle(s.n), 0.03);
                     for (k, w) in crew.iter().enumerate() {
                         if k == 0 {
                             self.hide(w.who, true);
@@ -1122,59 +1784,39 @@ impl World {
                     }
                     return true;
                 }
-                if let Some(&p) = t.way.get(t.next as usize) {
-                    if self.clear_ahead(t, p, fast) && Self::roll(t, p, fast) {
-                        t.next += 1;
+                if t.step == 0 {
+                    // The place at the kerb is chosen on the last stretch.
+                    let rest: f32 = t.way.iter().skip(t.next as usize).fold(((t.x, t.z), 0.0), |(a, l), &p| (p, l + (p.0 - a.0).hypot(p.1 - a.1))).1;
+                    if rest < 45.0 && !self.park(t, &s) {
+                        if self.steer(t, fast) {
+                            t.v = 0.0;
+                            t.timer = if t.wait == 0 { 0 } else { t.timer };
+                            t.wait = t.wait.max(1) + 5;
+                            if t.timer > 400 {
+                                // No room in the whole street: home, and another try later.
+                                if let Some(r) = self.nearest_road(t.x, t.z) {
+                                    t.road = r as u32;
+                                    self.drive_back(t);
+                                }
+                            }
+                        }
+                        return true;
                     }
-                    return true;
                 }
-                if t.next as usize == t.way.len() {
-                    let order: &[u8] = match t.duty {
-                        Haul => &[0, 1, 3, 5, 7],
-                        Medic | Morgue | Funeral | Police | Crane => &[2, 4, 1, 3, 6, 5, 8, 7, 0],
-                        _ => &[0, 2, 1, 4, 3, 6, 5, 8, 7],
-                    };
-                    if t.duty != Loader {
-                        // Nobody parks inside another vehicle, not even one that came to the neighbours.
-                        let Some(&bay) = order.iter().find(|&&b| self.kerb_free(s.at(3.9, BAYS[b as usize]))) else {
-                            return true;
-                        };
-                        t.bay = bay;
-                        self.services.bays.push(s.at(3.9, BAYS[bay as usize]));
-                    }
-                    if let Some(w) = t.crew.first() {
-                        self.release_lane(slot(w.who));
-                    }
-                    t.next += 1;
-                }
-                let place = if t.duty == Loader { s.at(6.9, -2.6) } else { s.at(3.9, BAYS[t.bay as usize]) };
-                if Self::roll(t, place, fast * 0.5) {
-                    t.yaw = angle(s.d);
-                    (t.phase, t.timer) = (Work, 0);
+                if self.steer(t, fast) && t.step == 1 {
+                    (t.phase, t.timer, t.step, t.v) = (Work, 0, 0, 0.0);
+                    let (sin, cos) = t.yaw.sin_cos();
                     for (k, w) in t.crew.iter().enumerate() {
                         // Doors on both sides of the cab.
-                        let p = s.at(3.9 + if k % 2 == 0 { 1.5 } else { -1.5 }, BAYS[t.bay as usize] + 1.6 - k as f32 * 0.5);
+                        let (side, along) = (if k % 2 == 0 { 1.5 } else { -1.5 }, 1.6 - k as f32 * 0.5);
                         if let Some(c) = self.p_mut(w.who) {
-                            (c.x, c.z) = p;
-                            c.heading = angle(s.d);
+                            (c.x, c.z) = (t.x + sin * along + cos * side, t.z + cos * along - sin * side);
                             c.state = State::Duty;
                         }
                     }
                 }
             }
             Work => {
-                if t.duty == Haul && t.bay != 0 && self.kerb_free(s.at(3.9, 0.0)) {
-                    self.services.bays.push(s.at(3.9, 0.0));
-                    t.bay = 0;
-                    t.timer = 0;
-                }
-                if t.duty == Haul {
-                    // The next truck moves up as soon as the first one leaves.
-                    if !Self::roll(t, s.at(3.9, BAYS[t.bay as usize]), 0.4) {
-                        return true;
-                    }
-                    t.yaw = angle(s.d);
-                }
                 if self.work(t, &s) {
                     (t.phase, t.timer) = (Board, 0);
                 }
@@ -1203,12 +1845,7 @@ impl World {
                 }
             }
             Back => {
-                if let Some(&p) = t.way.get(t.next as usize) {
-                    let speed = if t.next as usize + 1 == t.way.len() { 0.5 } else { fast };
-                    if self.clear_ahead(t, p, speed) && Self::roll(t, p, speed) {
-                        t.next += 1;
-                    }
-                } else {
+                if self.steer(t, fast) {
                     (t.phase, t.timer) = (Unload, 0);
                 }
             }
@@ -1239,11 +1876,8 @@ impl World {
                 }
                 t.load = 0;
                 t.rounds += 1;
-                if t.rounds < 8 && self.services.waste.get(&t.target).is_some_and(|w| w.left > 0) {
+                if t.rounds < 8 && self.heap_due(t.target) && self.hour() < 18.0 {
                     self.drive_out(t);
-                    // Leave the tipping place through the gate first.
-                    let door = self.buildings[base].door;
-                    t.way.insert(0, door);
                     return true;
                 }
             }
@@ -1270,7 +1904,7 @@ impl World {
                 // Empty hearse returns home.
                 t.load = 0;
                 t.road = self.buildings[slot(g)].access;
-                self.drive_back(t);
+                self.leave_yard(t, g);
                 return true;
             }
             _ => {}
@@ -1281,6 +1915,26 @@ impl World {
             }
         }
         false
+    }
+
+    /// From the open ground of one place home to the base.
+    fn leave_yard(&mut self, t: &mut Trip, yard: Handle) {
+        let (base, load) = (t.base, std::mem::take(&mut t.load));
+        if yard == base {
+            return self.drive_back(t);
+        }
+        let (door, access) = (self.buildings[slot(yard)].door, self.buildings[slot(yard)].access);
+        let s = self.site(access, door);
+        // Turns round on the open ground and joins the traffic at the gate.
+        let start = (t.x, t.z, t.yaw);
+        let gate = s.at(LANE, 0.0);
+        (t.x, t.z, t.yaw) = (gate.0, gate.1, angle(s.d));
+        self.drive_back(t);
+        let mut points = vec![(start.0, start.1), s.at(9.5, 0.0), gate];
+        points.extend(t.way.iter().skip(2));
+        (t.x, t.z, t.yaw) = (start.0, start.1, angle((-s.n.0, -s.n.1)));
+        t.way = smooth(&points);
+        t.load = load;
     }
 
     fn abandon(&mut self, t: &mut Trip) {
@@ -1300,13 +1954,16 @@ impl World {
 
     pub fn update_services(&mut self) {
         let mut fleet = std::mem::take(&mut self.services.fleet);
-        let parked = |t: &&Trip| t.duty != Loader && (matches!(t.phase, Work | Board) || t.phase == Out && t.next as usize > t.way.len());
-        self.services.bays = fleet.iter().filter(parked).map(|t| self.site(t.road, t.aim).at(3.9, BAYS[t.bay as usize])).collect();
-        self.services.ready = fleet.iter().filter(|t| t.duty == Haul && t.phase == Work && t.bay == 0 && t.load < CAPACITY && t.timer > 5).map(|t| t.target).collect();
+        let parked = |t: &&Trip| t.duty != Loader && (matches!(t.phase, Work | Board) || t.phase == Out && t.step == 1);
+        self.services.bays = fleet.iter().filter(parked).map(|t| self.site(t.road, t.aim).at(KERB, BAYS[t.bay as usize])).collect();
+        self.services.ready = fleet.iter().filter(|t| t.duty == Haul && t.phase == Work && t.load < CAPACITY && t.timer > 5).map(|t| (t.target, BAYS[t.bay as usize])).collect();
+        self.services.shifts = fleet.iter().filter(|t| t.duty == Repair && matches!(t.phase, Out | Work)).map(|t| t.target).collect();
+        self.services.claims = fleet.iter().filter(|t| matches!(t.duty, Repair | Haul)).flat_map(|t| t.crew.iter().filter(|w| matches!(w.step, CLIMB | BUSY)).map(|w| (t.target, w.bay))).collect();
+        self.survey(&fleet);
         fleet.retain_mut(|t| {
             let keep = self.advance_trip(t);
             for w in &t.crew {
-                if let Some(c) = self.p_mut(w.who).filter(|c| c.state == State::Transit && t.phase != Work) {
+                if let Some(c) = self.p_mut(w.who).filter(|c| c.state == State::Transit && (t.phase != Work || w.step < CLIMB)) {
                     (c.x, c.z) = (t.x, t.z);
                 }
             }
@@ -1356,8 +2013,22 @@ impl World {
             out.push(id);
         };
         for t in &self.services.fleet {
-            let hose = t.crew.iter().filter(|w| w.step == 9 && t.phase == Work).filter_map(|w| self.p(w.who)).next().map_or((0.0, 0.0), |c| (c.x, c.z));
-            row([t.x, t.z, t.yaw, t.duty as u8 as f32, t.phase as u8 as f32, if t.duty == Fire { 0.0 } else { t.load as f32 }, t.timer as f32, hose.0, hose.1, t.aim.0, t.aim.1], t.id);
+            let hose = t.crew.iter().filter(|w| w.step == 9 && t.phase == Work && t.duty != Fire).filter_map(|w| self.p(w.who)).next().map_or((0.0, 0.0), |c| (c.x, c.z));
+            row([t.x, t.z, t.yaw, t.duty as u8 as f32, t.phase as u8 as f32, if t.duty == Fire { slot(t.target) as f32 + 1.0 } else { t.load as f32 }, t.timer as f32, hose.0, hose.1, t.aim.0, t.aim.1], t.id);
+            for w in t.crew.iter().filter(|_| t.phase == Work) {
+                if w.step >= CLIMB {
+                    // The renderer knows the rooms and stairs between two bays.
+                    let end = |j: u16| if j == OUTSIDE { -1.0 } else { j as f32 };
+                    let look = self.p(w.who).map_or(0, |c| c.seed & 0xfff | (!c.male as u32) << 12);
+                    let (now, go) = if w.step == BUSY { (w.go, w.go) } else { (w.t.min(w.go), w.go) };
+                    let mode = if w.step != BUSY { 0 } else if t.duty == Fire && w.job == 1 || w.job == 5 { 2 } else { 1 };
+                    row([t.aim.0, t.aim.1, now as f32, 300.0, slot(t.target) as f32, end(w.from), end(w.bay), go as f32, (mode + t.duty as u32 * 4) as f32, w.carry as f32, look as f32], w.who);
+                } else if t.duty == Fire && w.step == 9 {
+                    if let Some(c) = self.p(w.who) {
+                        row([c.x, c.z, c.heading, 301.0, slot(t.target) as f32, t.x, t.z, t.yaw, 0.0, 0.0, 0.0], w.who);
+                    }
+                }
+            }
             for (k, w) in t.crew.iter().enumerate() {
                 // A stretcher has two bearers but is one thing, firefighters carry in their arms.
                 if w.carry == 0 || w.carry == STRETCHER && (k > 0 || t.duty == Fire) {
@@ -1391,6 +2062,43 @@ impl World {
     }
 }
 
-fn open_window(d: &Damage) -> bool {
-    d.glass.iter().any(|&v| (0..4).any(|s| v >> (s * 2) & 3 == pane::BROKEN))
+/// Rounds the corners of a way so that vehicles follow curves.
+fn smooth(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut p: Vec<(f32, f32)> = vec![];
+    for &q in points {
+        if p.last().is_none_or(|l| (l.0 - q.0).hypot(l.1 - q.1) > 0.3) {
+            p.push(q);
+        }
+    }
+    let mut out = vec![p[0]];
+    for k in 1..p.len() {
+        let b = p[k];
+        let Some(&c) = p.get(k + 1) else {
+            out.push(b);
+            break;
+        };
+        let a = p[k - 1];
+        let (u, v) = ((b.0 - a.0, b.1 - a.1), (c.0 - b.0, c.1 - b.1));
+        let (lu, lv) = (u.0.hypot(u.1), v.0.hypot(v.1));
+        let cos = (u.0 * v.0 + u.1 * v.1) / (lu * lv);
+        if cos > 0.985 {
+            out.push(b);
+            continue;
+        }
+        let right = u.0 * v.1 - u.1 * v.0 > 0.0;
+        let cut = if right { 4.2f32 } else { 6.5 }.min(lu * 0.48).min(lv * 0.48);
+        let from = (b.0 - u.0 / lu * cut, b.1 - u.1 / lu * cut);
+        let to = (b.0 + v.0 / lv * cut, b.1 + v.1 / lv * cut);
+        for q in 0..=8 {
+            let t = q as f32 / 8.0;
+            let (e, f, g) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
+            out.push((from.0 * e + b.0 * f + to.0 * g, from.1 * e + b.1 * f + to.1 * g));
+        }
+    }
+    out
+}
+
+/// A broken pane in a wall that still stands; a torn wall has no window to board up.
+pub fn open_window(glass: u8, scar: u8) -> bool {
+    (0..4).any(|s| glass >> (s * 2) & 3 == pane::BROKEN && scar >> (2 + s) & 1 == 0)
 }

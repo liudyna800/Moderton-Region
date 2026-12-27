@@ -322,11 +322,14 @@ impl World {
                     });
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
                         self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
                         self.services.cleared(id),
                         b.fault==u32::MAX,
                         self.repair_state(crate::types::slot(id)),
+                        self.repair_days(crate::types::slot(id)),
+                        if b.city > 0 { self.strain(b.city as usize - 1) } else { 1.0 },
+                        self.services.fleet.iter().any(|t| t.target == id && t.phase == crate::services::Phase::Work),
                         b.kind,
                         self.def(b).role,
                         b.city.wrapping_sub(1) as i16,

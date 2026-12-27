@@ -358,8 +358,14 @@ impl World {
             if dist > 1e-3 {
                 let take = left.min(dist);
                 let (nx, nz) = (x + dx / dist * take, z + dz / dist * take);
-                if self.people[i].ride == Ride::Car && on_road && !self.claim_lane(i, nx, nz, dx, dz) {
-                    return;
+                if self.people[i].ride == Ride::Car && on_road {
+                    if self.people[i].waited < 250 && (self.blocked(x, z, (dx, dz)) || self.collides((x, z), (nx, nz))) {
+                        self.people[i].waited += 1;
+                        return;
+                    }
+                    if !self.claim_lane(i, nx, nz, dx, dz) {
+                        return;
+                    }
                 }
                 let c = &mut self.people[i];
                 (c.x, c.z) = (nx, nz);
@@ -435,7 +441,12 @@ impl World {
         c.ride = if drive { Ride::Car } else { Ride::Foot };
         if drive && inside {
             let p = self.waypoint(i, 0, 1.25);
-            (self.people[i].x, self.people[i].z) = p;
+            if self.services.cars.iter().take_while(|o| o.id != 0).any(|o| (o.x - p.0).hypot(o.z - p.1) < 7.0) {
+                // A service vehicle stands in front of the garage.
+                self.people[i].ride = Ride::Foot;
+            } else {
+                (self.people[i].x, self.people[i].z) = p;
+            }
         }
         if !was_moving {
             self.movers.push(i as u32);

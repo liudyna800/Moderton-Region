@@ -636,8 +636,7 @@ impl World {
 
     fn construct(&mut self, k: usize) {
         let speed = 100.0 / (self.hour_ticks() as f32 * 14.0);
-        let repairs = crate::destruction::AUTO_REPAIR && self.cities[k].alarm < self.tick;
-        if repairs && !self.glazing.is_empty() {
+        if crate::destruction::AUTO_REPAIR && self.cities[k].alarm < self.tick && !self.glazing.is_empty() {
             self.send_glaziers(k);
         }
         for i in self.cities[k].buildings.clone() {
@@ -663,9 +662,6 @@ impl World {
                 if self.rng.chance(0.05) {
                     self.open_business(i);
                 }
-            }
-            if repairs && (self.scars.contains_key(&(i as u32)) || self.buildings[i].damage.as_ref().is_some_and(|d| d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole)) && self.buildings[i].fire <= 0.0 && !self.unstable.contains(&(i as u32)) {
-                self.repair(k, i);
             }
         }
     }

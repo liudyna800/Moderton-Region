@@ -9,7 +9,7 @@ export interface Building {
   /** Share of the rubble already taken away, and of the rooms put in order. */
   cleared?: number;
   tidy?: number;
-  /** Repair of every module: 1 cleaned, 2-5 courses of brick laid. */
+  /** Repair of every module: 1 cleaned, 2-5 courses of brick laid; 64 furnished, 128 swept. */
   works?: Uint8Array;
   /** How full a landfill or a cemetery is, 0-31. */
   level?: number;
@@ -126,14 +126,17 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const c = z * nx + x;
               if (inside?.blank(c, y)) return 64;
               const blown = inside?.blown(c, y, side);
-              const clean = !!b.works?.[y * layer + c], soot = !clean && (inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1)));
+              const clean = !!((b.works?.[y * layer + c] ?? 0) & 7), soot = !clean && (inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1)));
               return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
             };
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
-            const laid = v >= 0 && v & 128 && inside ? (b.works?.[y * layer + (alongX ? line * nx + k : k * nx + line)] ?? 0) : 0;
-            if (laid > 1 && inside) {
+            const laid = v >= 0 && v & 128 && inside ? (b.works?.[y * layer + (alongX ? line * nx + k : k * nx + line)] ?? 0) & 7 : 0;
+            if (inside && v >= 0 && v & 128 && inside.glazed(y, side)) {
+              const c = alongX ? line * nx + k : k * nx + line, [px, pz] = inside.centre(c), o = (alongX ? sz : sx) / 2;
+              curtainWall(m, (u, h, d) => [px + dx * (o - d) - dz * u, lo + h, pz + dz * (o - d) + dx * u], (alongX ? sx : sz) / 2, hash(b.seed + (y * layer + c) * 4 + side), laid, wall);
+            } else if (laid > 1 && inside) {
               // New masonry grows course by course around the window opening.
               const c = alongX ? line * nx + k : k * nx + line, [px, pz] = inside.centre(c), o = (alongX ? sz : sx) / 2, w = (alongX ? sx : sz) / 2;
               const hole = inside.opening(c, y, side), rows = Math.round((laid - 1) * 12 / 5);
@@ -144,7 +147,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               };
               for (let row = 0; row < rows; row++) {
                 const h0 = lo + row * 0.25;
-                if (hole && h0 + 0.2 > lo + hole.y0 && h0 < lo + hole.y1) { course(-w, -hole.x, h0, row); course(hole.x, w, h0, row); }
+                if (hole && h0 + 0.2 > lo + (1 + hole.y0) * FLOOR / 2 && h0 < lo + (1 + hole.y1) * FLOOR / 2) { course(-w, -hole.x * w, h0, row); course(hole.x * w, w, h0, row); }
                 else course(-w, w, h0, row);
               }
             } else if (v >= 0 && (v & 384) === 384) {
@@ -220,14 +223,14 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     if (!(at(x, y, z) & 128) || (y > 0 && !has(x, y - 1, z))) continue;
     let n = 1;
     while (at(x, y + n, z) & 128) n++;
-    if ((b.cleared??0)<1 && rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
+    if (b.works ? !(b.works[y * layer + z * nx + x] & 128) : rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
   }
   if (!far && inside && b.works) {
     // Scaffolding reaches the highest hole that is being closed.
     for (let side = 0; side < 4; side++) for (let k = 0; k < (side % 2 ? nz : nx); k++) {
       const c = side === 0 ? k : side === 2 ? (nz - 1) * nx + k : side === 1 ? k * nx + nx - 1 : k * nx;
       let top = -1;
-      for (let y = 0; y < floors; y++) if (b.works[y * layer + c] && inside.breached(c, y, side)) top = y;
+      for (let y = 0; y < floors; y++) if (b.works[y * layer + c] & 7 && inside.breached(c, y, side)) top = y;
       if (top < 0) continue;
       const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side], [px, pz] = inside.centre(c), o = (side % 2 ? sx : sz) / 2, w = (side % 2 ? sz : sx) / 2 - 0.1;
       const bar = (u0: number, u1: number, d0: number, d1: number, h0: number, h1: number, color: number, mat: Mat): void => {
@@ -586,6 +589,50 @@ function coolingTower(m: MeshWriter, x: number, y: number, z: number, r: number,
   const top = p[p.length - 1];
   p.push([top[0] - 0.35, h], [top[0] - 0.5, h * 0.7]);
   m.lathe(x, y, z, p, 24, rgb(0xc9c6bd), Mat.Concrete);
+}
+
+/** What a blast leaves of a glass facade: the edge of the slabs, bent mullions and shards. New frames go up as the repair proceeds. */
+function curtainWall(m: MeshWriter, at: (u: number, h: number, d: number) => [number, number, number], w: number, seed: number, laid: number, wall: number): void {
+  const frame = rgb(0x59636b), glass = rgb(0xa9c8cf), r = (k: number): number => rand(seed + k);
+  const slab = (u0: number, u1: number, h0: number, h1: number, d0: number, d1: number, color: number, mat: Mat): void => {
+    const a = at(u0, h0, d0), b = at(u1, h1, d1);
+    m.box(Math.min(a[0], b[0]), a[1], Math.min(a[2], b[2]), Math.max(a[0], b[0]), b[1], Math.max(a[2], b[2]), color, mat, true);
+  };
+  slab(-w, w, 0, 0.13, 0, 0.2, wall, Mat.Concrete); slab(-w, w, FLOOR - 0.2, FLOOR, 0, 0.2, wall, Mat.Concrete);
+  const low = 0.13, high = FLOOR - 0.2;
+  if (laid > 1) {
+    const top = low + (high - low) * Math.min(1, (laid - 1) / 3);
+    for (const u of [-w, -0.03, w - 0.06]) slab(u, u + 0.06, low, top, 0.02, 0.1, frame, Mat.Metal);
+    slab(-w, w, low, low + 0.06, 0.02, 0.1, frame, Mat.Metal);
+    if (laid > 3) slab(-w, w, high - 0.06, high, 0.02, 0.1, frame, Mat.Metal);
+    if (laid > 4) slab(-w + 0.06, -0.03, low + 0.06, high - 0.06, 0.05, 0.07, glass, Mat.Metal);
+    return;
+  }
+  const n: [number, number, number] = (() => { const a = at(0, 1, 0), b = at(0, 1, 1); return [a[0] - b[0], 0, a[2] - b[2]]; })();
+  const strip = (u0: number, h0: number, d0: number, u1: number, h1: number, d1: number): void => {
+    const l = Math.hypot(u1 - u0, h1 - h0) || 1, a = -(h1 - h0) / l * 0.035, b = (u1 - u0) / l * 0.035;
+    m.quad(at(u0 - a, h0 - b, d0), at(u1 - a, h1 - b, d1), at(u1 + a, h1 + b, d1), at(u0 + a, h0 + b, d0), n, frame, Mat.Metal, [0, 0, 1, 1]);
+    m.quad(at(u0, h0, d0 - 0.035), at(u1, h1, d1 - 0.035), at(u1, h1, d1 + 0.035), at(u0, h0, d0 + 0.035), n, frame, Mat.Metal, [0, 0, 1, 1]);
+  };
+  [-w + 0.03, 0, w - 0.03].forEach((u, k) => {
+    const torn = r(k * 7) < (k === 1 ? 0.6 : 0.25), reach = torn ? 0.2 + r(k * 7 + 1) * 0.45 : 1, bend = (r(k * 7 + 2) - 0.35) * 0.7, lean = (r(k * 7 + 3) - 0.5) * (k === 1 ? 0.7 : 0.15);
+    for (const up of torn ? [true, false] : [true]) {
+      let u0 = u, h0 = up ? low : high, d0 = 0.06;
+      const span = up ? reach : reach * 0.5;
+      for (let j = 1; j <= 4; j++) {
+        const t = (j / 4) * span, curve = torn ? t * t * 2 : Math.sin(t * Math.PI);
+        const u1 = u + lean * curve, h1 = up ? low + (high - low) * t : high - (high - low) * t, d1 = 0.06 + bend * curve;
+        strip(u0, h0, d0, u1, h1, d1); u0 = u1; h0 = h1; d0 = d1;
+      }
+    }
+  });
+  strip(-w, low, 0.06, w * (r(31) < 0.5 ? 1 : 0.2), low + 0.03, 0.06);
+  // Teeth of glass stay in the frames.
+  for (let k = 0; k < 14; k++) {
+    const q = 40 + k * 5, edge = k % 4, size = 0.12 + r(q) * 0.42, along = r(q + 1) * 2 - 1, wide = 0.1 + r(q + 2) * 0.22;
+    if (edge < 2) { const u = along * (w - 0.25), h = edge ? high : low, tip = edge ? h - size : h + size; m.tri(at(u - wide, h, 0.06), at(u + wide, h, 0.06), at(u + (r(q + 3) - 0.5) * 0.3, tip, 0.06), n, glass, Mat.Metal); }
+    else { const u = edge === 2 ? -w + 0.06 : w - 0.06, h = (low + high) / 2 + along * 1.1, tip = edge === 2 ? u + size : u - size; m.tri(at(u, h - wide, 0.06), at(u, h + wide, 0.06), at(tip, h + (r(q + 3) - 0.5) * 0.3, 0.06), n, glass, Mat.Metal); }
+  }
 }
 
 function crane(m: MeshWriter, x: number, y: number, z: number, h: number, seed: number): void {

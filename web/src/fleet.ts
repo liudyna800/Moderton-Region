@@ -1,12 +1,15 @@
+import { fireVents, type Building } from './buildings';
+import { Interior } from './interior';
 import { hash, lerp, rand, type Vec3 } from './math';
 import { ModelWriter } from './models';
+import { CELL } from './protocol';
 
 /** Words per row: x, z, yaw, kind, phase, load, timer, nozzle x, z, target x, z, id. */
 export const STRIDE = 12;
 export const enum Duty { Fire, Medic, Morgue, Police, Demolish, Haul, Loader, Supply, Repair, Funeral, Crane }
 const enum Phase { Out, Work, Board, Back, Unload }
 /** Kinds of rows that are not vehicles. */
-const RUBBLE = 101, PLANKS = 102, STRETCHER = 103, HEAP = 200, PALLETS = 201;
+const RUBBLE = 101, PLANKS = 102, STRETCHER = 103, HEAP = 200, PALLETS = 201, INDOORS = 300, HOSE = 301;
 
 export const DUTIES = ['Пожарные', 'Скорая помощь', 'Скорая, перевозка погибшего', 'Полиция', 'Экскаватор', 'Вывоз завалов', 'Погрузчик', 'Доставка материалов', 'Бригада строителей', 'Похоронная служба', 'Подъёмный кран'];
 const AT_WORK = ['тушат и спасают', 'помогают пострадавшему', 'забирают погибшего', 'оцепление', 'разбирает дом', 'грузят завал', 'грузит завал', 'выгружают материалы', 'ремонтируют', 'забирают погибшего', 'поднимает материалы'];
@@ -231,6 +234,17 @@ export class Fleet {
   data: Float32Array = new Float32Array(0);
   private last = new Map<number, [number, number, number]>();
   private readonly lists = new Map<string, number[]>();
+  /** Workers inside houses, laid out like `Occupants`. */
+  readonly words = new Uint32Array(300 * 7);
+  private readonly floats = new Float32Array(this.words.buffer);
+  count = 0;
+  /** Ends of the jets of water with their nozzles, and the number of hoses on every burning house. */
+  spray: number[][] = [];
+  readonly wet = new Map<number, number>();
+  private round = 0;
+  private readonly walks = new Map<number, { from: number; to: number; slot: number; line: Vec3[]; sums: number[]; seen: number }>();
+  constructor(private readonly buildings: Map<number, Building>) {}
+  private house(slot: number): Building | undefined { return this.buildings.get(slot); }
 
   apply(next: Float32Array): void {
     const ids = this.ids(this.data);
@@ -251,7 +265,7 @@ export class Fleet {
   }
 
   instances(ground: (x: number, z: number) => number, alpha: number, clock: number): Map<string, number[]> {
-    this.lists.clear();
+    this.lists.clear(); this.count = 0; this.spray = []; this.wet.clear(); this.round++;
     const d = this.data, ids = this.ids(d);
     for (let i = 0; i < d.length; i += STRIDE) {
       const kind = d[i + 3], id = ids[i + 11], old = this.last.get(id * 2 + +isTrip(kind));
@@ -262,6 +276,8 @@ export class Fleet {
       }
       const sin = Math.sin(yaw), cos = Math.cos(yaw), y = ground(x, z);
       const local = (a: number, b: number): [number, number] => [x + cos * a + sin * b, z - sin * a + cos * b];
+      if (kind === INDOORS) { this.indoors(d, i, id, alpha, clock); continue; }
+      if (kind === HOSE) { this.hose(d, i, x, y, z, clock, ground); continue; }
       if (isTrip(kind)) this.vehicle(d, i, x, y + 0.07, z, yaw, local, alpha, clock, ground);
       else if (kind === RUBBLE) this.put('chunk', x, y + 1.15, z, yaw + id, 0.42, 0.34, 0.36, STONE[id % 3]);
       else if (kind === PLANKS) { const [a, b] = local(-0.65, 0); for (let k = 0; k < 2; k++) this.put('beam', a, y + 1.1 + k * 0.05, b, yaw + Math.PI / 2, 0.2, 0.04, 1.3, WOOD); }
@@ -280,6 +296,7 @@ export class Fleet {
         for (let k = 0, n = Math.min(12, Math.ceil(d[i + 5])); k < n; k++) { const [a, b] = local((k % 2) * 1.15 - 0.5, (Math.floor(k / 2) % 3) * 1.35 - 1.35); this.put('pallet', a, ground(a, b) + 0.05 + Math.floor(k / 6) * 0.82, b, yaw, 1, 1, 1, WOOD); }
       }
     }
+    for (const [id, w] of this.walks) if (w.seen !== this.round) this.walks.delete(id);
     return this.lists;
   }
 
@@ -332,17 +349,105 @@ export class Fleet {
       const p = at(0.8, 1.5), q = at(2.6 + reach * 0.6, 3.6 + reach * 1.2 + t * 0.5), e = at(4.2 + reach * 1.0 + t * 0.35, 1.9 + reach * 1.5 + t * 0.9);
       this.bar(p, q, 0.34, 0.42, paint); this.bar(q, e, 0.26, 0.32, paint);
       this.bar(e, [e[0], e[1] - 0.9, e[2]], 0.7, 0.45, [0.2, 0.2, 0.21]);
-    } else if (duty === Duty.Fire && d[i + 7]) {
-      const hx = d[i + 7], hz = d[i + 8], hy = ground(hx, hz), [a, b] = local(-1.2, -1.2);
-      const from: Vec3 = [hx, hy + 1.2, hz], tx = d[i + 9] + (d[i + 9] - hx) * 1.6, tz = d[i + 10] + (d[i + 10] - hz) * 1.6, up = 4.5 + Math.sin(clock * 0.6) * 1.5;
-      this.bar([a, y + 0.6, b], [hx, hy + 0.12, hz], 0.09, 0.09, [0.55, 0.42, 0.2]);
-      let prev = from;
-      for (let k = 1; k <= 9; k++) {
-        const t = k / 9, wave = Math.sin(clock * 9 + k * 1.7) * 0.05 * k;
-        const next: Vec3 = [lerp(from[0], tx, t) + wave, from[1] + up * t * (2.1 - 1.1 * t), lerp(from[2], tz, t) + wave];
-        this.bar(prev, next, 0.05 + t * 0.2, 0.05 + t * 0.2, WATER);
-        prev = next;
-      }
     }
   }
+
+  /** Hose from the engine to a firefighter and the jet of water into the fire. */
+  private hose(d: Float32Array, i: number, x: number, y: number, z: number, clock: number, ground: (x: number, z: number) => number): void {
+    const b = this.house(d[i + 4]), ex = d[i + 5], ez = d[i + 6], yaw = d[i + 7], HOSE: Vec3 = [0.62, 0.16, 0.08];
+    const sx = ex - Math.sin(yaw) * 2.2, sz = ez - Math.cos(yaw) * 2.2, far = Math.hypot(x - sx, z - sz);
+    // It lies on the ground in loose bends.
+    let prev: Vec3 = [sx, ground(sx, sz) + 0.9, sz];
+    for (let k = 1; k <= 14; k++) {
+      const t = k / 14, bend = Math.sin(t * Math.PI) * Math.sin(t * 9 + ex) * Math.min(1.1, far * 0.12), px = lerp(sx, x, t) - ((z - sz) / (far || 1)) * bend, pz = lerp(sz, z, t) + ((x - sx) / (far || 1)) * bend;
+      const next: Vec3 = [px, ground(px, pz) + (k === 14 ? 1.15 : 0.09), pz];
+      this.bar(prev, next, 0.085, 0.085, HOSE);
+      prev = next;
+    }
+    if (!b) return;
+    const goal = aim(b, x, z), from: Vec3 = [x + Math.sin(d[i + 2]) * 0.55, y + 1.2, z + Math.cos(d[i + 2]) * 0.55], reach = Math.hypot(goal[0] - from[0], goal[2] - from[2]);
+    let at = from;
+    const rise = Math.min(2.6, 0.5 + reach * 0.12);
+    for (let k = 1; k <= 10; k++) {
+      const t = k / 10, wave = Math.sin(clock * 11 + k * 1.3) * 0.02 * k;
+      const next: Vec3 = [lerp(from[0], goal[0], t) + wave, lerp(from[1], goal[1], t) + Math.sin(t * Math.PI) * rise, lerp(from[2], goal[2], t) + wave];
+      this.bar(at, next, 0.04 + t * 0.12, 0.04 + t * 0.12, WATER);
+      at = next;
+    }
+    this.spray.push([goal[0], goal[1], goal[2], from[0], from[1], from[2]]);
+    this.wet.set(b.slot, (this.wet.get(b.slot) ?? 0) + 1);
+  }
+
+  /** Somebody at work inside a house: through the door, along the corridors and up the stairs to the bay. */
+  private indoors(d: Float32Array, i: number, id: number, alpha: number, clock: number): void {
+    const b = this.house(d[i + 4]), rooms = b && Interior.of(b);
+    if (!b || !rooms) return;
+    const from = d[i + 5], to = d[i + 6], go = d[i + 7], mode = d[i + 8] % 4, duty = Math.floor(d[i + 8] / 4), carry = d[i + 9], look = d[i + 10];
+    let walk = this.walks.get(id);
+    if (!walk || walk.from !== from || walk.to !== to || walk.slot !== b.slot) {
+      const line = way(rooms, b, from, to, [d[i], d[i + 1]]), sums = [0];
+      for (let k = 1; k < line.length; k++) sums.push(sums[k - 1] + Math.hypot(line[k][0] - line[k - 1][0], line[k][1] - line[k - 1][1], line[k][2] - line[k - 1][2]));
+      this.walks.set(id, (walk = { from, to, slot: b.slot, line, sums, seen: 0 }));
+    }
+    walk.seen = this.round;
+    const { line, sums } = walk, total = sums[sums.length - 1], s = Math.min(1, (d[i + 2] + (mode ? 0 : alpha)) / Math.max(1, go)) * total;
+    let k = 1;
+    while (k < line.length - 1 && sums[k] < s) k++;
+    const p = line[Math.min(k, line.length - 1)], q = line[Math.max(0, k - 1)], part = clampUnit((s - (sums[k - 1] ?? 0)) / ((sums[k] ?? 0) - (sums[k - 1] ?? 0) || 1));
+    let x = lerp(q[0], p[0], part), z = lerp(q[2], p[2], part), yaw = Math.atan2(p[0] - q[0], p[2] - q[2]);
+    const y = lerp(q[1], p[1], part);
+    if (mode && to >= 0) {
+      // At the damaged wall, a step to the side now and then.
+      const cell = to % rooms.layer, floor = Math.floor(to / rooms.layer), side = [0, 1, 2, 3].find((n) => rooms.breached(cell, floor, n)) ?? [0, 1, 2, 3].find((n) => !rooms.planned(rooms.next(cell, n), floor)) ?? id % 4;
+      const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side], step = Math.round(Math.sin(clock * 0.11 + id)) * 0.7, near = (side % 2 ? rooms.sx : rooms.sz) / 2 - 0.95;
+      x += dx * near - dz * step; z += dz * near + dx * step; yaw = Math.atan2(dx, dz);
+    }
+    const pose = carry ? 9 : mode === 2 ? 11 : mode ? 10 : 8, o = this.count * 7, move = mode || walk.line.length < 2 ? 0 : 0.012;
+    if (o + 7 <= this.words.length) {
+      this.floats.set([x, z, x + Math.sin(yaw) * move, z + Math.cos(yaw) * move], o);
+      this.words[o + 4] = id;
+      this.words[o + 5] = ((Math.round((yaw / 6.2831853) * 256) & 255) | pose << 8 | (look & 0xfff) << 12 | duty << 24 | (look >> 12 & 1) << 31) >>> 0;
+      this.floats[o + 6] = y;
+      this.count++;
+    }
+    const fx = x + Math.sin(yaw) * 0.42, fz = z + Math.cos(yaw) * 0.42;
+    if (carry === 1) this.put('chunk', fx, y + 1.1, fz, yaw + id, 0.42, 0.34, 0.36, STONE[id % 3]);
+    else if (carry === 2) for (let n = 0; n < 2; n++) this.put('beam', fx - Math.cos(yaw) * 0.6, y + 1.05 + n * 0.05, fz + Math.sin(yaw) * 0.6, yaw + Math.PI / 2, 0.2, 0.04, 1.2, WOOD);
+    if (mode === 2) {
+      const a: Vec3 = [x + Math.sin(yaw) * 0.5, y + 1.2, z + Math.cos(yaw) * 0.5], sweep = Math.sin(clock * 1.1 + id) * 0.8, e: Vec3 = [x + Math.sin(yaw) * 2.1 + Math.cos(yaw) * sweep, y + 1.3 + Math.cos(clock * 0.8) * 0.7, z + Math.cos(yaw) * 2.1 - Math.sin(yaw) * sweep];
+      this.bar(a, e, 0.07, 0.07, WATER);
+      this.spray.push([...e, ...a]);
+      if (duty === Duty.Fire) this.wet.set(b.slot, (this.wet.get(b.slot) ?? 0) + 1);
+    }
+  }
+}
+
+const clampUnit = (v: number): number => Math.max(0, Math.min(1, v));
+/** Where the jet goes: the burning window nearest to the firefighter, or the facade in front of the fire. */
+function aim(b: Building, x: number, z: number): Vec3 {
+  const vents = fireVents(b), facing = vents.filter((v) => (x - v[0]) * v[3] + (z - v[2]) * v[4] > 0.5);
+  const v = facing.sort((p, q) => Math.hypot(p[0] - x, p[2] - z) - Math.hypot(q[0] - x, q[2] - z))[0];
+  if (v) return [v[0], v[1] + 0.3, v[2]];
+  // The fire is on the far side: over the near wall or through a window on its storey.
+  const cx = (b.x + b.w / 2) * CELL, cz = (b.z + b.d / 2) * CELL, hx = b.w * CELL / 2 - 2.4, hz = b.d * CELL / 2 - 2.4;
+  return [Math.max(cx - hx, Math.min(cx + hx, x)), vents[0][1] + 0.3, Math.max(cz - hz, Math.min(cz + hz, z))];
+}
+/** Way of a worker between two bays, -1 is the street. Where the stairs are gone it leads up the scaffolding. */
+function way(rooms: Interior, b: Building, from: number, to: number, gate: [number, number]): Vec3[] {
+  const spot = (k: number): { cell: number; floor: number } => (k < 0 ? { cell: rooms.entry, floor: 0 } : { cell: k % rooms.layer, floor: Math.floor(k / rooms.layer) });
+  const street: Vec3 = [gate[0], b.y + 0.12, gate[1]], [fx, fz] = rooms.front(), door: Vec3 = [fx, b.y, fz];
+  const centre = (k: number): Vec3 => { const p = spot(k), [x, z] = rooms.centre(p.cell); return [x, b.y + p.floor * 3, z]; };
+  const line: Vec3[] = from < 0 ? [street, door] : [centre(from)], inner = rooms.route(spot(from), spot(to));
+  if (inner.length) line.push(...inner);
+  else {
+    // Outside along the facade, then up.
+    const out = (k: number): Vec3[] => {
+      const p = spot(k), side = [0, 1, 2, 3].find((s) => !rooms.planned(rooms.next(p.cell, s), p.floor)) ?? b.side, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side], c = centre(k), o = (side % 2 ? rooms.sx : rooms.sz) / 2 + 0.8;
+      return [c, [c[0] + dx * o, c[1] + 0.3, c[2] + dz * o], [c[0] + dx * o, b.y, c[2] + dz * o]];
+    };
+    if (from >= 0) line.push(...out(from).slice(1));
+    if (to >= 0) line.push(...out(to).reverse());
+  }
+  if (to < 0) line.push(door, street);
+  return line;
 }

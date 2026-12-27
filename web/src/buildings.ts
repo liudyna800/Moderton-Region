@@ -223,7 +223,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     if (!(at(x, y, z) & 128) || (y > 0 && !has(x, y - 1, z))) continue;
     let n = 1;
     while (at(x, y + n, z) & 128) n++;
-    if (b.works ? !(b.works[y * layer + z * nx + x] & 128) : rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
+    if (b.works ? !(b.works[y * layer + z * nx + x] & 128) : rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete, inside ? (px, pz) => inside.land(z * nx + x, y, px, pz) : undefined);
   }
   if (!far && inside && b.works) {
     // Scaffolding reaches the highest hole that is being closed.

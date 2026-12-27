@@ -68,6 +68,8 @@ const BRAKE: f32 = 0.04;
 /// Bits next to the progress of a bay: furniture is back, rubbish is swept up.
 pub const TIDY: u8 = 0x40;
 pub const SWEPT: u8 = 0x80;
+/// A bulb on a wire until the ceiling is repaired.
+pub const BULB: u8 = 0x08;
 /// Worker indoors: on the way to a bay, busy there, on the way out.
 const CLIMB: u8 = 20;
 const BUSY: u8 = 21;
@@ -397,13 +399,21 @@ impl World {
             1
         } else if scar.is_some_and(|s| s.iter().enumerate().any(|(j, &v)| v & 3 != 0 && works.is_none_or(|w| w[j] & TIDY == 0))) {
             2
-        } else if b.fault == u32::MAX {
+        } else if b.fault == u32::MAX || scar.is_some_and(|s| (0..s.len()).any(|j| self.dark(i, j))) {
             3
         } else if b.damage.is_none() && scar.is_none() {
             0
         } else {
             self.repair_stage(i) as u8
         }
+    }
+
+    /// A standing bay whose ceiling lamp is gone.
+    fn dark(&self, i: usize, j: usize) -> bool {
+        let v = self.scars.get(&(i as u32)).map_or(0, |s| s[j]);
+        (v & 3 > 1 || v & 252 != 0)
+            && self.buildings[i].damage.as_ref().is_none_or(|d| d.hp[j] > 0)
+            && self.services.works.get(&self.bh(i)).is_none_or(|w| w[j] & BULB == 0)
     }
 
     /// Jobs left in a bay for a state, or in all states together.
@@ -418,7 +428,7 @@ impl World {
         let gone = gone && weak;
         [
             (v & 3 != 0 && w & TIDY == 0) as u32,
-            0,
+            self.dark(i, j) as u32,
             open_window(glass, v) as u32,
             (v & 3 == 3 && w & 7 == 0) as u32,
             weak as u32,
@@ -439,7 +449,7 @@ impl World {
             let i = slot(h);
             let g = self.buildings[i].grid();
             let n = g.nx * g.nz * g.floors;
-            p.left = (self.buildings[i].fault == u32::MAX) as u32 + (0..n).map(|j| self.jobs(i, j).iter().enumerate().map(|(k, &v)| if k == 2 { 0 } else { v }).sum::<u32>()).sum::<u32>();
+            p.left = (0..n).map(|j| self.jobs(i, j).iter().enumerate().map(|(k, &v)| if k == 1 || k == 2 { 0 } else { v }).sum::<u32>()).sum::<u32>();
             let torn = self.scars.get(&(i as u32)).map_or(0, |s| s.iter().filter(|&&v| v > 3).count()) as f32 / n as f32;
             severity = ((1.0 - self.buildings[i].integrity()) * 1.4 + torn * 0.6).clamp(0.0, 1.0);
             p.days = if torn == 0.0 && severity < 0.01 { 6.0 } else { 30.0 + 90.0 * severity };
@@ -490,8 +500,12 @@ impl World {
         }
         let days = p.days * self.strain(self.buildings[i].city as usize - 1);
         let quota = (p.total as f32 / days).ceil().max(4.0);
-        // Furniture is quickly put in order.
-        let more = if self.repair_state(i) == 2 { 4.0 } else { 1.0 };
+        // Furniture is quickly put in order, and a bulb is hung in minutes.
+        let state = self.repair_state(i);
+        if state == 3 {
+            return (30, (day * 0.3) as u32);
+        }
+        let more = if state == 2 { 4.0 } else { 1.0 };
         ((quota * more) as u32, (days * quota / p.total as f32 * day) as u32)
     }
 
@@ -503,7 +517,7 @@ impl World {
             return None;
         }
         let state = self.repair_state(i);
-        if state == 3 {
+        if state == 3 && self.buildings[i].fault == u32::MAX {
             let e = self.entry(i);
             return (!self.services.claims.contains(&(h, e))).then_some((e, 3));
         }
@@ -589,7 +603,8 @@ impl World {
         let (goods, wages) = match state {
             4 => (0.02, 0.2),
             2 | 5 => (0.0, 6.0),
-            3 => (1.0, 60.0),
+            3 if self.buildings[i].fault == u32::MAX => (1.0, 60.0),
+            3 => (0.0, 2.0),
             6 => (2.0, 150.0),
             7 => (0.3, 25.0),
             10 => (0.5, 60.0),
@@ -605,10 +620,11 @@ impl World {
         self.cities[k].market += wages;
         match state {
             2 => self.mark(h, j, TIDY | SWEPT),
-            3 => self.buildings[i].fault = 0,
+            3 if self.buildings[i].fault == u32::MAX => self.buildings[i].fault = 0,
+            3 => self.mark(h, j, BULB),
             _ => self.repair_bay(i, j as usize, state),
         }
-        let left = if state == 4 { 0 } else { 1 };
+        let left = if state == 3 || state == 4 { 0 } else { 1 };
         if let Some(p) = self.services.plans.get_mut(&h) {
             p.left = p.left.saturating_sub(left);
         }

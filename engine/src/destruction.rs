@@ -1,7 +1,7 @@
 use crate::catalog::*;
 use crate::map::{terrain, CELL};
 use crate::rng::hash;
-use crate::services::{open_window, SWEPT, TIDY};
+use crate::services::{open_window, BULB, SWEPT, TIDY};
 use crate::types::*;
 use crate::world::World;
 use std::collections::BTreeSet;
@@ -769,7 +769,7 @@ impl World {
         let mut scar = self.scars.remove(&id).unwrap_or_else(|| vec![0; n]);
         let mut widths = self.openings.remove(&id).unwrap_or_else(|| vec![0; n]);
         let mut works = self.services.works.remove(&h).unwrap_or_else(|| vec![0; n]);
-        let done = SWEPT | TIDY;
+        let done = SWEPT | TIDY | BULB;
         match state {
             4 => for s in (0..8).step_by(2) {
                 if d.glass[j] >> s & 3 == pane::BROKEN && open_window(3 << s & d.glass[j], scar[j]) {
@@ -826,7 +826,12 @@ impl World {
                 if let Some(hp) = b.damage.as_ref().map(|d| &d.hp).filter(|_| x >= 0.0 && z >= 0.0 && (x as usize) < g.nx && (z as usize) < g.nz) {
                     let top = (((before - b.y + 0.4) / FLOOR).max(0.0) as usize).min(g.floors);
                     let there = |y: usize| y < g.floors && hp[g.index(x as usize, y, z as usize)] > 0;
-                    if let Some(y) = (1..=top).rev().find(|&y| there(y) || there(y - 1)) {
+                    // Nothing stays on the crumbled edge next to a hole.
+                    let edge = |y: usize| [(-0.75, 0.0), (0.75, 0.0), (0.0, -0.75), (0.0, 0.75)].iter().any(|&(dx, dz)| {
+                        let (p, q) = (x + dx / g.sx, z + dz / g.sz);
+                        p >= 0.0 && q >= 0.0 && (p as usize) < g.nx && (q as usize) < g.nz && [y, y - 1].iter().all(|&l| l >= g.floors || hp[g.index(p as usize, l, q as usize)] == 0)
+                    });
+                    if let Some(y) = (1..=top).rev().find(|&y| (there(y) || there(y - 1)) && !edge(y)) {
                         under = under.max(b.y + y as f32 * FLOOR);
                     }
                 }

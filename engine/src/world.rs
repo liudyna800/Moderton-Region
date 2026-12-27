@@ -490,7 +490,9 @@ impl World {
         w.restore_crews();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
-        w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some()).collect();
+        // Houses under repair have settled long ago.
+        let settled = |i: u32| w.services.plans.get(&w.bh(i as usize)).is_some_and(|p| w.tick > p.since + 600);
+        w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some() && !settled(i)).collect();
         Ok(w)
     }
 

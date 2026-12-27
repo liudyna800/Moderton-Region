@@ -221,3 +221,38 @@ test('a partition and its reverse share the same failure mode',()=>{
   }
   assert.deepEqual(seen,new Set(['bow','tear','fall']));
 });
+
+test('rubbish at a broken edge drops to a floor that is there',()=>{
+  let fell=0;
+  for (const b of buildings.filter(b=>b.floors>2)) {
+    const plain=Interior.of(b), y=2, layer=plain.layer;
+    const c=Array.from({length:layer},(_,k)=>k).find(k=>k!==plain.stairs && plain.planned(k,y) && plain.planned(k,y-1) && [0,1,2,3].some(s=>{const n=plain.next(k,s);return n!==plain.stairs && plain.planned(n,y) && plain.planned(n,y-1);}));
+    if (c===undefined) continue;
+    const n=[0,1,2,3].map(s=>plain.next(c,s)).find(n=>n!==plain.stairs && plain.planned(n,y) && plain.planned(n,y-1));
+    const modules=b.modules.slice();
+    for (const f of [y-1,y]) modules[f*layer+n]=128;
+    const i=new Interior({...b,modules}), [cx,cz]=i.centre(c), [nx,nz]=i.centre(n);
+    assert.ok(i.land(c,y,cx,cz)>b.y+y*3-.4);
+    const edge=i.land(c,y,cx+(nx-cx)*.49,cz+(nz-cz)*.49);
+    if (edge<b.y+y*3-1) fell++;
+    assert.ok(i.land(n,y,nx,nz)<b.y+y*3-1);
+  }
+  assert.ok(fell>0);
+});
+
+test('a room without its ceiling is lit by a neighbour, then by a temporary bulb',()=>{
+  let borrowed=0, hung=0;
+  for (const b of buildings.filter(b=>b.floors)) {
+    const plain=Interior.of(b);
+    for (let c=0;c<plain.layer;c++) if (plain.planned(c,0) && c!==plain.stairs) {
+      const scars=b.scars.slice(), works=new Uint8Array(scars.length); scars[c]=3;
+      const dark=new Interior({...b,scars}).lighting(c,0);
+      if (dark.flags===72 && dark.lamp.some((v,k)=>v!==plain.centre(c)[k])) borrowed++;
+      works[c]=8;
+      const lit=new Interior({...b,scars,works}).lighting(c,0);
+      assert.equal(lit.flags,72); assert.deepEqual([...lit.lamp],[...plain.centre(c)]); hung++;
+    }
+  }
+  console.log('lit by a neighbour',borrowed,'of',hung);
+  assert.ok(borrowed>hung*.8);
+});

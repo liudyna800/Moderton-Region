@@ -14,6 +14,8 @@ export class MeshWriter {
   light = false;
   /** Loose things smaller than this are left out, and cushions lose their round edges. */
   small = 0;
+  /** Fewer faces on round things and no undersides, for what is far away. */
+  coarse = false;
   slot = 0;
   flags = 0;
   /** What is behind a window: floor, paint, curtains, width of the wall and furniture, 16 bits. */
@@ -76,11 +78,12 @@ export class MeshWriter {
     this.quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0], color, mat, [0, 0, d, h]);
     this.quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0], color, mat, [0, 0, d, h]);
     this.quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0, 1, 0], color, mat, [0, 0, w, d]);
-    if (bottom) this.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0], color, mat, [0, 0, w, d]);
+    if (bottom && !this.coarse) this.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, -1, 0], color, mat, [0, 0, w, d]);
   }
 
   /** Surface of revolution through (radius, height) points. */
   lathe(x: number, y: number, z: number, profile: [number, number][], sides: number, color: number, mat: number): void {
+    if (this.coarse) sides = Math.max(4, sides >> 1);
     for (let k = 0; k + 1 < profile.length; k++) {
       const [r0, h0] = profile[k], [r1, h1] = profile[k + 1];
       const l = Math.hypot(h1 - h0, r0 - r1) || 1;

@@ -232,9 +232,21 @@ export class Interior {
     const pane = (this.b.glass[y * this.layer + c] >> (side * 2)) & 3;
     return pane !== 3 && this.mess(c, y) === 3 && (pane === 2 || this.charred(c, y));
   }
+  /** Share of the rubbish that has been carried away. */
+  private swept(c: number, y: number): number { const w = this.b.works; return w ? (w[y * this.layer + c] & 128 ? 1 : 0) : this.b.cleared ?? 0; }
+  /** Rooms with walls all round and no broken window can be furnished again; cracked panes do not matter. */
+  private furnishable(f: Floor, y: number): boolean[] {
+    const good = f.rooms.map(() => true);
+    for (let c = 0; c < this.layer; c++) if (f.room[c] >= 0) {
+      const k = y * this.layer + c;
+      if (!this.present(c, y) || this.scar(c, y) > 3 && (this.scar(c, y) & 252) !== 0 || this.slab(c, y) > 0 ||
+        [0, 1, 2, 3].some((s) => this.lost(c, y, s) || !this.planned(this.next(c, s), y) && ((this.b.glass[k] >> (s * 2)) & 3) === 2)) good[f.room[c]] = false;
+    }
+    return good;
+  }
   charred(c: number, y: number): boolean {
     const k = y * this.layer + c;
-    return !this.b.works?.[k] && this.mess(c, y) === 3 && ((this.b.scars[k] & 60) !== 0 || (this.b.modules[k] & 6) !== 0);
+    return !((this.b.works?.[k] ?? 0) & 7) && this.mess(c, y) === 3 && ((this.b.scars[k] & 60) !== 0 || (this.b.modules[k] & 6) !== 0);
   }
   // One state per horizontal span, including stepped and flat roofs.
   // A column transfers load vertically; sound adjacent spans can bridge one gap.
@@ -430,6 +442,9 @@ export class Interior {
     const s = this.b.style;
     return s === 5 ? 1 : (s === 3 || s === 4) && y === 0 && side === this.b.side ? 2 : 0;
   }
+
+  /** Glass from floor to ceiling instead of masonry. */
+  glazed(y: number, side: number): boolean { return this.windowType(y, side) === 1; }
 
   /** Window of an outer wall as a part of its half-width and half-height, null where there is none. */
   opening(c: number, y: number, side: number): { x: number; y0: number; y1: number } | null {
@@ -897,7 +912,11 @@ export class Interior {
   /** Where the blast left every piece of furniture and every window frame of a floor. */
   private scatter(f: Floor, y: number): Map<number, Move> {
     const boxes = new Map<number, Box & { cell: number }>(), out = new Map<number, Move>(), floor = this.b.y + y * FLOOR + 0.03;
+    const works = this.b.works, tidy = f.rooms.map(() => false), good = works ? this.furnishable(f, y) : tidy;
+    if (works) for (let c = 0; c < this.layer; c++) if (f.room[c] >= 0 && works[y * this.layer + c] & 64) tidy[f.room[c]] = true;
     for (const p of f.pieces) {
+      // The builders emptied this room and will furnish it when its walls stand.
+      if (p.item && tidy[f.room[p.cell]] && !good[f.room[p.cell]]) { out.set(p.item, GONE); continue; }
       const key = p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0);
       if (!key || !this.mess(p.cell, y)) continue;
       const o = boxes.get(key);
@@ -908,7 +927,7 @@ export class Interior {
       const level = this.mess(o.cell, y), seed = hash(this.b.seed + key * 7919 + y * 101), r = (k: number): number => rand(seed + k), s = (k: number): number => r(k) * 2 - 1;
       const room = this.bounds(o.cell);
       // Builders put the furniture back before they touch the walls. What hung on a broken wall comes back with the wall.
-      const put = key > 0 && r(77) < (this.b.tidy ?? 0);
+      const put = key > 0 && ((works?.[y * this.layer + o.cell] ?? 0) & 64) !== 0;
       if (put && o.y0 > floor + 0.9 && this.unheld(o, y)) { out.set(key, GONE); continue; }
       if (put) continue;
       if (key < 0) {
@@ -943,12 +962,12 @@ export class Interior {
     m.lamp = this.centre(c); m.flags = 8;
     const open = [0, 1, 2, 3].filter((s) => this.breached(c, y, s)), many = [0, 4, 9, 14][level] + open.length * 9;
     for (let k = 0; k < many; k++) {
-      if (r(1000 + k) < (this.b.cleared ?? 0)) continue;
+      if (r(1000 + k) < this.swept(c, y)) continue;
       const big = k < open.length * 9, w = big ? 0.1 + r(k * 9) * 0.32 : 0.05 + r(k * 9) * 0.16, h = big ? w * 0.6 : 0.012;
       let x = room.x0 + r(k * 9 + 1) * (room.x1 - room.x0), z = room.z0 + r(k * 9 + 2) * (room.z1 - room.z0);
       if (big) { const [dx, dz] = DIR[open[k % open.length]], near = r(k * 9 + 3) ** 2 * 1.6; if (dx) x = dx > 0 ? room.x1 - near : room.x0 + near; else z = dz > 0 ? room.z1 - near : room.z0 + near; }
       m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, floor, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
-      m.box(x - w, 0, z - w * 0.7, x + w, h, z + w * 0.7, big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
+      m.box(x - w, 0, z - w * 0.7, x + w, big && this.glazed(y, open[k % open.length]) ? 0.015 : h, z + w * 0.7, big && this.glazed(y, open[k % open.length]) ? rgb(0xa9c4c9) : big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
     }
     if (SUSPENDED.has(kind) && level > 1 && !this.slab(c,y+1)) {
       const top = floor + 2.84, nx = Math.max(3, Math.round(this.sx / 0.9)), nz = Math.max(3, Math.round(this.sz / 0.9)), w = this.sx / nx, d = this.sz / nz, [cx, cz] = this.centre(c);
@@ -959,7 +978,7 @@ export class Interior {
         if (r(k) > stays) {
           if (r(k + 1) < 0.2) { const a = 0.7 + r(k + 2) * 0.6, q = Math.cos(a), s = Math.sin(a); m.move = [1, 0, 0, 0, 0, q, -s, top - top * q + z0 * s, 0, s, q, z0 - top * s - z0 * q]; }
           // Fallen tiles are swept up, but the ceiling stays open until it is repaired.
-          else if (r(k + 1) < 0.65 && r(k + 9) >= (this.b.cleared ?? 0)) m.move = toss(box, room, floor, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
+          else if (r(k + 1) < 0.65 && r(k + 9) >= this.swept(c, y)) m.move = toss(box, room, floor, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
           else continue;
         }
         m.box(x0, top, z0, x1, top + 0.03, z1, C.white, In.Plain, true);
@@ -974,7 +993,7 @@ export class Interior {
     while (this.holed(c,y)) y--;
     const room=this.bounds(c), floor=this.b.y+y*FLOOR+.02;
     for(let j=0;j<count;j++){
-      if (rand(seed + j * 7 + 20) < (this.b.cleared ?? 0)) continue;
+      if (rand(seed + j * 7 + 20) < this.swept(c, y)) continue;
       const k=seed+j*7, x=room.x0+rand(k)*(room.x1-room.x0), z=room.z0+rand(k+1)*(room.z1-room.z0);
       const a=.12+rand(k+2)*.5, b=a*.62, h=.07+.15*rand(k+3);
       const box={x0:x-a,x1:x+a,y0:0,y1:h,z0:z-b,z1:z+b};

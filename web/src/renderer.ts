@@ -34,11 +34,11 @@ export interface Hud { fps: number; draws: number; triangles: number; scale: num
 export class Renderer {
   readonly gl: GL;
   readonly particles: Particles;
-  readonly fleet = new Fleet();
   size = 0;
   heights = new Float32Array(0);
   cells = new Uint32Array(0);
   readonly buildings = new Map<number, Building>();
+  readonly fleet = new Fleet(this.buildings);
   flags: Uint8Array = new Uint8Array(0);
   quality: Quality = 'high';
   /** Lets the renderer lower `quality` when a smaller resolution is not enough. */
@@ -432,6 +432,10 @@ export class Renderer {
       if (!((this.flags[slot] ?? 0) & 1)) continue;
       for (const [x, y, z, s] of list) this.particles.emit(s > 0 ? P.Smoke : P.Steam, this.clock, x + Math.random() - 0.5, y, z + Math.random() - 0.5, Math.random(), 4.5, Math.random() - 0.5, 7, Math.abs(s) * 1.5);
     }
+    for (const [x, y, z, a, , c] of this.fleet.spray) {
+      const l = Math.hypot(x - a, z - c) || 1;
+      for (let k = 0; k < 3; k++) this.particles.emit(P.Steam, this.clock + k * 0.08, x + Math.random() - 0.5, y, z + Math.random() - 0.5, (a - x) / l * 0.8, 1.4 + Math.random(), (c - z) / l * 0.8, 1.6, 0.35 + Math.random() * 0.4);
+    }
     const fires: [number, Building][] = [];
     for (let k = 0; k < this.flags.length; k++) if (this.flags[k] & 2) {
       const b = this.buildings.get(k);
@@ -445,7 +449,8 @@ export class Renderer {
       const vents = fireVents(b);
       for (const [i, [x,y,z,dx,dz]] of vents.entries()) {
         if (!close && i > 0) break;
-        const size = i === 0 ? 1.5 : .87;
+        // Flames shrink under water and turn to steam.
+        const wet = Math.min(3, this.fleet.wet.get(b.slot) ?? 0), size = (i === 0 ? 1.5 : .87) * (1 - wet * 0.18);
         const count = close ? (i === 0 ? 9 : 4) : 2;
         if (!i && rank < 3) this.flash(x,y,z,5 + Math.random() * 2);
         for (let j = 0; j < count; j++) {
@@ -494,11 +499,12 @@ export class Renderer {
     }
   }
 
-  private drawOccupants(p: Program, vp: Mat4, hide: number): void {
-    const o = this.occupants, gl = this.gl;
+  /** People at home in the opened building, or crews at work inside any of them. */
+  private drawOccupants(p: Program, vp: Mat4, hide: number, o: { words: Uint32Array; count: number } = this.occupants): void {
+    const gl = this.gl;
     if (!o.count) return;
-    const powered = (this.flags[this.open[0]] ?? 0) & 1;
-    p.use().m('u_vp', vp).f('u_big', 1).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
+    const powered = o === this.occupants ? (this.flags[this.open[0]] ?? 0) & 1 : 0;
+    p.use().m('u_vp', vp).f('u_big', o === this.occupants ? 1 : this.big).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
     if (!this.occupantVao) {
       this.occupantVbo = gl.createBuffer()!;
       this.occupantVao = gl.createVertexArray()!;
@@ -852,6 +858,8 @@ export class Renderer {
     this.drawOccupants(this.programs.agent, cam.vp, hide);
     this.bindWorld(common(this.programs.prop));
     this.looseObjects(this.programs.prop, cam.vp);
+    this.drawOccupants(this.programs.agent, cam.vp, hide, this.fleet);
+    this.bindWorld(this.programs.prop.use());
     props(seen, common(this.programs.prop), cam.vp, iso ? profile.trees * 1.7 : profile.trees, 60);
     const street = common(this.programs.street).m('u_vp', cam.vp).f('u_politics', this.politics);
     this.bindWorld(street); street.i('u_city', 7);

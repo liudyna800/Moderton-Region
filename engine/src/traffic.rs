@@ -1,6 +1,6 @@
 //! Persistent civilian vehicles and the parking spaces reserved for their trips.
 use crate::catalog::MATERIALS;
-use crate::map::DIRS;
+use crate::map::{CELL, DIRS};
 use crate::types::{slot, Act, Handle, Ride, State};
 use crate::world::World;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,11 @@ pub const MAX_CARS: usize = 50_000;
 const PRICE: f64 = 360.0;
 const PARTS: f32 = 12.0;
 const SEATS: usize = 3;
+/// How far people walk between a building and a parked car, metres.
+const NEAR: f32 = 105.0;
+const REACH: f32 = 210.0;
+/// Bays a neighbourhood keeps free for arriving drivers.
+const SPARE_BAYS: usize = 5;
 type Point = (f32, f32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -141,12 +146,52 @@ impl World {
         Some((p, (dx * dir).atan2(dz * dir), vec![b.door, gate, aisle, p]))
     }
 
+    /// Vacant bays around a building, nearest first; the wider circle is searched only when the close one is full.
     fn free_bays(&self, near: Handle, exclude: Option<Bay>) -> Vec<(f32, Bay)> {
+        let close = self.bays_within(near, exclude, NEAR);
+        if close.is_empty() {
+            self.bays_within(near, exclude, REACH)
+        } else {
+            close
+        }
+    }
+
+    /// With most bays taken nobody could park at the other end of a trip.
+    fn parking_tight(&self, city: u16) -> bool {
+        let Some(k) = city.checked_sub(1).and_then(|k| self.cities.get(k as usize)) else {
+            return true;
+        };
+        let (mut bays, mut taken) = (0, 0);
+        for &i in &k.buildings {
+            let b = &self.buildings[i as usize];
+            if b.alive && b.progress >= 1.0 && self.def(b).style == PARKING {
+                let lot = self.bh(i as usize);
+                bays += 14;
+                taken += self
+                    .traffic
+                    .bays
+                    .range(Bay { lot, stall: 0 }..=Bay { lot, stall: 13 })
+                    .count();
+            }
+        }
+        taken * 10 >= bays * 7
+    }
+
+    /// Gives a resident a car when the neighbourhood has room to keep it.
+    pub fn settle_car(&mut self, i: usize) -> bool {
+        let home = self.people[i].home;
+        !self.parking_tight(self.people[i].city)
+            && self.bays_within(home, None, REACH).len() > SPARE_BAYS
+            && self.add_vehicle(Owner::Citizen(self.ph(i)), home).is_some()
+    }
+
+    fn bays_within(&self, near: Handle, exclude: Option<Bay>, reach: f32) -> Vec<(f32, Bay)> {
         let Some(b) = self.b(near) else { return vec![] };
         let (x, z) = self.map.xz(b.access as usize);
         let mut result = Vec::new();
-        for dz in -9..=9 {
-            for dx in -9..=9 {
+        let span = (reach / CELL).ceil() as i32;
+        for dz in -span..=span {
+            for dx in -span..=span {
                 let Some(k) = self.map.idx(x + dx, z + dz) else {
                     continue;
                 };
@@ -171,7 +216,7 @@ impl World {
                     }
                     if let Some((point, _, _)) = self.bay_geometry(bay) {
                         let d = distance(point, b.door);
-                        if d <= 105.0 {
+                        if d <= reach {
                             result.push((d, bay));
                         }
                     }
@@ -221,7 +266,7 @@ impl World {
             let c = &mut self.people[i];
             let hinted = std::mem::take(&mut c.has_car);
             if hinted && c.alive && c.state != State::Corpse && c.home != 0 {
-                self.add_vehicle(Owner::Citizen(self.ph(i)), self.people[i].home);
+                self.settle_car(i);
             }
         }
     }
@@ -302,7 +347,14 @@ impl World {
             self.people[i].path.clear();
             return true;
         }
-        let Some(&id) = self.traffic.owned.get(&h) else {
+        let idle = |who: &Handle| {
+            self.traffic
+                .owned
+                .get(who)
+                .copied()
+                .filter(|&id| self.traffic.vehicles[id].trip.is_none())
+        };
+        let Some(id) = idle(&h).or_else(|| idle(&self.people[i].spouse)) else {
             return false;
         };
         let c = &self.people[i];
@@ -311,7 +363,8 @@ impl World {
         let walk = distance((c.x, c.z), start);
         if car.trip.is_some()
             || self.age(c) < 18.0
-            || walk > 115.0
+            || walk > REACH + 10.0
+            || walk > NEAR + 10.0 && walk * 2.0 > foot_distance as f32 * CELL
             || foot_distance < 10 && (goal != c.home || foot_distance < 1)
         {
             return false;
@@ -1020,6 +1073,9 @@ impl World {
             }
         }
         for (city, dealers) in shops {
+            if self.parking_tight(city) {
+                buyers.remove(&city);
+            }
             let mut customers = buyers.remove(&city).unwrap_or_default().into_iter();
             for dealer in dealers {
                 let on_sale = stock.get(&dealer).map_or(0, Vec::len);

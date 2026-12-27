@@ -682,11 +682,13 @@ impl World {
         for (bx, bz) in blocks {
             let (x0, z0) = (cx + bx as i32 * PX + 1, cz + bz as i32 * PZ + 1);
             let center = |p: i32, q: i32| (p - (x0 + 2)).abs() + (q - (z0 + 2)).abs();
-            let lot = (z0..=z0 + PZ - 3).flat_map(|z| (x0..=x0 + PX - 3).map(move |x| (x, z)))
-                .filter(|&(x, z)| self.fits(x, z, 2, 2).is_some())
-                .min_by_key(|&(x, z)| center(x, z));
-            if let Some((x, z)) = lot {
-                self.place(kind, x, z, k as u16 + 1, 1.0);
+            for _ in 0..2 {
+                let lot = (z0..=z0 + PZ - 3).flat_map(|z| (x0..=x0 + PX - 3).map(move |x| (x, z)))
+                    .filter(|&(x, z)| self.fits(x, z, 2, 2).is_some())
+                    .min_by_key(|&(x, z)| center(x, z));
+                if let Some((x, z)) = lot {
+                    self.place(kind, x, z, k as u16 + 1, 1.0);
+                }
             }
         }
 
@@ -699,7 +701,7 @@ impl World {
         }
         let count = |kind| self.cities[k].buildings.iter().filter(|&&i| self.buildings[i as usize].kind == kind).count();
         for (style, minimum, ratio) in [
-            (crate::traffic::PARKING, 90.0, 85.0),
+            (crate::traffic::PARKING, 90.0, 55.0),
             (crate::traffic::FACTORY, 180.0, 2200.0),
             (crate::traffic::DEALER, 160.0, 1000.0),
         ] {

@@ -535,6 +535,9 @@ impl World {
                 }
             }
         }
+        for i in 0..w.people.len() {
+            w.people[i].has_car = w.traffic.owned.contains_key(&w.ph(i));
+        }
         w.restore_crews();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();

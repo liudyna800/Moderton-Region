@@ -120,6 +120,17 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const front = b.style === 3 || b.style === 4 || b.style === 28;
 
   const torn = b.scars.some((v) => v > 1);
+  /** Outer side wall of a corner room, seen through its window: 0 none, else pane state + 1 (5 broken through), + 5 at the far end of the axis. */
+  const corner = (x: number, y: number, z: number, side: number): number => {
+    const c = z * nx + x;
+    for (const end of [0, 1]) {
+      const s = side % 2 ? end * 2 : end ? 1 : 3, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+      if (at(x + dx, y, z + dz) & 129 || inside?.blank(c, y) || y === 0 && s === b.side && inside?.entry === c) continue;
+      const hole = inside?.breached(c, y, s) || inside?.blown(c, y, s);
+      return end * 5 + 1 + (hole ? 4 : (b.glass[y * layer + c] >> (s * 2)) & 3);
+    }
+    return 0;
+  };
   const bay = (side: number, line: number, j: number, y: number): number => {
     const alongX = side % 2 === 0, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
     const x = alongX ? j : line, z = alongX ? line : j;
@@ -137,7 +148,8 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     const blown = inside?.blown(c, y, side);
     const clean = !!((b.works?.[y * layer + c] ?? 0) & 7), soot = !clean && (inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1)));
     if (far) return (front && y === 0 && side === b.side ? FRONT : 0) | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[c + y * layer] >> (side * 2)) & 3);
-    return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
+    const turn = corner(x, y, z, side);
+    return (blown ? 1 << 24 : 0) | (turn & 7) << 27 | (turn >> 3) << 23 | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
   };
   const cover = (j: number, y: number, z: number, up: boolean): number => {
     if (inside?.slab(z * nx + j, up ? y + 1 : y)) return far && up && has(j, y, z) && !has(j, y + 1, z) ? 3 : 0;
@@ -148,7 +160,9 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const panel = (side: number, line: number, k: number, e: number, y: number, end: number, v: number): void => {
     const lo = y0 + y * FLOOR, hi = y0 + end * FLOOR, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
     m.flags = (v & 15) | ((v >>> 20) & 112); m.info = far ? 0 : (v >>> 8) & 65535;
-    const mat = v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+    const face = v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+    // The spare high bits of the material carry the corner state.
+    const mat = far ? face : face | (v >>> 27 & 7) << 5;
     const n: [number, number, number] = [dx, 0, dz];
     const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, y + 1];
     const uv: [number, number, number, number] = [k, v0, e, v1];

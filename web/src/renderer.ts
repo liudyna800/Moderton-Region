@@ -1,6 +1,6 @@
 import { bake, type Baked, type Order } from './bake';
 import { Fleet, serviceModels } from './fleet';
-import { Interior } from './interior';
+import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, writeStreets } from './street';
@@ -402,7 +402,9 @@ export class Renderer {
   // ---- frame ----------------------------------------------------------------------------------
 
   /** `alpha` is the position between the previous and the current simulation frame. */
+  private lapse = 0;
   render(cam: Camera, dt: number, alpha: number, hide: number): void {
+    this.lapse = dt;
     this.alpha = alpha;
     this.clock += dt;
     const gl = this.gl;
@@ -512,6 +514,49 @@ export class Renderer {
       gl.bufferData(gl.ARRAY_BUFFER, this.writer.data(), gl.DYNAMIC_DRAW);
       this.rooms.set(b.slot, (r = { b, from, vao, vbo, count: this.writer.count }));
     }
+  }
+
+  private readonly lit = new Uint32Array(24);
+  private readonly plan = new Float32Array(16);
+  private readonly base = new Float32Array(16);
+  /** Tells the shader which rooms of the opened buildings have a lamp on. */
+  private lights(): void {
+    const gl = this.gl, p = this.programs.building;
+    this.base.fill(0);
+    this.open.forEach((slot, k) => {
+      const b = slot < 0 ? undefined : this.buildings.get(slot), i = b && Interior.of(b);
+      if (!i || this.occupants.place !== slot) return;
+      this.occupants.lit(this.from[k], this.lit, k * 6);
+      this.plan.set([i.x0, i.z0, 1 / i.sx, 1 / i.sz], k * 4);
+      this.base.set([b.y, i.nx, 1, 0], k * 4);
+    });
+    gl.uniform1uiv(p.loc('u_lit'), this.lit); gl.uniform4fv(p.loc('u_plan'), this.plan); gl.uniform4fv(p.loc('u_base'), this.base);
+  }
+
+  /** Doors that stay shut for the viewer, set by the engine while the player walks. */
+  readonly shut = new Set<Leaf>();
+  private leafVbo: WebGLBuffer | null = null;
+  private leafVao: WebGLVertexArrayObject | null = null;
+  private drawLeaves(cam: Camera): void {
+    const gl = this.gl, m = this.writer;
+    if (!this.rooms.size) return;
+    this.leafVbo ??= gl.createBuffer()!;
+    this.leafVao ??= this.buildingVao(this.leafVbo);
+    m.reset();
+    for (const { b, from } of this.rooms.values()) {
+      const i = Interior.of(b);
+      if (!i) continue;
+      const leaves = i.leaves(from, from + 2);
+      this.occupants.swing(leaves, this.lapse, cam.mode === 'person' ? cam.eye : null, this.shut, b.y);
+      i.writeLeaves(m, leaves);
+    }
+    if (!m.count) return;
+    this.programs.building.use();
+    gl.bindVertexArray(this.leafVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.leafVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, m.data(), gl.STREAM_DRAW);
+    gl.drawArrays(gl.TRIANGLES, 0, m.count);
+    this.hud.draws++; this.hud.triangles += m.count / 3;
   }
 
   /** People at home in the opened building, or crews at work inside any of them. */
@@ -935,12 +980,14 @@ export class Renderer {
     const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);
     gl.uniform4iv(common(this.programs.building).loc('u_open'), this.open);
     gl.uniform4iv(this.programs.building.loc('u_from'), this.from);
+    this.lights();
     build(seen, this.programs.building, cam.vp);
     for (const r of this.rooms.values()) {
       gl.bindVertexArray(r.vao);
       gl.drawArrays(gl.TRIANGLES, 0, r.count);
       this.hud.draws++; this.hud.triangles += r.count / 3;
     }
+    this.drawLeaves(cam);
     common(this.programs.agent);
     this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
     this.drawOccupants(this.programs.agent, cam.vp, hide);

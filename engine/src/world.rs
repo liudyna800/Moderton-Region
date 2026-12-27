@@ -18,6 +18,12 @@ pub struct World {
     pub services: crate::services::Dispatch,
     #[serde(skip)]
     pub traffic: crate::traffic::Traffic,
+    /// Head of a household: their house and the flat in it.
+    #[serde(skip)]
+    pub flats: BTreeMap<Handle, (Handle, u16)>,
+    /// Who a guest came to see.
+    #[serde(skip)]
+    pub hosts: BTreeMap<Handle, Handle>,
     pub cfg: Config,
     pub seed: u32,
     pub tick: u32,
@@ -76,6 +82,8 @@ impl World {
             frontier: false,
             services: Default::default(),
             traffic: Default::default(),
+            flats: BTreeMap::new(),
+            hosts: BTreeMap::new(),
             cfg: Config::default(),
             seed,
             tick: START_TICK,
@@ -462,8 +470,8 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x14" } else { b"MDRE\x13" }).to_vec();
-        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion())).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x16" } else { b"MDRE\x15" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion(), &self.flats, &self.hosts)).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
@@ -471,8 +479,9 @@ impl World {
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
         // 0.0.28 forgot how fast the trucks were going.
-        let motion = bytes.starts_with(b"MDRE\x13") || bytes.starts_with(b"MDRE\x14");
-        let rules = bytes.strip_prefix(b"MDRE\x13").or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
+        let flats = bytes.starts_with(b"MDRE\x15") || bytes.starts_with(b"MDRE\x16");
+        let motion = flats || bytes.starts_with(b"MDRE\x13") || bytes.starts_with(b"MDRE\x14");
+        let rules = bytes.strip_prefix(b"MDRE\x15").or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
         let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
@@ -489,7 +498,10 @@ impl World {
             world.traffic = garage;
             world.traffic.rules = traffic_rules;
             if motion {
-                let speeds: Vec<(f32, u16)> = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
+                let (speeds, rest): (Vec<(f32, u16)>, &[u8]) = postcard::take_from_bytes(rest).map_err(|_| "damaged save")?;
+                if flats {
+                    (world.flats, world.hosts) = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
+                }
                 world.restore_motion(&speeds);
             }
             world
@@ -521,7 +533,7 @@ impl World {
             world.restore_sites();
             world
         };
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14");
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16");
         if traffic.is_some() {
             w.repair_legacy_traffic();
         } else if rules.is_none() {

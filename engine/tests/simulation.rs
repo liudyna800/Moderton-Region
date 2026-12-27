@@ -517,3 +517,40 @@ fn residents_use_doors_and_survive_near_misses() {
         }
     }
 }
+
+#[test]
+fn families_have_flats_and_offices_close_for_the_night() {
+    let mut w = World::new(256, 7);
+    w.populate(1, 1, 1500);
+    (w.cfg.auto_war, w.cfg.auto_growth) = (false, false);
+    let homes: Vec<usize> = (0..w.people.len()).filter(|&i| w.people[i].alive && w.people[i].home != 0).collect();
+    for &i in &homes {
+        w.flat(i);
+    }
+    for &i in &homes {
+        let (flat, c) = (w.flat(i), w.people[i].clone());
+        for k in [c.spouse, c.mother] {
+            if let Some(k) = w.p(k).filter(|k| k.home == c.home && (w.age(&c) < 25.0 || c.spouse == w.ph(slot(c.spouse)))).map(|_| slot(k)) {
+                if k != slot(c.mother) || w.age(&c) < 25.0 {
+                    assert_eq!(w.flat(k), flat);
+                }
+            }
+        }
+    }
+    let (mut visits, mut dark, mut shut, mut night) = (0, 0, 0, 0);
+    for t in 0..w.cfg.day_ticks {
+        w.step();
+        if t % 600 == 0 {
+            visits += w.people.iter().filter(|p| p.alive && p.act == Act::Visit).count();
+            if (1.0..5.0).contains(&w.hour()) {
+                let (offices, open): (Vec<_>, Vec<_>) = w.buildings.iter().filter(|b| b.alive && b.progress >= 1.0 && w.def(b).jobs > 0 && b.floors > 0).partition(|b| !w.runs_nights(b));
+                dark += offices.len();
+                shut += offices.iter().filter(|b| w.locked(b)).count();
+                night += open.iter().filter(|b| b.on_duty > 0).count();
+            }
+        }
+    }
+    assert!(visits > 0 && night > 0, "visits {visits}, night shifts {night}");
+    assert!(shut * 10 >= dark * 8, "{shut} of {dark} locked");
+    assert_eq!(World::load(&w.save()).unwrap().flats, w.flats);
+}

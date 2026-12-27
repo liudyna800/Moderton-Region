@@ -1,11 +1,11 @@
-import { Interior, type Spot, type Use } from './interior';
+import { FLOOR, Interior, type Leaf, type Spot, type Use } from './interior';
 import type { Building } from './buildings';
 import { hash } from './math';
 
-const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Leave }
+const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Visit, Leave }
 const WANTS: Record<number, Use[]> = {
   [Act.Home]: ['sit', 'eat', 'work'], [Act.Sleep]: ['sleep', 'sit'], [Act.Work]: ['work', 'stand'], [Act.Eat]: ['eat', 'sit'], [Act.Shop]: ['browse', 'eat', 'stand'],
-  [Act.Leisure]: ['eat', 'sit', 'browse'], [Act.Study]: ['study', 'sit'], [Act.Heal]: ['sleep', 'sit'], [Act.Shelter]: ['stand', 'sit'], [Act.Repair]: ['stand', 'work'],
+  [Act.Leisure]: ['eat', 'sit', 'browse'], [Act.Study]: ['study', 'sit'], [Act.Heal]: ['sleep', 'sit'], [Act.Shelter]: ['stand', 'sit'], [Act.Repair]: ['stand', 'work'], [Act.Visit]: ['sit', 'eat', 'stand'],
 };
 const WALK = 1, SLEEP = 5, SIT = 7, STAND = 0;
 
@@ -22,6 +22,42 @@ export class Occupants {
   private inside: Interior | null = null;
   private stamp = 0;
   private readonly taken = new Map<Spot, number>();
+  /** Building the people are in, -1 when it is empty or has no rooms. */
+  get place(): number { return this.slot; }
+
+  /** Lit modules of three floors, 64 bits each: a lamp burns only where somebody is awake. */
+  lit(from: number, out: Uint32Array, at: number): void {
+    out.fill(0, at, at + 6);
+    const i = this.inside;
+    if (!i) return;
+    const on = (c: number, y: number): void => { if (c >= 0 && c < 64 && y >= from && y < from + 3) out[at + (y - from) * 2 + (c >> 5)] |= 1 << (c & 31); };
+    const floors = new Set<number>();
+    for (const p of this.people.values()) {
+      if (p.act === Act.Sleep && !p.path.length) continue;
+      const y = Math.round((p.y - i.b.y) / FLOOR), r = i.room(i.cellAt(p.x, p.z), y);
+      r?.cells.forEach((c) => on(c, y));
+      floors.add(y);
+    }
+    // Halls and stairs stay lit on floors where somebody is up.
+    for (const y of floors) for (let c = 0; c < i.layer; c++) if (['corridor', 'stairs', 'hall', 'reception'].includes(i.room(c, y)?.kind ?? '')) on(c, y);
+  }
+
+  /** Whether somebody of the flat is at home and awake to open the door. */
+  answers(l: Leaf): boolean {
+    const i = this.inside;
+    for (const p of this.people.values()) if (i && p.act !== Act.Sleep && Math.round((p.y - i.b.y) / FLOOR) === l.floor && i.room(i.cellAt(p.x, p.z), l.floor)?.unit === l.unit) return true;
+    return false;
+  }
+
+  /** Doors open for whoever comes close and fall shut behind them. */
+  swing(leaves: Leaf[], dt: number, visitor: [number, number, number] | null, shut: Set<Leaf>, floor: number): void {
+    for (const l of leaves) {
+      const y = floor + l.floor * FLOOR, near = (x: number, z: number, h: number, r: number): boolean => Math.abs(h - y) < 1.2 && Math.hypot(x - l.x, z - l.z) < r;
+      let want = visitor && !shut.has(l) && near(visitor[0], visitor[2], visitor[1] - 1.6, 1.5) ? 1 : 0;
+      if (!want) for (const p of this.people.values()) if (p.path.length && near(p.x, p.z, p.y, 1.15)) { want = 1; break; }
+      l.open += Math.max(-dt * 1.6, Math.min(dt * 3.2, want - l.open));
+    }
+  }
 
   clear(): void { this.people.clear(); this.taken.clear(); this.slot = -1; this.inside = null; this.count = 0; }
 
@@ -47,7 +83,7 @@ export class Occupants {
       const id = list[k], act = list[k + 1], info = list[k + 2];
       let p = this.people.get(id);
       if (!p) {
-        const spot = this.choose(id, act, 0);
+        const spot = this.choose(id, act, 0, info);
         if (!spot) continue;
         p = { x: spot.x, y: spot.y, z: spot.z, heading: spot.heading, pose: STAND, info, act, spot, path: [], next: clock + 15 + (hash(id) % 60), seen: 0 };
         if (!moved) {
@@ -79,8 +115,17 @@ export class Occupants {
     p.spot = to;
   }
 
-  private choose(id: number, act: number, salt: number): Spot | null {
-    const all = this.inside!.spots();
+  private choose(id: number, act: number, salt: number, info = this.people.get(id)?.info ?? 0): Spot | null {
+    const i = this.inside!, flats = i.flats(), key = info & 4095;
+    let all = i.spots();
+    if (key && flats.length) {
+      const [y, unit] = flats[(key - 1) % flats.length], own = all.filter((s) => s.floor === y && i.room(s.cell, y)?.unit === unit);
+      if (own.length) all = own;
+    } else if (act === Act.Work || act === Act.Study) {
+      // After a hit people move to rooms that have been cleared and closed up.
+      const good = all.filter((s) => i.fit(s.cell, s.floor));
+      if (good.length) all = good;
+    }
     for (const [s, who] of this.taken) if (who === id) this.taken.delete(s);
     for (const use of [...(WANTS[act] ?? []), null]) {
       const list = use ? all.filter((s) => s.use === use) : all;

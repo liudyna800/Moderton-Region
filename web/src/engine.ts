@@ -1,5 +1,5 @@
 import { Camera, type CameraMode } from './camera';
-import { INSET, Interior } from './interior';
+import { INSET, Interior, type Solid } from './interior';
 import { Controls } from './controls';
 import { clamp, lerp, norm, type Vec3 } from './math';
 import { CELL, FRAME_MS, HEADER, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
@@ -152,6 +152,7 @@ export class ModertonEngine {
     if (!this.followId) return;
     const ok = await this.command(on ? 12 : 13, this.followId);
     this.possessed = on && ok === 1;
+    if (this.possessed) this.keys = (await this.describe(Subject.Citizen, this.followId)) ?? this.keys;
     this.body = null;
   }
   get controlling(): boolean { return this.possessed; }
@@ -198,6 +199,23 @@ export class ModertonEngine {
     return false;
   }
 
+  /** Flats of strangers and closed offices stay locked; whoever is at home opens. */
+  private keys: { home: number; job: number; flat: number } = { home: 0, job: 0, flat: 0 };
+  onLocked: () => void = () => {};
+  private bars(near: Interior[]): Solid[] {
+    const r = this.renderer, shut = r.shut, slot = (h: number): number => h ? h & 0xfffff : -1;
+    shut.clear();
+    for (const i of near) {
+      const own = slot(this.keys.home) === i.b.slot, flats = i.flats(), mine = own && this.keys.flat && flats.length ? flats[(this.keys.flat - 1) % flats.length] : null;
+      const level = Math.round((this.body!.y - i.b.y) / 3), closed = ((r.flags[i.b.slot] ?? 0) & 8) !== 0 && slot(this.keys.job) !== i.b.slot;
+      for (const l of i.leaves(level, level)) {
+        const locked = l.front ? closed : l.unit > 0 && !(mine && mine[0] === l.floor && mine[1] === l.unit) && !(r.occupants.place === i.b.slot && r.occupants.answers(l));
+        if (locked && l.open < 0.2) shut.add(l);
+      }
+    }
+    return [...shut].map((l) => Interior.bar(l));
+  }
+
   private walk(dt: number): void {
     const f = this.followed!, c = this.camera, k = this.controls, ground = this.renderer.surface;
     if (!this.body) {
@@ -223,7 +241,9 @@ export class ModertonEngine {
         const i = Interior.of(o);
         if (i) near.push(i);
       }
-      const at = (x: number, z: number): number | null => (this.blocked(x, z, b.y + 1) && !near.some((i) => i.cellAt(x, z) >= 0) ? null : Interior.step(near, x, z, b.y, ground));
+      const bars = this.bars(near), inBar = (x: number, z: number): boolean => bars.some((s) => x > s.x0 - 0.3 && x < s.x1 + 0.3 && z > s.z0 - 0.3 && z < s.z1 + 0.3);
+      if (inBar(b.x + s * 0.35, b.z + q * 0.35)) this.onLocked();
+      const at = (x: number, z: number): number | null => (this.blocked(x, z, b.y + 1) && !near.some((i) => i.cellAt(x, z) >= 0) ? null : Interior.step(near, x, z, b.y, ground, bars));
       // Someone who starts inside a wall or furniture may always walk out.
       const stuck = at(b.x, b.z) === null;
       const steps = Math.ceil((speed * dt) / 0.1), d = (speed * dt) / steps / len;

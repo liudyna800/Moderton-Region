@@ -3,17 +3,17 @@ import { ModelWriter } from './models';
 
 /** Words per row: x, z, yaw, kind, phase, load, timer, nozzle x, z, target x, z, id. */
 export const STRIDE = 12;
-export const enum Duty { Fire, Medic, Morgue, Police, Demolish, Haul, Loader, Supply, Repair, Funeral }
+export const enum Duty { Fire, Medic, Morgue, Police, Demolish, Haul, Loader, Supply, Repair, Funeral, Crane }
 const enum Phase { Out, Work, Board, Back, Unload }
 /** Kinds of rows that are not vehicles. */
 const RUBBLE = 101, PLANKS = 102, STRETCHER = 103, HEAP = 200, PALLETS = 201;
 
-export const DUTIES = ['Пожарные', 'Скорая помощь', 'Скорая, перевозка погибшего', 'Полиция', 'Экскаватор', 'Вывоз завалов', 'Погрузчик', 'Доставка материалов', 'Бригада строителей', 'Похоронная служба'];
-const AT_WORK = ['тушат и спасают', 'помогают пострадавшему', 'забирают погибшего', 'оцепление', 'разбирает дом', 'грузят завал', 'грузит завал', 'выгружают материалы', 'ремонтируют', 'забирают погибшего'];
+export const DUTIES = ['Пожарные', 'Скорая помощь', 'Скорая, перевозка погибшего', 'Полиция', 'Экскаватор', 'Вывоз завалов', 'Погрузчик', 'Доставка материалов', 'Бригада строителей', 'Похоронная служба', 'Подъёмный кран'];
+const AT_WORK = ['тушат и спасают', 'помогают пострадавшему', 'забирают погибшего', 'оцепление', 'разбирает дом', 'грузят завал', 'грузит завал', 'выгружают материалы', 'ремонтируют', 'забирают погибшего', 'поднимает материалы'];
 
 export interface Trip { id: number; duty: Duty; x: number; z: number; label: string }
 
-const PAINT: Vec3[] = [[0.62, 0.03, 0.025], [0.86, 0.87, 0.86], [0.86, 0.87, 0.86], [0.82, 0.84, 0.87], [0.86, 0.5, 0.05], [0.85, 0.42, 0.04], [0.88, 0.6, 0.06], [0.16, 0.3, 0.5], [0.8, 0.8, 0.77], [0.025, 0.026, 0.03]];
+const PAINT: Vec3[] = [[0.62, 0.03, 0.025], [0.86, 0.87, 0.86], [0.86, 0.87, 0.86], [0.82, 0.84, 0.87], [0.86, 0.5, 0.05], [0.85, 0.42, 0.04], [0.88, 0.6, 0.06], [0.16, 0.3, 0.5], [0.8, 0.8, 0.77], [0.025, 0.026, 0.03], [0.85, 0.55, 0.04]];
 const STONE: Vec3[] = [[0.47, 0.44, 0.4], [0.39, 0.37, 0.35], [0.5, 0.33, 0.26]];
 const WOOD: Vec3 = [0.6, 0.43, 0.25], WATER: Vec3 = [0.72, 0.84, 0.92];
 
@@ -135,6 +135,18 @@ function lorry(bed: boolean): ModelWriter {
   lights(m, 1.13, 3.42, -3.3, 0.68);
   return m;
 }
+/** Chassis of the mobile crane with its outriggers; the boom is drawn separately. */
+function craneTruck(): ModelWriter {
+  const m = new ModelWriter();
+  box(m, 5, -0.6, 0.5, -4.1, 0.6, 0.9, 3.6);
+  wheels(m, 1.2, 0.5, [2.6, 1.4, -1.9, -3.0], 0.16);
+  cab(m, 4.1, 1.2, 2.55);
+  box(m, 2, -1.2, 0.9, -4.1, 1.2, 1.2, 2.2);
+  box(m, 16, -0.2, 2.55, 3.0, 0.2, 2.7, 3.2);
+  for (const z of [-3.9, 0.4]) { pair(m, 9, 1.2, 0.95, z, 1.75, 1.08, z + 0.22); pair(m, 9, 1.6, 0.1, z + 0.04, 1.72, 1.0, z + 0.16); pair(m, 5, 1.48, 0, z - 0.08, 1.84, 0.1, z + 0.28); }
+  lights(m, 1.18, 4.12, -4.1, 0.95);
+  return m;
+}
 /** Tipping body, hinged at the origin above the back axle. */
 function tub(): ModelWriter {
   const m = new ModelWriter();
@@ -193,11 +205,11 @@ function pallet(): ModelWriter {
   return m;
 }
 
-const VEHICLE = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse'];
+const VEHICLE = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse', 'cranetruck'];
 export function serviceModels(): Record<string, ModelWriter> {
   return {
     engine: fireEngine(), ambulance: van('ambulance'), crewvan: van('crew'), patrol: saloon(false), hearse: saloon(true),
-    lorry: lorry(false), flatbed: lorry(true), tub: tub(), skid: skid(), bucket: bucket(), excavator: excavator(), beam: beam(), pallet: pallet(),
+    cranetruck: craneTruck(), lorry: lorry(false), flatbed: lorry(true), tub: tub(), skid: skid(), bucket: bucket(), excavator: excavator(), beam: beam(), pallet: pallet(),
   };
 }
 
@@ -274,7 +286,7 @@ export class Fleet {
   private vehicle(d: Float32Array, i: number, x: number, y: number, z: number, yaw: number, local: (a: number, b: number) => [number, number], alpha: number, clock: number, ground: (x: number, z: number) => number): void {
     const duty = d[i + 3] as Duty, phase = d[i + 4] as Phase, load = d[i + 5], timer = d[i + 6] + alpha, paint = PAINT[duty];
     // Beacons: emergencies on the way, slow machines while they work.
-    const urgent = duty === Duty.Fire || duty === Duty.Police ? phase < Phase.Back : duty === Duty.Medic ? phase < Phase.Back || load > 0 : duty >= Duty.Demolish && duty <= Duty.Repair && phase === Phase.Work;
+    const urgent = duty === Duty.Fire || duty === Duty.Police ? phase < Phase.Back : duty === Duty.Medic ? phase < Phase.Back || load > 0 : duty >= Duty.Demolish && duty !== Duty.Funeral && phase === Phase.Work;
     this.put(VEHICLE[duty], x, y, z, yaw, 1, 1, 1, paint, 0, urgent ? 2 : 1);
     if (duty === Duty.Haul) {
       const tip = phase === Phase.Unload && load > 0 ? -0.85 * Math.min(1, timer / 22) : 0, s = Math.sin(-tip), c = Math.cos(tip);
@@ -294,6 +306,25 @@ export class Fleet {
     } else if (duty === Duty.Supply || duty === Duty.Repair) {
       if (duty === Duty.Supply) for (let k = 0; k < load; k++) { const [a, b] = local((k % 2) * 1.1 - 0.55, -2.6 + Math.floor((k % 6) / 2) * 1.35); this.put('pallet', a, y + 1.1 + Math.floor(k / 6) * 0.82, b, yaw, 1, 1, 1, WOOD); }
       else if (phase === Phase.Work) { const [a, b] = local(-0.3, -4.0); for (let k = 0; k < Math.min(6, load); k++) this.put('beam', a, y + 0.1 + k * 0.05, b, yaw, 0.6, 0.04, 1.1, WOOD); }
+      if (duty === Duty.Repair && d[i + 7]) {
+        // Pressure washer against the soot.
+        const hx = d[i + 7], hz = d[i + 8], hy = ground(hx, hz), a = Math.atan2(d[i + 9] - x, d[i + 10] - z), up = 1.4 + Math.sin(clock * 1.3) * 1.1;
+        this.bar([hx, hy + 1.2, hz], [hx + Math.sin(a) * 2.2, hy + 1.2 + up, hz + Math.cos(a) * 2.2], 0.1, 0.1, WATER);
+      }
+    } else if (duty === Duty.Crane) {
+      // The boom rises to the storey under repair and carries a pallet up and down.
+      const work = phase === Phase.Work, high = work ? 4 + load * 3 : 0, turnTo = work ? Math.atan2(d[i + 9] - x, d[i + 10] - z) : yaw;
+      const [px, pz] = local(0, -1.6), swing = work ? turnTo + Math.sin(clock * 0.18) * 0.35 : yaw, s = Math.sin(swing), c = Math.cos(swing);
+      this.put('beam', px - s * 1.4, y + 1.75, pz - c * 1.4, swing, 1.7, 1.1, 2.6, paint);
+      const reach = work ? 5.2 : 6.6, top = work ? high + 3.2 : 0.55, tip: Vec3 = [px + s * reach, y + 2.0 + top, pz + c * reach];
+      const mid: Vec3 = [lerp(px, tip[0], 0.55), lerp(y + 2.2, tip[1], 0.55), lerp(pz, tip[2], 0.55)];
+      this.bar([px, y + 2.2, pz], mid, 0.5, 0.55, paint); this.bar(mid, tip, 0.34, 0.38, paint);
+      if (work) {
+        const lift = 0.5 - Math.cos(clock * 0.36) * 0.5, hook = lerp(1.6, high, lift);
+        this.bar(tip, [tip[0], y + hook, tip[2]], 0.05, 0.05, [0.12, 0.12, 0.13]);
+        this.put('pallet', tip[0], y + hook - 1.1, tip[2], swing, 0.9, 1, 0.9, WOOD);
+        for (const a of [-0.4, 0.4]) this.bar([tip[0], y + hook, tip[2]], [tip[0] + c * a, y + hook - 0.35, tip[2] - s * a], 0.03, 0.03, [0.12, 0.12, 0.13]);
+      }
     } else if (duty === Duty.Demolish) {
       // Boom, stick and hammer swing while the crew takes the house down.
       const work = phase === Phase.Work && timer > 200, t = work ? Math.sin(clock * 0.7) : 0, reach = phase === Phase.Work ? 1 : 0;

@@ -9,6 +9,8 @@ export interface Building {
   /** Share of the rubble already taken away, and of the rooms put in order. */
   cleared?: number;
   tidy?: number;
+  /** Repair of every module: 1 cleaned, 2-5 courses of brick laid. */
+  works?: Uint8Array;
   /** How full a landfill or a cemetery is, 0-31. */
   level?: number;
   slot: number; handle: number; kind: number; style: number;
@@ -124,13 +126,28 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               const c = z * nx + x;
               if (inside?.blank(c, y)) return 64;
               const blown = inside?.blown(c, y, side);
-              const soot = inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1));
-              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | ((v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
+              const clean = !!b.works?.[y * layer + c], soot = !clean && (inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1)));
+              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
             };
             const v = key(k);
             let e = k + 1;
             while (e < len && key(e) === v) e++;
-            if (v >= 0 && (v & 384) === 384) {
+            const laid = v >= 0 && v & 128 && inside ? (b.works?.[y * layer + (alongX ? line * nx + k : k * nx + line)] ?? 0) : 0;
+            if (laid > 1 && inside) {
+              // New masonry grows course by course around the window opening.
+              const c = alongX ? line * nx + k : k * nx + line, [px, pz] = inside.centre(c), o = (alongX ? sz : sx) / 2, w = (alongX ? sx : sz) / 2;
+              const hole = inside.opening(c, y, side), rows = Math.round((laid - 1) * 12 / 5);
+              const course = (u0: number, u1: number, h0: number, row: number): void => {
+                const ax = px + dx * (o - 0.26) - dz * u0, az = pz + dz * (o - 0.26) + dx * u0, bx = px + dx * o - dz * u1, bz = pz + dz * o + dx * u1;
+                const tint = [0xa05a41, 0x94513b, 0xab6549][(row + c) % 3];
+                m.box(Math.min(ax, bx), h0, Math.min(az, bz), Math.max(ax, bx), h0 + 0.235, Math.max(az, bz), rgb(tint), Mat.Concrete, true);
+              };
+              for (let row = 0; row < rows; row++) {
+                const h0 = lo + row * 0.25;
+                if (hole && h0 + 0.2 > lo + hole.y0 && h0 < lo + hole.y1) { course(-w, -hole.x, h0, row); course(hole.x, w, h0, row); }
+                else course(-w, w, h0, row);
+              }
+            } else if (v >= 0 && (v & 384) === 384) {
               // The panel fell away. Leave the slab edge and a pile at the foot
               // of the facade, even after the moving debris has settled.
               const x = alongX ? k : line, z = alongX ? line : k;
@@ -204,6 +221,26 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     let n = 1;
     while (at(x, y + n, z) & 128) n++;
     if ((b.cleared??0)<1 && rand(b.seed+y*layer+z*nx+x)>=(b.cleared??0)) heap(m, x0 + (x + 0.5) * sx, y0 + y * FLOOR, z0 + (z + 0.5) * sz, sx, sz, y ? Math.min(n, 3) : n, hash(b.seed + z * nx + x + y * 977), wall, Mat.Concrete);
+  }
+  if (!far && inside && b.works) {
+    // Scaffolding reaches the highest hole that is being closed.
+    for (let side = 0; side < 4; side++) for (let k = 0; k < (side % 2 ? nz : nx); k++) {
+      const c = side === 0 ? k : side === 2 ? (nz - 1) * nx + k : side === 1 ? k * nx + nx - 1 : k * nx;
+      let top = -1;
+      for (let y = 0; y < floors; y++) if (b.works[y * layer + c] && inside.breached(c, y, side)) top = y;
+      if (top < 0) continue;
+      const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side], [px, pz] = inside.centre(c), o = (side % 2 ? sx : sz) / 2, w = (side % 2 ? sz : sx) / 2 - 0.1;
+      const bar = (u0: number, u1: number, d0: number, d1: number, h0: number, h1: number, color: number, mat: Mat): void => {
+        const ax = px + dx * (o + d0) - dz * u0, az = pz + dz * (o + d0) + dx * u0, bx = px + dx * (o + d1) - dz * u1, bz = pz + dz * (o + d1) + dx * u1;
+        m.box(Math.min(ax, bx), y0 + h0, Math.min(az, bz), Math.max(ax, bx), y0 + h1, Math.max(az, bz), color, mat, true);
+      };
+      const high = (top + 1) * FLOOR + 0.6;
+      for (const u of [-w, w - 0.06]) for (const d of [0.35, 1.25]) bar(u, u + 0.06, d, d + 0.06, 0, high, STEEL, Mat.Metal);
+      for (let y = top ? 1 : 0; y <= top; y++) {
+        bar(-w, w, 0.33, 1.32, y * FLOOR + 0.3, y * FLOOR + 0.36, rgb(0xa8814f), Mat.Wood);
+        bar(-w, w, 1.25, 1.3, y * FLOOR + 1.3, y * FLOOR + 1.35, STEEL, Mat.Metal);
+      }
+    }
   }
   if (!built) {
     if (!far && b.floors > 0) {

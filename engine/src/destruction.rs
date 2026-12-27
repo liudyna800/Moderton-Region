@@ -10,6 +10,20 @@ pub const INSET: f32 = 2.5;
 pub const FLOOR: f32 = 3.0;
 // Repairs never happen on a timer: crews drive to the address, see `services`.
 pub const AUTO_REPAIR: bool = false;
+
+/// Last state of a wall that is being laid: 1 cleaned, 2-5 courses of brick.
+pub const BRICKED: u8 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Stage {
+    Clean = 5,
+    Frame,
+    Walls,
+    Partitions,
+    Ceilings,
+    Glass,
+}
 const MAX_DEBRIS: usize = 900;
 
 /// Whether the building has a module here by design. Yards, cooling towers and courtyards
@@ -207,6 +221,7 @@ impl World {
         }
         self.open_damage(i);
         let mut d = self.buildings[i].damage.take().expect("opened");
+        let id = self.bh(i);
         let seed = self.buildings[i].seed;
         let mut scar = self.scars.remove(&(i as u32)).unwrap_or_else(|| vec![0; d.hp.len()]);
         let mut failed = Vec::new();
@@ -225,6 +240,9 @@ impl World {
                         let f = 1.0 - dist / radius;
                         let loss = power * f * f.sqrt() / def.strength;
                         touched = true;
+                        if let Some(w) = self.services.works.get_mut(&id) {
+                            w[k] = 0;
+                        }
                         scar[k] = scar[k].max(scar[k] & !3 | if loss > 90.0 { 3 } else if loss > 35.0 { 2 } else { (loss > 8.0) as u8 });
                         // A hit tears the outer walls open, sometimes the partitions behind them.
                         let mut torn = 0;
@@ -712,9 +730,33 @@ impl World {
         }
     }
 
-    /// Rebuilds a few walls, bottom storeys first.
-    pub fn repair(&mut self, k: usize, i: usize, most: usize) {
-        if self.cities[k].stock[MATERIALS] < 3.0 {
+    /// What the builders have to do next inside the damaged part of a building.
+    pub fn repair_stage(&self, i: usize) -> Stage {
+        let scar = self.scars.get(&(i as u32));
+        let works = self.services.works.get(&self.bh(i));
+        let done = |j: usize| works.map_or(0, |w| w[j]);
+        let any = |f: &dyn Fn(usize, u8) -> bool| scar.is_some_and(|s| s.iter().enumerate().any(|(j, &v)| f(j, v)));
+        let d = self.buildings[i].damage.as_ref();
+        if any(&|j, v| v & 3 == 3 && done(j) == 0) {
+            Stage::Clean
+        } else if d.is_some_and(|d| d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole) {
+            Stage::Frame
+        } else if any(&|_, v| v & 60 != 0) {
+            Stage::Walls
+        } else if any(&|_, v| v & 192 != 0) {
+            Stage::Partitions
+        } else if scar.is_some() {
+            Stage::Ceilings
+        } else {
+            Stage::Glass
+        }
+    }
+
+    /// One job of a builder, from the bottom up: soot, frame, courses of brick, partitions, ceilings.
+    pub fn repair(&mut self, k: usize, i: usize) {
+        let stage = self.repair_stage(i);
+        let (id, h) = (i as u32, self.bh(i));
+        if stage == Stage::Glass || stage != Stage::Clean && self.cities[k].stock[MATERIALS] < 3.0 {
             return;
         }
         self.open_damage(i);
@@ -722,39 +764,68 @@ impl World {
         let b = &self.buildings[i];
         let (g, seed) = (b.grid(), b.seed);
         let mut d = self.buildings[i].damage.take().expect("opened");
-        let mut fixed = 0;
-        for j in 0..d.hp.len() {
+        let n = d.hp.len();
+        let mut scar = self.scars.remove(&id).unwrap_or_else(|| vec![0; n]);
+        let mut widths = self.openings.remove(&id).unwrap_or_else(|| vec![0; n]);
+        let mut works = self.services.works.remove(&h).unwrap_or_else(|| vec![0; n]);
+        let mut left = match stage {
+            Stage::Ceilings => 3.max(n / 24),
+            Stage::Frame => 2.max(n / 24),
+            _ => 2.max(n / 60),
+        };
+        let mut cost = 0.0;
+        for j in 0..n {
             let (x, y, z) = (j % g.nx, j / (g.nx * g.nz), j / g.nx % g.nz);
-            if d.hp[j] < 255 && shape(style, seed, g.nx, g.nz, g.floors, x, y, z) {
-                if d.hp[j] == 0 {
-                    d.glass[j] = 0;
+            let did = match stage {
+                Stage::Clean if scar[j] & 3 == 3 && works[j] == 0 => {
+                    works[j] = 1;
+                    true
                 }
-                d.hp[j] = 255;
-                fixed += 1;
-                if fixed == most {
+                Stage::Frame if d.hp[j] < 255 && shape(style, seed, g.nx, g.nz, g.floors, x, y, z) => {
+                    if d.hp[j] == 0 {
+                        // A new bay starts as a bare frame.
+                        (d.glass[j], scar[j], widths[j], works[j]) = (0, 60 | 64 | 2, 14, 1);
+                    }
+                    d.hp[j] = 255;
+                    true
+                }
+                Stage::Walls if scar[j] & 60 != 0 => {
+                    works[j] = works[j].max(1) + 1;
+                    if works[j] > BRICKED {
+                        scar[j] &= !60;
+                        widths[j] = 0;
+                    }
+                    true
+                }
+                Stage::Partitions if scar[j] & 192 != 0 => {
+                    scar[j] &= !192;
+                    true
+                }
+                Stage::Ceilings if scar[j] != 0 => {
+                    (scar[j], works[j]) = (0, 0);
+                    true
+                }
+                _ => false,
+            };
+            if did {
+                cost += if stage == Stage::Clean { 0.0 } else { 0.5 };
+                left -= 1;
+                if left == 0 {
                     break;
                 }
             }
         }
-        // Then the holes are bricked up and the rooms put in order.
-        if let Some(scar) = self.scars.get_mut(&(i as u32)) {
-            for (j, s) in scar.iter_mut().enumerate().filter(|(_, s)| **s != 0).take(most - fixed) {
-                if let Some(w) = self.openings.get_mut(&(i as u32)) {
-                    w[j] = 0;
-                }
-                *s = 0;
-                fixed += 1;
-            }
-            if scar.iter().all(|&s| s == 0) {
-                self.scars.remove(&(i as u32));
-                self.openings.remove(&(i as u32));
-            }
+        if scar.iter().any(|&s| s != 0) {
+            self.scars.insert(id, scar);
+            self.openings.insert(id, widths);
+            self.services.works.insert(h, works);
         }
-        self.changed.insert(i as u32);
-        if fixed == most || d.glass.iter().any(|&g| g != 0) {
+        if d.glass.iter().any(|&g| g != 0) || d.hp.iter().map(|&h| h as u32).sum::<u32>() < d.whole {
             self.buildings[i].damage = Some(d);
         }
-        self.pay_construction(k, fixed as f32);
+        if cost > 0.0 {
+            self.pay_construction(k, cost);
+        }
     }
 
     fn update_debris(&mut self) {

@@ -89,6 +89,9 @@ const LOOK: Partial<Record<RoomKind, number>> = {
 /** Height a person can stand at, or null where there is nothing under the feet. */
 export type Ground = (x: number, z: number) => number;
 
+/** Marks a thing that is not in the room at the moment. */
+const GONE: Move = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
 export class Interior {
   readonly nx: number;
   readonly nz: number;
@@ -231,7 +234,7 @@ export class Interior {
   }
   charred(c: number, y: number): boolean {
     const k = y * this.layer + c;
-    return this.mess(c, y) === 3 && ((this.b.scars[k] & 60) !== 0 || (this.b.modules[k] & 6) !== 0);
+    return !this.b.works?.[k] && this.mess(c, y) === 3 && ((this.b.scars[k] & 60) !== 0 || (this.b.modules[k] & 6) !== 0);
   }
   // One state per horizontal span, including stepped and flat roofs.
   // A column transfers load vertically; sound adjacent spans can bridge one gap.
@@ -904,8 +907,10 @@ export class Interior {
     for (const [key, o] of boxes) {
       const level = this.mess(o.cell, y), seed = hash(this.b.seed + key * 7919 + y * 101), r = (k: number): number => rand(seed + k), s = (k: number): number => r(k) * 2 - 1;
       const room = this.bounds(o.cell);
-      // Builders put the furniture back before they touch the walls.
-      if (key > 0 && r(77) < (this.b.tidy ?? 0)) continue;
+      // Builders put the furniture back before they touch the walls. What hung on a broken wall comes back with the wall.
+      const put = key > 0 && r(77) < (this.b.tidy ?? 0);
+      if (put && o.y0 > floor + 0.9 && this.unheld(o, y)) { out.set(key, GONE); continue; }
+      if (put) continue;
       if (key < 0) {
         const side = -key % 8 - 1;
         if (level < 2 || ((this.b.glass[y * this.layer + o.cell] >> (side * 2)) & 3) !== 2) continue;
@@ -916,11 +921,18 @@ export class Interior {
         continue;
       }
       const hung = o.y0 > floor + 0.9, tall = o.y1 - o.y0 > 0.3, reach = [0, 0.18, 0.7, 2.5][level];
-      if (level === 1) { if (!hung) out.set(key, toss(o, room, o.y0, s(1) * 0.2, 0, s(2) * reach, s(3) * reach)); continue; }
-      const falls = level === 3 && tall || Math.min(o.x1 - o.x0, o.z1 - o.z0) < 2 && (hung || (tall && r(4) < (level === 3 ? 0.8 : 0.45))), tip = falls ? (r(5) < 0.5 ? 1 : -1) * (1.35 + r(6) * 0.35) : tall ? s(6) * 0.06 : 0;
+      if (level === 1 && !(hung && this.unheld(o, y))) { if (!hung) out.set(key, toss(o, room, o.y0, s(1) * 0.2, 0, s(2) * reach, s(3) * reach)); continue; }
+      const falls = level === 3 && tall || hung && this.unheld(o, y) || Math.min(o.x1 - o.x0, o.z1 - o.z0) < 2 && (hung || (tall && r(4) < (level === 3 ? 0.8 : 0.45))), tip = falls ? (r(5) < 0.5 ? 1 : -1) * (1.35 + r(6) * 0.35) : tall ? s(6) * 0.06 : 0;
       out.set(key, toss(o, room, floor, s(1) * (level === 3 ? 3 : 1.1), tip, s(2) * reach, s(3) * reach));
     }
     return out;
+  }
+
+  /** Nothing to hang this on: the nearest wall is torn, bent or gone. */
+  private unheld(o: Box & { cell: number }, y: number): boolean {
+    const [cx, cz] = this.centre(o.cell);
+    const gap = [o.z0 - (cz - this.sz / 2), cx + this.sx / 2 - o.x1, cz + this.sz / 2 - o.z1, o.x0 - (cx - this.sx / 2)], side = gap.indexOf(Math.min(...gap));
+    return gap[side] < 0.6 && this.wallDamage(o.cell, y, side) !== 'intact';
   }
 
   /** Plaster, bricks and papers on the floor, and what is left of a light ceiling. */
@@ -1023,6 +1035,7 @@ export class Interior {
         m.flags = this.wrecked(p.cell, y) ? 8 : 0;
         if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
+        if (m.move === GONE) continue;
         if(p.item && this.slab(p.cell,y)){
           let lower=y;
           while (this.holed(p.cell,lower)) lower--;

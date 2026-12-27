@@ -330,13 +330,14 @@ export class Renderer {
           glass: new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4)) * 4, total).slice(),
           scars: new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4) * 2) * 4, total).slice(),
         };
-        const removed = extra >>> 8;
+        if (extra >>> 16) b.works = new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4) * 3) * 4, total).slice();
+        const removed = (extra >>> 8) & 255;
         if(removed){
           b.floors=Math.max(1,b.floors-removed);
           const keep=b.w*b.d*4*b.floors;
           for(const key of ['modules','glass','scars'] as const) b[key]=b[key].subarray(0,keep);
         }
-        at += 17 + Math.ceil(total / 4) * 3;
+        at += 17 + Math.ceil(total / 4) * (extra >>> 16 ? 4 : 3);
         if (old) this.releaseSlabs(old,b);
         if (b.scars.some((s) => s > 1)) { b.hurt = true; b.coarse = old?.coarse; }
         this.buildings.set(slot, b);

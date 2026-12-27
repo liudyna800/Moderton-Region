@@ -1,5 +1,6 @@
 //! City crews. Residents ride out from their workplace, do the job on foot and ride back.
-use crate::catalog::kind::*;
+use crate::catalog::{kind::*, MATERIALS};
+use crate::destruction::Stage;
 use crate::map::terrain;
 use crate::people::WALK;
 use crate::types::*;
@@ -22,6 +23,8 @@ pub enum Duty {
     Supply,
     Repair,
     Funeral,
+    /// A mobile crane lifts bricks to the upper storeys.
+    Crane,
 }
 use Duty::*;
 
@@ -55,7 +58,7 @@ const DAY: u32 = 14_400;
 /// Portions of rubble or pallets on one truck.
 pub const CAPACITY: u32 = 10;
 /// Bays along the kerb, metres from the entrance.
-const BAYS: [f32; 5] = [0.0, -9.5, 9.5, -19.0, 19.0];
+const BAYS: [f32; 9] = [0.0, -9.5, 9.5, -19.0, 19.0, -28.5, 28.5, -38.0, 38.0];
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Waste {
@@ -133,9 +136,12 @@ pub struct Dispatch {
     pub poses: BTreeMap<u32, (u8, u8)>,
     #[serde(skip)]
     stale: BTreeSet<u32>,
+    /// Progress of every bay under repair: 1 cleaned, 2-5 courses of brick. Saved next to this struct.
+    #[serde(skip)]
+    pub works: BTreeMap<Handle, Vec<u8>>,
     /// Occupied places along the kerb.
     #[serde(skip)]
-    bays: BTreeSet<(u32, u8)>,
+    bays: Vec<(f32, f32)>,
     /// Heaps with a truck that can take more.
     #[serde(skip)]
     ready: BTreeSet<Handle>,
@@ -222,6 +228,7 @@ impl World {
         self.services.delivered.remove(&h);
         self.services.cuts.remove(&h);
         self.services.tidy.remove(&h);
+        self.services.works.remove(&h);
         self.services.filled.remove(&h);
         if !rubble || self.buildings[i].floors == 0 || self.buildings[i].city == 0 {
             self.services.waste.remove(&h);
@@ -308,6 +315,41 @@ impl World {
         })
     }
 
+    /// 0 whole, 1 rubble, 2 rooms, 3 wiring, 4 boards, then `Stage`.
+    pub fn repair_state(&self, i: usize) -> u8 {
+        let h = self.bh(i);
+        let b = &self.buildings[i];
+        if self.services.waste.get(&h).is_some_and(|w| w.left > 0) {
+            1
+        } else if !self.needs_repair(i) && !self.scars.contains_key(&(i as u32)) {
+            if b.damage.is_some() { Stage::Glass as u8 } else { 0 }
+        } else if self.scars.contains_key(&(i as u32)) && self.services.tidy.get(&h).copied().unwrap_or(0) < 4 {
+            2
+        } else if b.fault == u32::MAX {
+            3
+        } else if b.damage.as_ref().is_some_and(|d| open_window(d)) {
+            4
+        } else {
+            self.repair_stage(i) as u8
+        }
+    }
+
+    /// Storey the bricklayers are at.
+    fn wall_floor(&self, i: usize) -> usize {
+        let g = self.buildings[i].grid();
+        let d = self.buildings[i].damage.as_ref();
+        let scar = self.scars.get(&(i as u32));
+        let n = g.nx * g.nz * g.floors;
+        let j = match self.repair_stage(i) {
+            Stage::Frame => (0..n).find(|&j| d.is_some_and(|d| d.hp[j] < 128)),
+            _ => (0..n).find(|&j| scar.is_some_and(|s| s[j] & 60 != 0)),
+        };
+        j.unwrap_or(0) / (g.nx * g.nz)
+    }
+    fn needs_crane(&self, i: usize) -> bool {
+        self.buildings[i].floors >= 3 && matches!(self.repair_state(i), 6 | 7)
+    }
+
     /// One finished job of a builder: rooms, wiring, boards, walls and at last new glass.
     fn fix_one(&mut self, h: Handle) {
         let i = slot(h);
@@ -320,8 +362,6 @@ impl World {
         }
         let d = self.buildings[i].damage.as_ref();
         let boards = d.is_some_and(|d| open_window(d));
-        let broken = self.scars.contains_key(&(i as u32)) || d.is_some_and(|d| d.hp.iter().map(|&v| v as u32).sum::<u32>() < d.whole);
-        let modules = d.map_or(0, |d| d.hp.len());
         let tidy = self.services.tidy.get(&h).copied().unwrap_or(0);
         if self.scars.contains_key(&(i as u32)) && tidy < 4 {
             self.services.tidy.insert(h, tidy + 1);
@@ -331,8 +371,8 @@ impl World {
             }
         } else if boards {
             self.mend_glass(h);
-        } else if broken {
-            self.repair(k, i, 3.max(modules / 40));
+        } else if self.repair_stage(i) != Stage::Glass {
+            self.repair(k, i);
         } else {
             self.mend_glass(h);
         }
@@ -428,8 +468,11 @@ impl World {
                 if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) && b.integrity() > 0.35 {
                     bases.entry((b.city, b.kind)).or_default().push(h);
                 }
-                if self.needs_repair(i) {
+                if self.needs_repair(i) && (self.cities[b.city as usize - 1].stock[MATERIALS] >= 3.0 || matches!(self.repair_state(i), 2 | 5)) {
                     calls.push((Repair, b.city, h, b.access, b.door));
+                    if self.needs_crane(i) {
+                        calls.push((Crane, b.city, h, b.access, b.door));
+                    }
                 }
             }
         }
@@ -476,12 +519,15 @@ impl World {
             *running.entry((t.duty, t.target)).or_default() += 1;
         }
         let mut sent = 0;
+        // One vehicle at a time through every gate.
+        let mut gates: BTreeSet<Handle> = BTreeSet::new();
         for (duty, city, target, road, aim) in calls {
             if sent >= 8 {
                 break;
             }
             let most = match duty {
                 Fire => 2,
+                Repair if self.buildings[slot(target)].floors >= 4 => 2,
                 Haul => self.services.waste.get(&target).map_or(0, |w| w.left.div_ceil(CAPACITY).min(3) as usize),
                 _ => 1,
             };
@@ -501,13 +547,13 @@ impl World {
                 Loader => (&[DUMP], 1),
                 Supply => (&[WAREHOUSE], 3),
                 Repair => (&[BUILDERS], 4),
-                Demolish => (&[BUILDERS], 2),
+                Demolish | Crane => (&[BUILDERS], 2),
                 Funeral => (&[FUNERAL], 2),
             };
             let (rx, rz) = self.map.xz(road as usize);
             let base = kinds.iter().find_map(|&kind| {
                 bases.get(&(city, kind))?.iter().copied().filter(|&h| {
-                    h != target && staff.get(&h).is_some_and(|s| !s.is_empty()) && self.roads.net[self.buildings[slot(h)].access as usize] == net
+                    h != target && !gates.contains(&h) && staff.get(&h).is_some_and(|s| !s.is_empty()) && self.roads.net[self.buildings[slot(h)].access as usize] == net
                 }).min_by_key(|&h| {
                     let (x, z) = self.map.xz(self.buildings[slot(h)].access as usize);
                     (x - rx).abs() + (z - rz).abs()
@@ -515,6 +561,7 @@ impl World {
             });
             let Some(base) = base else { continue };
             *now += 1;
+            gates.insert(base);
             let team = staff.get_mut(&base).expect("staffed");
             let team = team.split_off(team.len().saturating_sub(wanted));
             for &w in &team {
@@ -597,8 +644,8 @@ impl World {
         if open {
             // Straight onto the open ground.
             let s = self.site(to, door);
-            let deep = if kind == DUMP { 13.0 + (t.id % 3) as f32 * 5.0 } else { 10.0 };
-            t.way.push((door.0 + s.n.0 * deep, door.1 + s.n.1 * deep));
+            let (deep, side) = if kind == DUMP { (12.0 + (t.id / 2 % 2) as f32 * 9.0, (t.id % 2) as f32 * 3.4 - 1.7) } else { (10.0, 0.0) };
+            t.way.push((door.0 + s.n.0 * deep + s.d.0 * side, door.1 + s.n.1 * deep + s.d.1 * side));
         }
         (t.phase, t.next, t.timer) = (Back, 0, 0);
     }
@@ -623,8 +670,29 @@ impl World {
             Fire | Medic | Police => 1.7,
             Loader => 0.75,
             Demolish => 0.6,
+            Crane => 0.95,
             _ => 1.15,
         }
+    }
+
+    /// Service vehicles take their place in the lane like everybody else.
+    fn clear_ahead(&mut self, t: &Trip, to: (f32, f32), speed: f32) -> bool {
+        let Some(driver) = t.crew.first().map(|w| slot(w.who)) else { return true };
+        let (dx, dz) = (to.0 - t.x, to.1 - t.z);
+        let d = dx.hypot(dz);
+        if d < 0.05 {
+            return true;
+        }
+        let step = speed.min(d);
+        let (x, z) = (t.x + dx / d * step, t.z + dz / d * step);
+        if !self.map.at(x, z).is_some_and(|c| self.map.road[c]) {
+            self.release_lane(driver);
+            return true;
+        }
+        self.claim_lane(driver, x, z, dx, dz)
+    }
+    fn kerb_free(&self, p: (f32, f32)) -> bool {
+        self.services.bays.iter().all(|b| (b.0 - p.0).hypot(b.1 - p.1) > 8.4)
     }
 
     /// Walks a worker; true on arrival.
@@ -741,6 +809,7 @@ impl World {
                 t.load == 0 && self.services.waste.get(&h).is_none_or(|w| w.left == 0) || t.timer > 2500
             }
             Supply | Repair => {
+                let washing = t.duty == Repair && self.b(h).is_some() && self.repair_state(slot(h)) == Stage::Clean as u8;
                 let site = if t.duty == Supply { self.b(h).is_some_and(|b| b.progress < 1.0) } else { self.b(h).is_some() && self.needs_repair(slot(h)) };
                 let mut busy = false;
                 for (k, w) in crew.iter_mut().enumerate() {
@@ -771,10 +840,13 @@ impl World {
                                 } else {
                                     self.face(w.who, s.at(12.0, if k == 0 { -3.6 } else { 3.8 }));
                                     w.carry = 0;
+                                    if washing && !inside {
+                                        w.step = 9;
+                                    }
                                 }
                             }
                         }
-                        2 if w.t >= 70 => {
+                        2 | 9 if w.t >= 70 => {
                             self.hide(w.who, false);
                             self.fix_one(h);
                             (w.step, w.t) = (0, 0);
@@ -883,6 +955,21 @@ impl World {
                     }
                 }
                 t.timer > 200 && self.b(h).is_none_or(|b| b.fire <= 0.0)
+            }
+            Crane => {
+                for (k, w) in crew.iter().enumerate() {
+                    if k == 0 {
+                        self.hide(w.who, true);
+                    } else if self.walk(w.who, s.at(7.0, bay - 3.0)) {
+                        self.face(w.who, s.at(9.0, 0.0));
+                    }
+                }
+                let i = slot(h);
+                let busy = self.b(h).is_some() && self.needs_crane(i);
+                if busy && t.timer % 20 == 1 {
+                    t.load = self.wall_floor(i) as u32 + 1;
+                }
+                !busy
             }
             Demolish => {
                 let i = slot(h);
@@ -1022,7 +1109,7 @@ impl World {
         match t.phase {
             Out => {
                 let gone = match t.duty {
-                    Fire | Supply | Repair | Police | Demolish => self.b(t.target).is_none(),
+                    Fire | Supply | Repair | Police | Demolish | Crane => self.b(t.target).is_none(),
                     Haul | Loader => self.services.waste.get(&t.target).is_none_or(|w| w.left == 0),
                     Medic => self.p(t.target).is_none_or(|c| !matches!(c.state, State::Hurt | State::Inside)),
                     Morgue | Funeral => !self.services.bodies.contains_key(&t.target),
@@ -1036,23 +1123,32 @@ impl World {
                     return true;
                 }
                 if let Some(&p) = t.way.get(t.next as usize) {
-                    if Self::roll(t, p, fast) {
+                    if self.clear_ahead(t, p, fast) && Self::roll(t, p, fast) {
                         t.next += 1;
                     }
                     return true;
                 }
                 if t.next as usize == t.way.len() {
                     let order: &[u8] = match t.duty {
-                        Haul => &[0, 1, 3],
-                        Medic | Morgue | Funeral | Police => &[2, 4, 1, 3, 0],
-                        _ => &[0, 2, 1, 4],
+                        Haul => &[0, 1, 3, 5, 7],
+                        Medic | Morgue | Funeral | Police | Crane => &[2, 4, 1, 3, 6, 5, 8, 7, 0],
+                        _ => &[0, 2, 1, 4, 3, 6, 5, 8, 7],
                     };
-                    let free = |b: &&u8| !self.services.bays.contains(&(t.road, **b));
-                    t.bay = if t.duty == Loader { 2 } else { *order.iter().find(free).unwrap_or(&order[order.len() - 1]) };
-                    self.services.bays.insert((t.road, t.bay));
+                    if t.duty != Loader {
+                        // Nobody parks inside another vehicle, not even one that came to the neighbours.
+                        let Some(&bay) = order.iter().find(|&&b| self.kerb_free(s.at(3.9, BAYS[b as usize]))) else {
+                            return true;
+                        };
+                        t.bay = bay;
+                        self.services.bays.push(s.at(3.9, BAYS[bay as usize]));
+                    }
+                    if let Some(w) = t.crew.first() {
+                        self.release_lane(slot(w.who));
+                    }
                     t.next += 1;
                 }
-                if Self::roll(t, s.at(3.9, BAYS[t.bay as usize]), fast * 0.5) {
+                let place = if t.duty == Loader { s.at(6.9, -2.6) } else { s.at(3.9, BAYS[t.bay as usize]) };
+                if Self::roll(t, place, fast * 0.5) {
                     t.yaw = angle(s.d);
                     (t.phase, t.timer) = (Work, 0);
                     for (k, w) in t.crew.iter().enumerate() {
@@ -1067,8 +1163,8 @@ impl World {
                 }
             }
             Work => {
-                if t.duty == Haul && t.bay != 0 && !self.services.bays.contains(&(t.road, 0)) {
-                    self.services.bays.insert((t.road, 0));
+                if t.duty == Haul && t.bay != 0 && self.kerb_free(s.at(3.9, 0.0)) {
+                    self.services.bays.push(s.at(3.9, 0.0));
                     t.bay = 0;
                     t.timer = 0;
                 }
@@ -1108,7 +1204,8 @@ impl World {
             }
             Back => {
                 if let Some(&p) = t.way.get(t.next as usize) {
-                    if Self::roll(t, p, if t.next as usize + 1 == t.way.len() { 0.5 } else { fast }) {
+                    let speed = if t.next as usize + 1 == t.way.len() { 0.5 } else { fast };
+                    if self.clear_ahead(t, p, speed) && Self::roll(t, p, speed) {
                         t.next += 1;
                     }
                 } else {
@@ -1203,7 +1300,8 @@ impl World {
 
     pub fn update_services(&mut self) {
         let mut fleet = std::mem::take(&mut self.services.fleet);
-        self.services.bays = fleet.iter().filter(|t| matches!(t.phase, Work | Board) || t.phase == Out && t.next as usize > t.way.len()).map(|t| (t.road, t.bay)).collect();
+        let parked = |t: &&Trip| t.duty != Loader && (matches!(t.phase, Work | Board) || t.phase == Out && t.next as usize > t.way.len());
+        self.services.bays = fleet.iter().filter(parked).map(|t| self.site(t.road, t.aim).at(3.9, BAYS[t.bay as usize])).collect();
         self.services.ready = fleet.iter().filter(|t| t.duty == Haul && t.phase == Work && t.bay == 0 && t.load < CAPACITY && t.timer > 5).map(|t| t.target).collect();
         fleet.retain_mut(|t| {
             let keep = self.advance_trip(t);
@@ -1224,7 +1322,7 @@ impl World {
             for w in &t.crew {
                 let p = match (t.duty, w.step) {
                     _ if w.carry != 0 => pose::CARRY,
-                    (Fire, 9) => pose::HOSE,
+                    (Fire | Repair, 9) => pose::HOSE,
                     (Haul, 1) | (Repair, 2) | (Medic | Morgue | Funeral, 5) => pose::WORK,
                     _ => pose::WALK,
                 };

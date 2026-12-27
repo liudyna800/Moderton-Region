@@ -1,6 +1,6 @@
 # Moderton Region
 
-Moderton Region — браузерная игра в режиме бога стран и городов на движке **Moderton Engine for Moderton Region**. Версия: Альфа 0.0.17.
+Moderton Region — браузерная игра в режиме бога стран и городов на движке **Moderton Engine for Moderton Region**. Версия: Альфа 0.0.18.
 
 [Играть](https://liudyna800.github.io/Moderton-Region/)
 

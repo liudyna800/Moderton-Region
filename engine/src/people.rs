@@ -303,7 +303,7 @@ impl World {
     }
 
     /// One car per lane cell; returns false when the way ahead is occupied.
-    fn claim_lane(&mut self, i: usize, x: f32, z: f32, dx: f32, dz: f32) -> bool {
+    pub(crate) fn claim_lane(&mut self, i: usize, x: f32, z: f32, dx: f32, dz: f32) -> bool {
         let Some(cell) = self.map.at(x, z) else { return true };
         let dir = if dx.abs() > dz.abs() { if dx > 0.0 { 1 } else { 3 } } else if dz > 0.0 { 2 } else { 0 };
         let key = (cell * 4 + dir) as u32 + 1;
@@ -313,9 +313,16 @@ impl World {
         let owner = self.lanes[key as usize - 1];
         if owner != 0 && owner != i as u32 + 1 {
             let o = &self.people[owner as usize - 1];
-            if o.alive && o.lane == key && self.people[i].waited < 90 {
-                self.people[i].waited += 1;
-                return false;
+            if o.alive && o.lane == key {
+                // Patience runs out only when the one ahead is stuck as well.
+                if o.waited == 0 && matches!(o.state, State::Moving | State::Transit) {
+                    self.people[i].waited = 1;
+                    return false;
+                }
+                if self.people[i].waited < 90 {
+                    self.people[i].waited += 1;
+                    return false;
+                }
             }
         }
         self.release_lane(i);

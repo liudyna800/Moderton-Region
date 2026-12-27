@@ -166,6 +166,7 @@ async function house(id: number): Promise<void> {
   if(b.condemned) rows.unshift(['Состояние','Опасный, под снос']);
   if(b.rubble) rows.unshift(['Завалы', num(b.rubble) + ' (кузов вмещает 10)']);
   else if(b.cleared) rows.unshift(['Завалы','Убраны']);
+  if (b.repair) rows.unshift(['Ремонт', ['', 'ждёт вывоза завалов', 'наводят порядок в комнатах', 'чинят проводку', 'закрывают окна фанерой', 'счищают гарь', 'восстанавливают каркас', 'кладут стены', 'чинят перегородки и полы', 'чинят потолки', 'ждёт новых стёкол'][b.repair]]);
   if(b.wiring) rows.unshift(['Проводка','Нужен ремонт']);
   if (b.progress < 1) rows.unshift(['Построено', percent(b.progress)]);
   if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);

@@ -122,3 +122,57 @@ fn a_ruin_is_cleared_and_can_be_built_on() {
     println!("heap {heap} cleared after {t}, dumped {}", w.services.dumped);
     assert!(w.map.buildable(c));
 }
+
+#[test]
+fn a_damaged_house_is_repaired_stage_by_stage() {
+    let mut w = town();
+    let i = flat(&w);
+    let h = w.bh(i);
+    let (x, z) = w.center_of(i);
+    w.explode(x + 9.0, w.buildings[i].y + 5.0, z, 14.0, 620.0);
+    let (mut seen, mut crane, mut brick) = (vec![], false, false);
+    for t in 0..90_000 {
+        w.step();
+        let s = w.repair_state(i);
+        if seen.last().is_none_or(|&(l, _)| l != s) {
+            seen.push((s, t));
+        }
+        crane |= w.services.fleet.iter().any(|t| t.duty == Duty::Crane && t.target == h && t.phase == Phase::Work);
+        brick |= w.services.works.get(&h).is_some_and(|v| v.iter().any(|&b| (2..=5).contains(&b)));
+        if t % 5000 == 700 {
+            w = World::load(&w.save()).unwrap();
+        }
+        if t > 500 && s == 0 {
+            break;
+        }
+    }
+    println!("{seen:?} crane {crane}");
+    let first = |s: u8| seen.iter().position(|v| v.0 == s).unwrap_or_else(|| panic!("no stage {s}"));
+    for (a, b) in [(1, 2), (2, 4), (4, 5), (5, 6), (6, 7), (7, 9), (9, 10)] {
+        assert!(first(a) < first(b), "{a} before {b}");
+    }
+    assert!(crane && brick && w.buildings[i].damage.is_none() && !w.services.works.contains_key(&h));
+}
+
+#[test]
+fn service_vehicles_do_not_overlap() {
+    let mut w = town();
+    for n in 0..4 {
+        let i = w.buildings.iter().enumerate().filter(|(_, b)| b.alive && b.kind == APARTMENT).nth(n).unwrap().0;
+        let (x, z) = w.center_of(i);
+        w.explode(x + 9.0, w.buildings[i].y + 5.0, z, 14.0, 620.0);
+    }
+    let (mut close, mut all) = (0, 0);
+    for _ in 0..12_000 {
+        w.step();
+        let f: Vec<_> = w.services.fleet.iter().filter(|t| t.duty != Duty::Loader && t.duty != Duty::Demolish && t.phase != Phase::Unload).collect();
+        for (k, a) in f.iter().enumerate() {
+            all += 1;
+            close += f[..k].iter().any(|b| (a.x - b.x).hypot(a.z - b.z) < 2.0) as u32;
+            let car = |c: &&u32| { let c = &w.people[**c as usize]; c.alive && c.state == State::Moving && c.ride == Ride::Car && (a.x - c.x).hypot(a.z - c.z) < 2.0 };
+            close += w.movers.iter().filter(car).count() as u32;
+        }
+    }
+    println!("overlaps {close} of {all}");
+    assert!(close * 50 < all);
+}

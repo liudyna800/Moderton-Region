@@ -212,7 +212,7 @@ impl World {
                 b.city as u32,
                 self.bh(slot as usize),
                 bits(b.integrity()),
-                self.services.flags(self.bh(slot as usize), b),
+                self.services.flags(self.bh(slot as usize), b) | (self.services.works.contains_key(&self.bh(slot as usize)) as u32) << 16,
             ]);
             if !b.alive {
                 continue;
@@ -242,6 +242,11 @@ impl World {
             let scar = self.scars.get(&slot);
             for k in (0..total).step_by(4) {
                 out.push(scar.map_or(0, |s| (k..total.min(k + 4)).fold(0, |w, j| w | (s[j] as u32) << ((j - k) * 8))));
+            }
+            if let Some(works) = self.services.works.get(&self.bh(slot as usize)) {
+                for k in (0..total).step_by(4) {
+                    out.push((k..total.min(k + 4)).fold(0, |w, j| w | (works[j] as u32) << ((j - k) * 8)));
+                }
             }
         }
     }
@@ -317,10 +322,11 @@ impl World {
                     });
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
                         self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
                         self.services.cleared(id),
                         b.fault==u32::MAX,
+                        self.repair_state(crate::types::slot(id)),
                         b.kind,
                         self.def(b).role,
                         b.city.wrapping_sub(1) as i16,

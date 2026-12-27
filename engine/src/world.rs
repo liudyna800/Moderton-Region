@@ -451,17 +451,24 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x0a" } else { b"MDRE\x09" }).to_vec();
-        out.extend(postcard::to_allocvec(&(self, &self.services)).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x0c" } else { b"MDRE\x0b" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works)).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
-        let modern = bytes.strip_prefix(b"MDRE\x09").or_else(|| bytes.strip_prefix(b"MDRE\x0a"));
-        let body = modern.or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
+        let modern = bytes.strip_prefix(b"MDRE\x0b").or_else(|| bytes.strip_prefix(b"MDRE\x0c"));
+        // 0.0.17 did not know repairs bay by bay.
+        let crews = bytes.strip_prefix(b"MDRE\x09").or_else(|| bytes.strip_prefix(b"MDRE\x0a"));
+        let body = modern.or(crews).or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = if let Some(data) = modern {
+            let (mut world, services, works): (World, crate::services::Dispatch, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
+            world.services = services;
+            world.services.works = works;
+            world
+        } else if let Some(data) = crews {
             let (mut world, services): (World, crate::services::Dispatch) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
             world.services = services;
             world
@@ -471,7 +478,7 @@ impl World {
             world.restore_sites();
             world
         };
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a");
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c");
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
         w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some()).collect();

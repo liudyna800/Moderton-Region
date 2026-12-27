@@ -222,14 +222,14 @@ void main(){
  vec2 q=abs(n.y)>.5?v_p.xz:vec2(abs(n.x)>.5?v_p.z:v_p.x,v_p.y);
  int wear=(v_dmg>>2)&3,pane=v_dmg&3;bool broken=pane==2;
  vec3 v=normalize(v_p-u_eye);
- if(v_mat==15){int type=v_dmg>>2;vec2 id=floor(v_uv),f=fract(v_uv);
+ if(v_mat==15){int type=(v_dmg>>2)&3;vec2 id=floor(v_uv),f=fract(v_uv);
   vec2 lo=type==0?vec2(.24,.3):type==1?vec2(.03,.05):vec2(.06,.12),hi=type==0?vec2(.76,.82):type==1?vec2(.97,.93):vec2(.94,.76);
   if(any(lessThan(f,lo))||any(greaterThan(f,hi)))discard;
   float seed=h21(id+float(v_slot)*1.37+n.xz*9.);vec3 c=(u_skyCol+u_sunCol*.2)*.55;
   if(pane==1){if(crack(f,lo,hi,id,seed)<.4)discard;}
   else if(pane==2){float edge=shardEdge(f,lo,hi,seed);if(edge>0.)discard;
    c*=mix(vec3(.35,.53,.65),vec3(.86,.95,1.),smoothstep(-.009,0.,edge));}
-  else c=cover(f,lo,hi,seed)*(u_skyCol*.4+(power?vec3(.5,.43,.32):vec3(.02)));
+  else c=cover(f,lo,hi,seed)*(u_skyCol*.4+(power&&(v_dmg&64)==0?vec3(.5,.43,.32):vec3(.02)));
   o=vec4(finish(c,v_p),1.);return;}
  if(v_mat>=12&&v_mat<19){
   if(v_mat==13){float row=floor(v_p.x/.16);alb*=(.78+.3*h21(vec2(row,floor(v_p.z/1.3+h21(vec2(row))*3.))))*(.88+.2*ns(vec2(v_p.x*14.,v_p.z*1.6)))*smoothstep(0.,.06,min(fract(v_p.x/.16),1.-fract(v_p.x/.16))+.03);}
@@ -260,6 +260,10 @@ void main(){
   float cells=float((v_info>>8)&15u),wide=cells>0.?6.-5./cells:5.;vec2 size=vec2(wide,3.);
   if(!emptyPane&&v_mat==0&&dist<200.){vec2 fr=smoothstep(lo-.1/size,lo-.08/size,f)*(1.-smoothstep(hi+.08/size,hi+.1/size,f));alb=mix(alb,vec3(.70,.69,.66),fr.x*fr.y*.85);
    float sill=step(lo.x-.16/wide,f.x)*step(f.x,hi.x+.16/wide)*step(lo.y-.06,f.y)*step(f.y,lo.y-.005);alb=mix(alb,vec3(.5)*(f.y<lo.y-.045?.55:1.),sill);}
+  vec3 glass=vec3(0);
+  // Everything behind the glass is worked out only where there is a window.
+  if(win>0.){
+  bool live=power&&(v_dmg&64)==0;
   float seed=h21(id+float(v_slot)*1.37+n.xz*9.);
   vec3 tx=abs(n.x)>.5?vec3(0,0,1):vec3(1,0,0),ray=vec3(dot(v,tx),v.y,max(-dot(v,n),.05));
   // The glass sits deeper than the wall, so the sides of the opening are visible.
@@ -267,12 +271,12 @@ void main(){
   if(win>.5&&dist<110.&&v_mat!=7){vec2 g=f+ray.xy/ray.z*.13/size;reveal=any(lessThan(g,lo))||any(greaterThan(g,hi));if(!reveal)f=g;}
   // Room behind the glass, traced as a box and painted like the real one.
   uint floor_=v_info&3u;vec3 paint=v_info>0u?pow(PAINT[int((v_info>>2)&7u)],vec3(2.2)):vec3(.5,.47,.42);
-  bool warm=power&&u_night>.05&&(fract(seed*7.3)<busy*.75+(v_mat==8?.5:.04)||seed<smoothstep(55.,18.,dist));
+  bool warm=live&&u_night>.05&&(fract(seed*7.3)<busy*.75+(v_mat==8?.5:.04)||seed<smoothstep(55.,18.,dist));
   vec3 room=paint*.5;
   if(win>0.&&dist<220.){
    vec2 p0=f*size;float tb=wide/ray.z,tu=(ray.x>0.?wide-p0.x:p0.x)/max(abs(ray.x),1e-4),tv=(ray.y>0.?2.88-p0.y:p0.y)/max(abs(ray.y),1e-4);
    float t=max(min(tb,min(tu,tv)),0.);vec3 hit=vec3(p0+ray.xy*t,ray.z*t);
-   if(t==tv){if(ray.y>0.){room=vec3(.75);if(max(abs(hit.x-wide*.5),abs(hit.z-wide*.5))<.3)room=power?vec3(3.):vec3(.8);}
+   if(t==tv){if(ray.y>0.){room=vec3(.75);if(max(abs(hit.x-wide*.5),abs(hit.z-wide*.5))<.3)room=live?vec3(3.):vec3(.8);}
     else room=floor_==0u?vec3(.42,.25,.12)*(.8+.3*h21(vec2(floor(hit.x/.16),7.))):floor_==1u?vec3(.6,.5,.35):vec3(.32,.31,.29);}
    else{room=paint;float u=t==tb?hit.x-wide*.5:hit.z-wide*.5,hh=hit.y;uint k=(v_info>>12)&7u;float o=(seed-.5)*1.2;
     if(k==1u&&abs(u-o)<1.&&hh<.85)room=hh<.45?vec3(.12,.07,.04):CLOTH[1+int(seed*5.9)]*CLOTH[1+int(seed*5.9)]*1.3;
@@ -284,7 +288,7 @@ void main(){
   int cloth=int((v_info>>5)&7u);bool drape=cloth>0&&min(f.x-lo.x,hi.x-f.x)*wide<.24;
   if(drape)room=pow(CLOTH[min(cloth,6)],vec3(2.2))*(.7+.45*abs(sin(f.x*wide*45.)));
   bool on=warm;vec3 lamp=mix(vec3(1.,.72,.4),vec3(1.,.86,.66),seed);
-  vec3 glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(power&&u_night<.05?vec3(.32,.27,.2):vec3(0)))+(on?room*lamp*u_night*1.15:vec3(0));
+  glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(live&&u_night<.05?vec3(.32,.27,.2):vec3(0)))+(on?room*lamp*u_night*1.15:vec3(0));
   float fr=.04+.96*pow(1.-max(-dot(v,n),0.),5.);
   vec3 r=reflect(v,n);
   vec3 sky=mix(u_fogCol,u_skyCol*1.3,clamp(r.y*1.4+.1,0.,1.));sky+=u_sunCol*pow(max(dot(r,u_sunDir),0.),90.)*2.;
@@ -292,10 +296,11 @@ void main(){
   if(broken){if(shardEdge(f,lo,hi,seed)>0.)glass=room*.35*u_skyCol;else glass=mix(glass,sky,.35);}
   else glass=mix(glass,sky,clamp(fr*1.5+.08,0.,.85));
   if(pane==1)glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),crack(f,lo,hi,id,seed)*.55);
-  if(pane==3){glass=lit(cover(f,lo,hi,seed),v_p,n,1.);if(on&&seed<=.4)glass+=lamp*.12*u_night;}
+  if(pane==3)glass=lit(cover(f,lo,hi,seed),v_p,n,1.);
   vec2 rim=min(f-lo,hi-f)*size;
   if(!reveal&&dist<150.&&win>.5&&(min(rim.x,rim.y)<.06||pane<2&&abs(f.x-.5)*wide<.035))glass=lit(v_mat==7?vec3(.3,.33,.36):vec3(.72),v_p,n,1.)*.85;
   if(reveal)glass=lit(alb*.62,v_p,n,1.)*.75;
+  }
   vec3 base=lit(alb,v_p,n,1.);
   if(wear>0){float s=ns(q*.9+float(v_slot))*.6+ns(q*2.7)*.4;float w=smoothstep(1.-float(wear)*.24,1.02-float(wear)*.2,s+.25);base*=mix(1.,.28,w);}
   if(emptyPane)glass=vec3(.009,.007,.006)*(.6+ns(q*4.));

@@ -97,15 +97,41 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     if (bx > ax && floors > 0) {
       const [p, q, r, s] = [x0 + ax * sx, z0 + az * sz, x0 + bx * sx, z0 + bz * sz];
-      const w = bx - ax, d = bz - az;
-      m.quad([p, y0, s], [r, y0, s], [r, top, s], [p, top, s], [0, 0, 1], wall, wallMat, [0, 0, w, floors]);
-      m.quad([r, y0, q], [p, y0, q], [p, top, q], [r, top, q], [0, 0, -1], wall, wallMat, [0, 0, w, floors]);
-      m.quad([r, y0, s], [r, y0, q], [r, top, q], [r, top, s], [1, 0, 0], wall, wallMat, [0, 0, d, floors]);
-      m.quad([p, y0, q], [p, y0, s], [p, top, s], [p, top, q], [-1, 0, 0], wall, wallMat, [0, 0, d, floors]);
+      // Windows keep the numbers they have up close, so the same ones are lit from afar.
+      const face = (side: number, from: number, to: number, y: number, end: number, flags: number): void => {
+        const lo = y0 + y * FLOOR, hi = y0 + end * FLOOR, i = x0 + from * sx, j = x0 + to * sx, u = z0 + from * sz, v = z0 + to * sz;
+        m.flags = flags;
+        if (side === 0) m.quad([j, lo, q], [i, lo, q], [i, hi, q], [j, hi, q], [0, 0, -1], wall, wallMat, [to, y, from, end]);
+        else if (side === 1) m.quad([r, lo, v], [r, lo, u], [r, hi, u], [r, hi, v], [1, 0, 0], wall, wallMat, [to, y, from, end]);
+        else if (side === 2) m.quad([i, lo, s], [j, lo, s], [j, hi, s], [i, hi, s], [0, 0, 1], wall, wallMat, [from, y, to, end]);
+        else m.quad([p, lo, u], [p, lo, v], [p, hi, v], [p, hi, u], [-1, 0, 0], wall, wallMat, [from, y, to, end]);
+        m.flags = 0;
+      };
+      const damaged = b.glass.some((v) => v > 0) || b.scars.some((v) => v > 1), rooms = damaged ? Interior.of(b) : null;
+      for (let side = 0; side < 4; side++) {
+        const alongX = side % 2 === 0, from = alongX ? ax : az, to = alongX ? bx : bz, depth = alongX ? nz : nx, back = side === 1 || side === 2;
+        if (!damaged) { face(side, from, to, 0, high, 0); continue; }
+        // The bay that shows on this side; where there is none, an empty dark opening.
+        const state = (k: number, y: number): number => {
+          for (let j = 0; j < depth; j++) {
+            const l = back ? depth - 1 - j : j, x = alongX ? k : l, z = alongX ? l : k, c = z * nx + x;
+            if (has(x, y, z)) return ((b.glass[y * layer + c] >> (side * 2)) & 3) | (rooms?.unlit(c, y) ? 64 : 0);
+          }
+          return 66;
+        };
+        for (let y = 0; y < high; y++) for (let k = from; k < to;) {
+          const v = state(k, y);
+          let e = k + 1;
+          while (e < to && state(e, y) === v) e++;
+          face(side, k, e, y, y + 1, v);
+          k = e;
+        }
+      }
       if (b.style === 0 && solid) m.gable(p, top, q, r, s, 2.1, TILE[h % TILE.length], wall, Mat.Tiles);
       else m.quad([p, top, s], [r, top, s], [r, top, q], [p, top, q], [0, 1, 0], wall, Mat.Roof, [0, 0, r - p, s - q]);
     }
   } else {
+    const torn = b.scars.some((v) => v > 1);
     for (let y = 0; y < floors; y++) {
       const lo = y0 + y * FLOOR, hi = lo + FLOOR;
       for (let side = 0; side < 4; side++) {
@@ -127,7 +153,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
               if (inside?.blank(c, y)) return 64;
               const blown = inside?.blown(c, y, side);
               const clean = !!((b.works?.[y * layer + c] ?? 0) & 7), soot = !clean && (inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1)));
-              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
+              return (blown ? 1 << 24 : 0) | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
             };
             const v = key(k);
             let e = k + 1;
@@ -179,7 +205,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
                 { color: wall, mat: Mat.Fracture, normal: [dx, 0, dz], lamp: null }, { color: rgb(0xcfc8b8), mat: 12, normal: [-dx, 0, -dz], lamp }, { color: rgb(0x766b60), mat: Mat.Concrete, iron: rgb(0x614334), ironMat: Mat.Metal }, (at(x, y, z) >> 3) & 15);
             } else if (v === 32) doorway(m, inside!, wall, y0);
             else if (v >= 0) {
-              m.flags = (v & 15) | ((v >>> 20) & 48); m.info = (v >>> 8) & 65535;
+              m.flags = (v & 15) | ((v >>> 20) & 112); m.info = (v >>> 8) & 65535;
               const mat = v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
               const n: [number, number, number] = [dx, 0, dz];
               const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, y + 1];

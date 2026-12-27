@@ -235,7 +235,7 @@ impl World {
             (SCHOOL, people / 450.0 + 0.5),
             (HOSPITAL, people / 700.0 + 0.4),
             (GOVERNMENT, capital as u8 as f32),
-            (PARK, people / 260.0),
+            (PARK, people / 170.0),
             (FIRE, people / 900.0 + 0.3),
             (POLICE, people / 1100.0 + 0.2),
             (BARRACKS, people / 1000.0 + 0.3),

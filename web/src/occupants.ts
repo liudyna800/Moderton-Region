@@ -42,6 +42,20 @@ export class Occupants {
     for (const y of floors) for (let c = 0; c < i.layer; c++) if (['corridor', 'stairs', 'hall', 'reception'].includes(i.room(c, y)?.kind ?? '')) on(c, y);
   }
 
+  /** Neighbours in one room who have something to tell each other. */
+  chats(clock: number): [number, number, number][] {
+    const i = this.inside, rooms = new Map<string, number[]>(), out: [number, number, number][] = [];
+    if (!i) return out;
+    for (const [id, p] of this.people) {
+      if (p.path.length || p.act === Act.Sleep || p.act === Act.Leave) continue;
+      const key = `${p.spot.floor}:${i.room(p.spot.cell, p.spot.floor)?.id}`;
+      rooms.set(key, [...(rooms.get(key) ?? []), id]);
+    }
+    const turn = Math.floor(clock / 34);
+    for (const ids of rooms.values()) if (ids.length > 1 && hash(ids[0] + turn) % 3) { const a = hash(turn + ids[1]) % ids.length; out.push([ids[a], ids[(a + 1) % ids.length], turn * 34]); }
+    return out;
+  }
+
   /** Whether somebody of the flat is at home and awake to open the door. */
   answers(l: Leaf): boolean {
     const i = this.inside;

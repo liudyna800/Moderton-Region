@@ -7,7 +7,7 @@ import { Renderer } from './renderer';
 import { Sound } from './audio';
 
 /** `describe` subjects. */
-export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories, Services, Vehicle }
+export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories, Services, Vehicle, Talks }
 export enum Shot { Drone, Missile, Interceptor, Shell, Bomb }
 /** Terrain kinds for `paint`; 255 raises or lowers the ground instead. */
 export enum Terrain { Deep, Shallow, Sand, Grass, Forest, Hill, Rock, Snow, Rubble, Scorched, Field }
@@ -215,6 +215,15 @@ export class ModertonEngine {
     }
     return [...shut].map((l) => Interior.bar(l));
   }
+
+  /** Head of a citizen on the screen in CSS pixels, or null when it is out of sight. */
+  screen(x: number, y: number, z: number): [number, number, number] | null {
+    const v = this.camera.vp, w = v[3] * x + v[7] * y + v[11] * z + v[15];
+    if (w <= 0.1) return null;
+    const px = (v[0] * x + v[4] * y + v[8] * z + v[12]) / w, py = (v[1] * x + v[5] * y + v[9] * z + v[13]) / w;
+    return Math.abs(px) > 1 || Math.abs(py) > 1 ? null : [(px * 0.5 + 0.5) * innerWidth, (0.5 - py * 0.5) * innerHeight, w];
+  }
+  get followed_(): number { return this.followId; }
 
   private walk(dt: number): void {
     const f = this.followed!, c = this.camera, k = this.controls, ground = this.renderer.surface;

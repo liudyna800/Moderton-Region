@@ -54,6 +54,7 @@ impl World {
                 State::Army if c.firing => 3,
                 State::Army => 6,
                 State::Possessed => 0,
+                _ if !self.talks.is_empty() && self.talks.contains_key(&h) => 13,
                 _ if c.goal == 0 => 0,
                 _ if c.act == Act::Shelter => 2,
                 _ => 1,
@@ -322,6 +323,15 @@ impl World {
                     self.traffic.vehicles.len(), self.traffic.rules.towed, crate::traffic::MAX_CARS,
                     self.motor_kind(27), self.motor_kind(28), self.motor_kind(29)
                 )
+            }
+            // Conversations: both people, when it started and where it is.
+            10 => {
+                let list: Vec<String> = self.talks.iter().filter(|(&a, v)| a < v.0).filter_map(|(&a, v)| {
+                    let (p, q) = (self.p(a)?, self.p(v.0)?);
+                    let place = if self.map.at(p.x, p.z).is_some_and(|c| self.map.building[c] != 0) { "park" } else if self.cities.get(p.city.wrapping_sub(1) as usize).is_some_and(|c| c.alarm + 1500 > self.tick && c.alarm > 0) { "danger" } else if !(6.0..22.0).contains(&self.hour()) { "night" } else { "" };
+                    Some(format!("[{a},{},{},{:.1},{:.1},{:.1},{:.1},\"{place}\"]", v.0, v.1, p.x, p.z, q.x, q.z))
+                }).take(200).collect();
+                write!(s, "[{}]", list.join(","))
             }
             1 => match self.p(id) {
                 Some(c) => write!(

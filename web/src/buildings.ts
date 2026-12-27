@@ -519,14 +519,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         m.tri([px - 1.2, y0 + 1.5, z1 - 2.2], [px + 1.2, y0 + 1.5, z1 - 2.2], [px, y0 + 2.7, z1 - 5], [0, 0.95, 0.3], rgb(0x3b3f42), Mat.Metal);
       }
       break;
-    case 21: {
-      const c = rgb(0xcbbf9f);
-      m.box(x0, y0, cz - 0.9, x1, y0 + 0.06, cz + 0.9, c, Mat.Concrete);
-      m.box(cx - 0.9, y0, z0, cx + 0.9, y0 + 0.07, z1, c, Mat.Concrete);
-      for (const [dx, dz] of [[-4, 1.6], [4, 1.6], [-4, -1.6], [4, -1.6]]) m.box(cx + dx - 0.9, y0 + 0.35, cz + dz - 0.22, cx + dx + 0.9, y0 + 0.5, cz + dz + 0.22, rgb(0x7a5232), Mat.Wood);
-      m.lathe(cx, y0, cz, [[2.4, 0], [2.4, 0.6], [2.1, 0.6], [2.1, 0.35], [0.3, 0.35], [0.25, 1.5], [0.9, 1.7], [0, 1.75]], 16, WHITE, Mat.Concrete);
-      break;
-    }
+    case 21: park(m, h % 5, h, cx, cz, x0, z0, x1, z1, y0); break;
     case 23: {
       // Landfill: the drive runs in from the gate, heaps grow on both sides of it with every load.
       const along = b.side % 2 === 0, L = (across: number, deep: number): [number, number] => along ? [cx + across, b.side === 2 ? z1 - deep : z0 + deep] : [b.side === 1 ? x1 - deep : x0 + deep, cz + across];
@@ -592,6 +585,49 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
 }
 
 type At = (x: number, y: number, z: number) => number;
+
+/** A square of one of five kinds: fountain, playground, sports ground, pond or flower beds; the middle is always kept for the main thing. */
+function park(m: MeshWriter, type: number, h: number, cx: number, cz: number, x0: number, z0: number, x1: number, z1: number, y: number): void {
+  const WOOD = rgb(0x7a5232), SAND = rgb(0xd8c48e), GREEN = rgb(0x4d8a3f), IRON = rgb(0x34393d), WATER = rgb(0x3f83a8), RED = rgb(0xc2473a), YELLOW = rgb(0xe0b23c), BLUE = rgb(0x3c78b4);
+  const box = (x: number, z: number, w: number, d: number, lo: number, hi: number, c: number, mat = Mat.Concrete): void => m.box(cx + x - w / 2, y + lo, cz + z - d / 2, cx + x + w / 2, y + hi, cz + z + d / 2, c, mat);
+  const post = (x: number, z: number, r: number, lo: number, hi: number, c: number): void => m.lathe(cx + x, y + lo, cz + z, [[r, 0], [r, hi - lo], [0, hi - lo]], 7, c, Mat.Metal);
+  const R = Math.min(x1 - x0, z1 - z0) / 2;
+  // Ring walk with four gates, lawns between them.
+  m.lathe(cx, y, cz, [[5, 0], [5, 0.05], [0, 0.05]], 20, rgb(0xcbbf9f), Mat.Paving);
+  for (const s of [-1, 1]) { box(0, s * (R + 5) / 2, 1.9, R - 5 + 0.6, 0, 0.05, rgb(0xcbbf9f), Mat.Paving); box(s * (R + 5) / 2, 0, R - 5 + 0.6, 1.9, 0, 0.05, rgb(0xcbbf9f), Mat.Paving); }
+  const bench = (x: number, z: number, along: boolean, back: number): void => {
+    const w = along ? 1.8 : 0.45, d = along ? 0.45 : 1.8;
+    box(x, z, w, d, 0.4, 0.47, WOOD, Mat.Wood); box(x + (along ? 0 : back * 0.24), z + (along ? back * 0.24 : 0), along ? 1.8 : 0.06, along ? 0.06 : 1.8, 0.5, 0.9, WOOD, Mat.Wood);
+    for (const k of [-0.75, 0.75]) box(x + (along ? k : 0), z + (along ? 0 : k), along ? 0.07 : 0.4, along ? 0.4 : 0.07, 0, 0.4, IRON, Mat.Metal);
+  };
+  for (const s of [-1, 1]) for (const q of [-1, 1]) {
+    bench(s * 2.6, q * 7, false, s); box(s * 1.7, q * 5.7, 0.4, 0.4, 0, 0.8, IRON, Mat.Metal);
+    post(s * 1.6, q * (R - 1.4), 0.05, 0, 3.4, IRON); m.lathe(cx + s * 1.6, y + 3.35, cz + q * (R - 1.4), [[0.1, 0], [0.24, 0.12], [0.2, 0.4], [0, 0.5]], 8, WHITE, Mat.Glow);
+    // Trees in the corners, a hedge along the edge.
+    const a = hash(h + s * 7 + q * 13), k = 0.85 + rand(a) * 0.35, tx = cx + s * (R - 2.2), tz = cz + q * (R - 2.2);
+    m.lathe(tx, y, tz, [[0.2, 0], [0.13, 2.2 * k]], 6, rgb(0x6b4c33), Mat.Wood);
+    m.lathe(tx, y + 1.7 * k, tz, [[0.5, 0], [1.6 * k, 0.8 * k], [1.7 * k, 1.8 * k], [1 * k, 2.9 * k], [0, 3.4 * k]], 8, [GREEN, rgb(0x5f9a45), rgb(0x3f7a3b)][a % 3], Mat.Concrete);
+    box(s * (R / 2 + 1.2), q * (R - 0.3), R - 3.6, 0.5, 0, 0.75, GREEN, Mat.Concrete);
+  }
+  if (type === 0) m.lathe(cx, y, cz, [[2.5, 0], [2.5, 0.55], [2.2, 0.55], [2.2, 0.35], [0.35, 0.35], [0.28, 1.4], [1.1, 1.65], [0.9, 1.7], [0.2, 1.62], [0.15, 2.2], [0, 2.3]], 18, WHITE, Mat.Concrete);
+  if (type === 0 || type === 3) m.lathe(cx, y, cz, [[type ? 2.9 : 2.2, type ? 0.09 : 0.42], [0, type ? 0.09 : 0.42]], 18, WATER, Mat.Metal);
+  if (type === 3) for (let k = 0; k < 14; k++) { const a = k / 14 * 6.283, s = 0.3 + rand(h + k) * 0.3; box(Math.cos(a) * 3, Math.sin(a) * 3, s, s, 0, 0.14 + s * 0.4, CONCRETE); }
+  if (type === 4) for (let k = 0; k < 5; k++) m.lathe(cx, y + k * 0.16, cz, [[2.8 - k * 0.55, 0], [2.7 - k * 0.55, 0.2], [0, 0.22]], 14, [RED, YELLOW, WHITE, rgb(0xb566a8), RED][k], Mat.Concrete);
+  if (type === 1) {
+    box(0, 0, 4.6, 4.6, 0.04, 0.1, SAND);
+    // Slide tower in the middle, swings and a sandbox on the lawn.
+    for (const s of [-0.6, 0.6]) for (const q of [-0.6, 0.6]) post(s, q, 0.06, 0, 2.6, RED);
+    box(0, 0, 1.3, 1.3, 1.4, 1.5, YELLOW, Mat.Wood); m.lathe(cx, y + 2.6, cz, [[1.05, 0], [0, 0.7]], 4, BLUE, Mat.Metal); beam(m, [cx + 0.6, y + 1.45, cz], [cx + 2.2, y + 0.15, cz], 0.28, YELLOW);
+    for (const s of [-1, 1]) { beam(m, [cx + 5, y, cz + 6.2 + s * 1.6 - 0.5], [cx + 5, y + 2.3, cz + 6.2 + s * 1.6], 0.05, BLUE); beam(m, [cx + 5.9, y, cz + 6.2 + s * 1.6], [cx + 5, y + 2.3, cz + 6.2 + s * 1.6], 0.05, BLUE); post(5, 6.2 + s * 0.6, 0.015, 0.5, 2.3, IRON); box(5, 6.2 + s * 0.6, 0.3, 0.55, 0.45, 0.5, RED, Mat.Wood); }
+    box(5, 6.2, 0.08, 3.4, 2.26, 2.34, BLUE, Mat.Metal); box(-5.6, 6, 2.6, 2.6, 0, 0.28, WOOD, Mat.Wood); box(-5.6, 6, 2.3, 2.3, 0.2, 0.3, SAND);
+  }
+  if (type === 2) {
+    box(-6.2, 0, 5, 13, 0.02, 0.06, rgb(0x3f7f6b)); box(-6.2, 0, 4.6, 0.08, 0.06, 0.07, WHITE);
+    for (const q of [-1, 1]) { post(-6.2, q * 6.3, 0.06, 0, 3, IRON); box(-6.2, q * 6.1, 1.5, 0.06, 2.5, 3.4, WHITE); m.lathe(cx - 6.2, y + 2.65, cz + q * 5.8, [[0.24, 0], [0.24, 0.04]], 10, RED, Mat.Metal); }
+    for (const s of [-0.9, 0.9]) { post(6 + s, 6, 0.05, 0, 2.3, IRON); post(6 + s, -6, 0.05, 0, 1.2, IRON); } box(6, 6, 1.8, 0.06, 2.24, 2.3, IRON, Mat.Metal); box(6, -6, 1.8, 0.06, 1.14, 1.2, IRON, Mat.Metal);
+    m.lathe(cx, y, cz, [[1.1, 0], [1.1, 0.5], [0.7, 0.55], [0.6, 2], [0, 2.1]], 8, CONCRETE, Mat.Concrete);
+  }
+}
 
 function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number, z0: number, sx: number, sz: number, top: number, color: number): void {
   const nx = b.w * 2, nz = b.d * 2, t = 0.22, h = 0.55;

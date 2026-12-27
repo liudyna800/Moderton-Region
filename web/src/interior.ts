@@ -326,6 +326,9 @@ export class Interior {
     return found;
   }
 
+  /** No lamp of its own and none next door: its windows stay dark. */
+  unlit(c: number, y: number): boolean { return this.present(c, y) && this.lighting(c, y).flags === 8; }
+
   // Both rooms must agree about a shared partition.
   wallDamage(c:number,y:number,side:number): 'intact'|'bow'|'tear'|'fall' {
     const n=this.next(c,side), external=!this.planned(n,y);
@@ -1137,7 +1140,7 @@ export class Interior {
         const [cx, cz] = this.centre(cell), [dx, dz] = DIR[side], x = cell % this.nx, z = Math.floor(cell / this.nx);
         const px = cx + dx * (this.sx / 2 - 0.05), pz = cz + dz * (this.sz / 2 - 0.05), k = dx ? z : x;
         const ax = dx ? px : cx - this.sx / 2, bx = dx ? px : cx + this.sx / 2, az = dz ? pz : cz - this.sz / 2, bz = dz ? pz : cz + this.sz / 2;
-        m.flags = state | type << 2;
+        m.flags = state | type << 2 | (this.unlit(cell, y) ? 64 : 0);
         m.quad([ax, lo, az], [bx, lo, bz], [bx, hi, bz], [ax, hi, az], [dx, 0, dz], C.white, In.Pane, [k, y, k + 1, y + 1]);
         m.flags = 0;
       }

@@ -774,6 +774,8 @@ export class Renderer {
     return { dir, col, sky, ground: mix([0.02, 0.022, 0.03], [0.26, 0.24, 0.2], day), fog };
   }
 
+  private shadowVP: Mat4 | null = null;
+  private shadowTurn = false;
   private render3d(cam: Camera, hide: number, target: WebGLFramebuffer | null, width: number, height: number): void {
     const gl = this.gl, profile = PROFILE[this.quality], sun = this.sun();
     this.bind(7, this.territory); this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex);
@@ -787,7 +789,11 @@ export class Renderer {
     const texel = span / SHADOW, fy = this.ground(fx, fz);
     const lx = light[0] * fx + light[4] * fy + light[8] * fz, ly = light[1] * fx + light[5] * fy + light[9] * fz;
     light[12] = -Math.round(lx / texel) * texel; light[13] = -Math.round(ly / texel) * texel; light[14] = -(light[2] * fx + light[6] * fy + light[10] * fz);
-    const shadowVP = mul(ortho(span, span, -600, 600), light);
+    // Shadows are drawn every other frame and looked up with the matrix they were drawn with.
+    const cast = profile.shadows && (!this.shadowVP || (this.shadowTurn = !this.shadowTurn));
+    if (cast || !this.shadowVP) this.shadowVP = mul(ortho(span, span, -600, 600), light);
+    const shadowVP = this.shadowVP;
+    if (!profile.shadows) this.shadowVP = null;
     const near = this.chunks.map((c) => {
       const s = CHUNK * CELL, x0 = c.x * s, z0 = c.z * s;
       if (pixel) return { c, x0, z0, s, dist: cam.art.density >= 1 ? 70 : cam.art.density >= 0.5 ? 200 : profile.detail + 1 };
@@ -822,15 +828,15 @@ export class Renderer {
         }
       }
     };
-    if (profile.shadows) {
+    if (cast) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
       gl.viewport(0, 0, SHADOW, SHADOW);
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.5, 3);
-      const cast = near.filter(({ c, x0, z0, s }) => visible(shadowVP, x0, c.lo, z0, x0 + s, c.hi + 45, z0 + s));
-      build(cast, this.programs.buildingShadow, shadowVP);
-      props(cast, this.programs.propShadow, shadowVP, 420, 0);
+      const casters = near.filter(({ c, x0, z0, s }) => visible(shadowVP, x0, c.lo, z0, x0 + s, c.hi + 45, z0 + s));
+      build(casters, this.programs.buildingShadow, shadowVP);
+      props(casters, this.programs.propShadow, shadowVP, 420, 0);
       this.drawAgents(this.programs.agentShadow, shadowVP, 0, span < 400 ? [0, 1, 2, 3] : [2, 3]);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }

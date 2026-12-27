@@ -117,13 +117,18 @@ fn a_ruin_is_cleared_and_can_be_built_on() {
 
 #[test]
 fn a_damaged_house_is_boarded_in_days_and_rebuilt_in_months() {
-    for (off, power, least, most) in [(26.0, 260.0, 1.0, 40.0), (12.0, 260.0, 1.0, 400.0), (9.0, 620.0, 28.0, 400.0)] {
+    for (off, power, least, most, poor) in [(26.0, 260.0, 1.0, 12.0, false), (12.0, 260.0, 1.0, 36.0, false), (9.0, 620.0, 10.0, 36.0, false), (9.0, 620.0, 14.0, 36.0, true)] {
         let mut w = town();
         let i = flat(&w);
         let h = w.bh(i);
         let (x, z) = w.center_of(i);
         w.explode(x + off, w.buildings[i].y + 5.0, z, 14.0, power);
         for _ in 0..400 { w.step(); }
+        if poor {
+            w.people.iter_mut().for_each(|p| p.money = 0.0);
+            w.cities[0].cash = 0.0;
+        }
+        println!("{:?} {:?} cost {:.0}", w.owner(i), w.decision(i), w.repair_cost(i));
         println!("power {power}: integrity {:.2} plan {:?} {} {} strain {:.2} cash {:.0} left {:.1}", w.buildings[i].integrity(), w.services.plans.get(&h).map(|p| p.days), w.services.plans.get(&h).map_or(0, |p| p.total), w.services.plans.get(&h).map_or(0.0, |p| p.first), w.strain(0), w.cities[0].cash, w.repair_days(i));
         let (mut seen, mut crane, mut visits, mut here, mut standing) = (vec![], 0, 0, false, 0);
         let sum = |w: &World| -> (u32, u32) { let d = w.buildings[i].damage.as_ref(); (d.map_or(0, |d| d.hp.iter().map(|&v| v as u32).sum()), w.scars.get(&(i as u32)).map_or(0, |s| s.iter().filter(|&&v| v > 0).count() as u32)) };

@@ -1113,7 +1113,7 @@ export class Interior {
         if (p.mat === In.Soft && !m.light) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
         else if (!p.item && !m.move && (m.flags & 8) !== 0) {
           // Hide white plaster end caps behind the torn outer skin.
-          const [cx, cz] = m.lamp;
+          const [cx, cz] = this.centre(p.cell);
           const inset = (side: number) => this.breached(p.cell, y, side) ? .09 : -.01;
           const x0 = Math.max(p.x0, cx - this.sx / 2 + inset(3)), x1 = Math.min(p.x1, cx + this.sx / 2 - inset(1));
           const z0 = Math.max(p.z0, cz - this.sz / 2 + inset(0)), z1 = Math.min(p.z1, cz + this.sz / 2 - inset(2));

@@ -159,9 +159,9 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
   m.lamp=prev;
 }
 
-/** A floor whose neighbour has fallen: broken off along the given sides (N, E, S, W), with bent rods and pieces hanging on them. */
-export function brokenSlab(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, sides: boolean[], seed: number, color: number, mat: number, iron: number): void {
-  const n = 7, ring: { x: number; z: number; s: number }[] = [], move = m.move;
+/** Outline of a slab broken off along the given sides (N, E, S, W). */
+function ledge(w: number, d: number, sides: boolean[], seed: number): { x: number; z: number; s: number }[] {
+  const n = 7, ring: { x: number; z: number; s: number }[] = [];
   const bite = (s: number, j: number): number => sides[s] ? .08 + rand(seed + s * 31 + 7) * .5 + rand(seed + s * 31 + j * 3) * .75 : 0;
   for (let s = 0; s < 4; s++) for (let j = 0; j < n; j++) {
     const t = j / n - .5, o = [0, 0, 0, 0];
@@ -169,6 +169,18 @@ export function brokenSlab(m: MeshWriter, cx: number, y: number, cz: number, w: 
     const [x, z] = [[t * w, -d / 2], [w / 2, t * d], [-t * w, d / 2], [-w / 2, -t * d]][s];
     ring.push({ x: x + o[3] - o[1], z: z + o[0] - o[2], s });
   }
+  return ring;
+}
+/** Whether what is left of a broken slab still carries a point, relative to its middle. */
+export function carries(w: number, d: number, sides: boolean[], seed: number, x: number, z: number): boolean {
+  const ring = ledge(w, d, sides, seed);
+  let inside = false;
+  ring.forEach((a, k) => { const b = ring[(k + 1) % ring.length]; if ((a.z > z) !== (b.z > z) && x < a.x + ((b.x - a.x) * (z - a.z)) / (b.z - a.z)) inside = !inside; });
+  return inside;
+}
+/** A floor whose neighbour has fallen, with bent rods and pieces hanging on the broken sides. */
+export function brokenSlab(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, sides: boolean[], seed: number, color: number, mat: number, iron: number): void {
+  const ring = ledge(w, d, sides, seed), move = m.move;
   const top = y + .02, low = y - .16;
   ring.forEach((a, k) => {
     const b = ring[(k + 1) % ring.length], out: P3 = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]][a.s] as P3;
@@ -193,13 +205,14 @@ export function brokenSlab(m: MeshWriter, cx: number, y: number, cz: number, w: 
 }
 
 /** Heap of broken floors and walls that stays where storeys have come down. */
-export function heap(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, storeys: number, seed: number, wall: number, mat: number): void {
+export function heap(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, storeys: number, seed: number, wall: number, mat: number, floor?: (x: number, z: number) => number): void {
   const count = Math.min(18, 6 + storeys * 3), high = Math.min(2.3, .35 + storeys * .3), move = m.move;
   for (let k = 0; k < count; k++) {
     const r = (j: number): number => rand(seed + k * 17 + j), x = r(0) * 2 - 1, z = r(1) * 2 - 1, near = Math.max(0, 1 - (x * x + z * z) * .5);
     const big = k % 3 === 0, a = big ? .7 + r(2) * 1.1 : .15 + r(2) * .4, b = a * (.45 + r(3) * .5), t = big ? .09 + r(4) * .05 : .08 + r(4) * .16;
     const yaw = r(5) * 6.28, tip = (r(6) - .5) * (big ? 1.1 : 2), c = Math.cos(yaw), s = Math.sin(yaw), u = Math.cos(tip), v = Math.sin(tip);
-    m.move = [c, s * v, s * u, cx + x * w * .46, 0, u, -v, y + t + high * near * (.25 + r(7) * .75), -s, c * v, c * u, cz + z * d * .46];
+    const px = cx + x * w * .46, pz = cz + z * d * .46;
+    m.move = [c, s * v, s * u, px, 0, u, -v, (floor ? floor(px, pz) : y) + t + high * near * (.25 + r(7) * .75), -s, c * v, c * u, pz];
     m.box(-a, -t, -b, a, t, b, [0x8c9298, 0x72787d, wall, 0x4a5c86][Math.floor(r(8) * 4)], mat, true);
     if (big) for (const e of [-.5, .1, .6]) m.box(a, -.015, b * e, a + .2 + r(9) * .6, .015, b * e + .03, 0x2c394b, mat, true);
   }

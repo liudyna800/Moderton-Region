@@ -2,7 +2,7 @@ import type { Building } from './buildings';
 import type { MeshWriter } from './mesh';
 import { clamp, hash, rand } from './math';
 import { CELL } from './protocol';
-import { bowedPlate, brokenSlab, deflection, slabOpening, tornPlate, toss, type Box, type Move } from './wreck';
+import { bowedPlate, brokenSlab, carries, deflection, slabOpening, tornPlate, toss, type Box, type Move } from './wreck';
 
 /*
  * Interiors are a pure function of the building: kind, seed and planned modules. Nothing is stored,
@@ -287,6 +287,44 @@ export class Interior {
   }
   private lost(c: number, y: number, side: number): boolean { const n=this.next(c,side); return this.planned(n,y) && !this.present(n,y); }
   private holed(c:number,y:number):boolean { return this.slab(c,y)===2; }
+
+  /** Height of whatever catches a thing dropped at this point: the floor, its sagging middle or a storey below the broken edge. */
+  land(c: number, y: number, x: number, z: number): number {
+    const [cx, cz] = this.centre(c);
+    for (; y > 0; y--) {
+      if (!this.present(c, y) && !this.present(c, y - 1)) continue;
+      const slab = this.slab(c, y), top = this.b.y + y * FLOOR;
+      if (slab === 1) return top - .29 * deflection((x - cx) * 2 / this.sx, (z - cz) * 2 / this.sz);
+      if (slab !== 3 || carries(this.sx, this.sz, this.edges(c, y), hash(this.b.seed + c * 31 + y), x - cx, z - cz)) return top;
+    }
+    return this.b.y;
+  }
+
+  /** The lamp on a ceiling that has not come down. */
+  private fixture(c: number, y: number): boolean {
+    return this.mess(c, y) < 2 && !this.slab(c, y + 1) && (c !== this.stairs || y >= this.top) && (this.present(c, y + 1) || !this.planned(c, y + 1));
+  }
+  /** Electricians hang a bulb on a wire until the ceiling is repaired. */
+  private bulb(c: number, y: number): boolean { return this.present(c, y) && !this.fixture(c, y) && ((this.b.works?.[y * this.layer + c] ?? 0) & 8) !== 0; }
+
+  private lights = new Map<number, { lamp: [number, number]; flags: number }>();
+  /** The lamp a room gets its light from; a dark one is lit through its open sides by the nearest neighbour. */
+  private lighting(c: number, y: number): { lamp: [number, number]; flags: number } {
+    const key = y * this.layer + c, known = this.lights.get(key);
+    if (known) return known;
+    const f = this.outline(y), back = new Set([c]), damaged = this.wrecked(c, y);
+    let from = -1, ring = [c];
+    for (let far = 0; far < 4 && from < 0 && ring.length; far++) {
+      from = ring.find((k) => !this.wrecked(k, y) || this.fixture(k, y) || this.bulb(k, y)) ?? -1;
+      ring = ring.flatMap((k) => [0, 1, 2, 3].filter((s) => {
+        const n = this.next(k, s);
+        return n >= 0 && !back.has(n) && this.present(n, y) && (this.edge(f, k, y, s) !== 1 || ['tear', 'fall'].includes(this.wallDamage(k, y, s))) && !!back.add(n);
+      }).map((s) => this.next(k, s)));
+    }
+    const found = { lamp: this.centre(from < 0 ? c : from) as [number, number], flags: damaged ? (from < 0 ? 8 : 72) : 0 };
+    this.lights.set(key, found);
+    return found;
+  }
 
   // Both rooms must agree about a shared partition.
   wallDamage(c:number,y:number,side:number): 'intact'|'bow'|'tear'|'fall' {
@@ -959,14 +997,14 @@ export class Interior {
     const level = this.mess(c, y), room = this.bounds(c), floor = this.b.y + y * FLOOR + 0.025, seed = hash(this.b.seed + c * 193 + y * 977), kind = f.rooms[f.room[c]].kind;
     const r = (k: number): number => rand(seed + k);
     if (c === this.stairs || this.holed(c, y)) return;
-    m.lamp = this.centre(c); m.flags = 8;
+    ({ lamp: m.lamp, flags: m.flags } = this.lighting(c, y));
     const open = [0, 1, 2, 3].filter((s) => this.breached(c, y, s)), many = [0, 4, 9, 14][level] + open.length * 9;
     for (let k = 0; k < many; k++) {
       if (r(1000 + k) < this.swept(c, y)) continue;
       const big = k < open.length * 9, w = big ? 0.1 + r(k * 9) * 0.32 : 0.05 + r(k * 9) * 0.16, h = big ? w * 0.6 : 0.012;
       let x = room.x0 + r(k * 9 + 1) * (room.x1 - room.x0), z = room.z0 + r(k * 9 + 2) * (room.z1 - room.z0);
       if (big) { const [dx, dz] = DIR[open[k % open.length]], near = r(k * 9 + 3) ** 2 * 1.6; if (dx) x = dx > 0 ? room.x1 - near : room.x0 + near; else z = dz > 0 ? room.z1 - near : room.z0 + near; }
-      m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, floor, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
+      m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, this.land(c, y, x, z) + 0.025, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
       m.box(x - w, 0, z - w * 0.7, x + w, big && this.glazed(y, open[k % open.length]) ? 0.015 : h, z + w * 0.7, big && this.glazed(y, open[k % open.length]) ? rgb(0xa9c4c9) : big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
     }
     if (SUSPENDED.has(kind) && level > 1 && !this.slab(c,y+1)) {
@@ -978,7 +1016,7 @@ export class Interior {
         if (r(k) > stays) {
           if (r(k + 1) < 0.2) { const a = 0.7 + r(k + 2) * 0.6, q = Math.cos(a), s = Math.sin(a); m.move = [1, 0, 0, 0, 0, q, -s, top - top * q + z0 * s, 0, s, q, z0 - top * s - z0 * q]; }
           // Fallen tiles are swept up, but the ceiling stays open until it is repaired.
-          else if (r(k + 1) < 0.65 && r(k + 9) >= this.swept(c, y)) m.move = toss(box, room, floor, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
+          else if (r(k + 1) < 0.65 && r(k + 9) >= this.swept(c, y)) m.move = toss(box, room, this.land(c, y, (x0 + x1) / 2, (z0 + z1) / 2) + 0.025, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
           else continue;
         }
         m.box(x0, top, z0, x1, top + 0.03, z1, C.white, In.Plain, true);
@@ -991,13 +1029,13 @@ export class Interior {
   private fragments(m:MeshWriter,c:number,y:number,seed:number,color:number,count=8):void {
     if (m.light) return;
     while (this.holed(c,y)) y--;
-    const room=this.bounds(c), floor=this.b.y+y*FLOOR+.02;
+    const room=this.bounds(c);
     for(let j=0;j<count;j++){
       if (rand(seed + j * 7 + 20) < this.swept(c, y)) continue;
       const k=seed+j*7, x=room.x0+rand(k)*(room.x1-room.x0), z=room.z0+rand(k+1)*(room.z1-room.z0);
       const a=.12+rand(k+2)*.5, b=a*.62, h=.07+.15*rand(k+3);
       const box={x0:x-a,x1:x+a,y0:0,y1:h,z0:z-b,z1:z+b};
-      m.move=toss(box,room,floor,rand(k+4)*6.28,rand(k+5)*.85,0,0);
+      m.move=toss(box,room,this.land(c,y,x,z)+.02,rand(k+4)*6.28,rand(k+5)*.85,0,0);
       m.box(x-a,0,z-b,x+a,h,z+b,j%3 ? C.concrete : color,In.Plain,true);
       if(j%3===0) m.box(x-a,h,z-.016,x+a,h+.022,z+.016,C.iron,In.Plain,true);
     }
@@ -1005,8 +1043,8 @@ export class Interior {
   }
 
   private tear(m: MeshWriter, t: Tear, y: number): void {
-    const { cell: c, side } = t, [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR, lamp: [number, number] = [cx, cz], core = { color: C.concrete, mat: In.Plain as number, iron: C.iron, ironMat: In.Plain as number };
-    m.flags = 8; m.lamp = lamp;
+    const { cell: c, side } = t, [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR, { lamp, flags } = this.lighting(c, y), core = { color: C.concrete, mat: In.Plain as number, iron: C.iron, ironMat: In.Plain as number };
+    m.flags = flags || 8; m.lamp = lamp;
     if (side < 0) {
       const level=y+(side===-2?1:0), seed=hash(this.b.seed+c*31+level);
       const flat={color:C.concrete,mat:In.Plain as number,lamp};
@@ -1047,18 +1085,25 @@ export class Interior {
     for (let y = Math.max(0, from); y <= Math.min(b.floors - 1, to); y++) {
       const seen = Array.from({ length: layer }, (_, c) => !exposed || this.exposed(c, y));
       if (!seen.includes(true)) continue;
-      const f = this.floor(y), moves = this.scatter(f, y);
+      const f = this.floor(y), moves = this.scatter(f, y), items = new Map<number, [number, number, number, number]>(), falls = new Map<number, number>();
+      for (const p of f.pieces) if (p.item && this.slab(p.cell, y)) {
+        const q = items.get(p.item);
+        items.set(p.item, q ? [Math.min(q[0], p.x0), Math.max(q[1], p.x1), Math.min(q[2], p.z0), Math.max(q[3], p.z1)] : [p.x0, p.x1, p.z0, p.z1]);
+      }
       for (const p of f.pieces) {
         if (!seen[p.cell] || m.light && Math.max(p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0) < 0.6) continue;
-        m.lamp = this.centre(p.cell);
-        m.flags = this.wrecked(p.cell, y) ? 8 : 0;
+        ({ lamp: m.lamp, flags: m.flags } = this.lighting(p.cell, y));
         if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
         if (m.move === GONE) continue;
-        if(p.item && this.slab(p.cell,y)){
-          let lower=y;
-          while (this.holed(p.cell,lower)) lower--;
-          const shift=(lower-y)*FLOOR-(this.slab(p.cell,lower)===1 ? .17 : 0);
+        const box = p.item ? items.get(p.item) : undefined;
+        if (box) {
+          let shift = falls.get(p.item);
+          if (shift === undefined) {
+            const x = (box[0] + box[1]) / 2, z = (box[2] + box[3]) / 2, t = m.move, low = b.y + y * FLOOR + 1;
+            shift = this.land(p.cell, y, t ? t[0] * x + t[1] * low + t[2] * z + t[3] : x, t ? t[8] * x + t[9] * low + t[10] * z + t[11] : z) - b.y - y * FLOOR;
+            falls.set(p.item, shift);
+          }
           m.move=m.move ? [...m.move] : [1,0,0,0,0,1,0,0,0,0,1,0];
           m.move[7]+=shift;
         }
@@ -1074,6 +1119,14 @@ export class Interior {
       }
       m.move = null; m.flags = 0;
       if (!m.light) for (let c = 0; c < layer; c++) if (seen[c] && this.wrecked(c, y)) this.litter(m, f, c, y);
+      if (!m.light) for (let c = 0; c < layer; c++) if (seen[c] && this.bulb(c, y)) {
+        const [x, z] = this.centre(c), h = b.y + y * FLOOR;
+        ({ lamp: m.lamp, flags: m.flags } = this.lighting(c, y));
+        m.box(x - 0.008, h + 2.34, z - 0.008, x + 0.008, h + 2.96, z + 0.008, C.dark, In.Plain);
+        m.box(x - 0.03, h + 2.26, z - 0.03, x + 0.03, h + 2.35, z + 0.03, C.dark, In.Plain);
+        m.soft(x - 0.055, h + 2.12, z - 0.055, x + 0.055, h + 2.26, z + 0.055, C.lamp, In.Lamp);
+      }
+      m.flags = 0;
       for (const t of f.tears) if (seen[t.cell]) this.tear(m, t, y);
       m.lamp = null;
       const lo = b.y + y * FLOOR, hi = lo + FLOOR;

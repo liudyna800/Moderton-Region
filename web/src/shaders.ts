@@ -239,7 +239,7 @@ void main(){
   vec3 l=mix(u_groundCol,u_skyCol,.55)*(.42+.12*n.x+.08*n.z);
   float day=1.-u_night;
   if((v_dmg&8)!=0)l+=(u_skyCol*.55+u_sunCol*.16)*(.7+.3*n.y);
-  else if(power)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
+  if(power&&(v_dmg&72)!=8)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
   for(int k=0;k<6;k++){vec3 w=u_flash[k].xyz-v_p;float r=u_flash[k].w;if(r>0.)l+=vec3(1.,.55,.22)*r*r*.5/(dot(w,w)+r*2.);}
   vec3 c=alb*l;if(power&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(power&&v_mat==17)c=alb*1.7;
   if((v_dmg&48)!=0){

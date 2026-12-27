@@ -197,35 +197,46 @@ impl Map {
     }
 
     /// Way on foot where no street leads: around buildings, through water only when there is no other choice.
-    pub fn detour(&self, from: usize, to: usize) -> Option<Vec<u32>> {
+    pub fn detour(&self, from: usize, to: usize, street: u32, lawn: u32) -> Option<Vec<u32>> {
         let (tx, tz) = self.xz(to);
         let guess = |i: usize| {
             let (x, z) = self.xz(i);
-            ((x - tx).abs() + (z - tz).abs()) as u32
+            ((x - tx).abs() + (z - tz).abs()) as u32 * street.min(lawn)
         };
-        let mut best = vec![(u32::MAX, 0u32); self.kind.len()];
-        best[from] = (0, from as u32);
+        // Short ways are looked for close by, so that thousands of walkers stay cheap.
+        let (fx, fz) = self.xz(from);
+        let room = if (fx - tx).abs() + (fz - tz).abs() < 30 { 10 } else { self.n as i32 };
+        let (x0, z0) = ((fx.min(tx) - room).max(0), (fz.min(tz) - room).max(0));
+        let (x1, z1) = ((fx.max(tx) + room).min(self.n as i32 - 1), (fz.max(tz) + room).min(self.n as i32 - 1));
+        let width = x1 - x0 + 1;
+        let slot = |i: usize| {
+            let (x, z) = self.xz(i);
+            (x >= x0 && x <= x1 && z >= z0 && z <= z1).then(|| ((z - z0) * width + x - x0) as usize)
+        };
+        let mut best = vec![(u32::MAX, 0u32); (width * (z1 - z0 + 1)) as usize];
+        best[slot(from)?] = (0, from as u32);
         let mut open = std::collections::BinaryHeap::from([std::cmp::Reverse((guess(from), 0u32, from))]);
         while let Some(std::cmp::Reverse((_, cost, i))) = open.pop() {
             if i == to {
                 let (mut path, mut at) = (vec![to as u32], to);
                 while at != from {
-                    at = best[at].1 as usize;
+                    at = best[slot(at)?].1 as usize;
                     path.push(at as u32);
                 }
                 path.reverse();
                 return Some(path);
             }
-            if cost > best[i].0 {
+            if cost > best[slot(i)?].0 {
                 continue;
             }
             for next in (0..4).filter_map(|d| self.step(i, d)) {
+                let Some(k) = slot(next) else { continue };
                 if self.building[next] != 0 && next != to {
                     continue;
                 }
-                let total = cost + if self.road[next] { 1 } else if self.is_water(next) { 12 } else { 2 };
-                if total < best[next].0 {
-                    best[next] = (total, i as u32);
+                let total = cost + if self.road[next] { street } else if self.is_water(next) { 12 * lawn } else if self.kind[next] == terrain::RUBBLE { 6 * lawn } else { lawn };
+                if total < best[k].0 {
+                    best[k] = (total, i as u32);
                     open.push(std::cmp::Reverse((total + guess(next), total, next)));
                 }
             }

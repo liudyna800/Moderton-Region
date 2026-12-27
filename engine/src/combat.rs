@@ -323,11 +323,8 @@ impl World {
             let i = self.movers[m] as usize;
             let c = &self.people[i];
             if c.alive && c.state == State::Moving && c.city == k as u16 + 1 && c.act != Act::Shelter {
-                let home = c.home;
                 self.people[i].goal = 0;
-                if home != 0 {
-                    self.go(i, home, Act::Shelter);
-                }
+                self.take_cover(i, None);
             }
         }
     }

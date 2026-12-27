@@ -2,7 +2,7 @@ import { Interior, type Spot, type Use } from './interior';
 import type { Building } from './buildings';
 import { hash } from './math';
 
-const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair }
+const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Leave }
 const WANTS: Record<number, Use[]> = {
   [Act.Home]: ['sit', 'eat', 'work'], [Act.Sleep]: ['sleep', 'sit'], [Act.Work]: ['work', 'stand'], [Act.Eat]: ['eat', 'sit'], [Act.Shop]: ['browse', 'eat', 'stand'],
   [Act.Leisure]: ['eat', 'sit', 'browse'], [Act.Study]: ['study', 'sit'], [Act.Heal]: ['sleep', 'sit'], [Act.Shelter]: ['stand', 'sit'], [Act.Repair]: ['stand', 'work'],
@@ -34,7 +34,13 @@ export class Occupants {
     if (changed && !moved) {
       // The building was hit or repaired: same rooms, but some places are gone.
       this.taken.clear();
-      for (const [id, p] of this.people) { p.spot = this.choose(id, p.act, 0) ?? p.spot; p.path = []; p.x = p.spot.x; p.y = p.spot.y; p.z = p.spot.z; }
+      const left = new Set(inside.spots());
+      for (const [id, p] of this.people) {
+        const old = p.spot, same = [...left].find((s) => s.cell === old.cell && s.floor === old.floor && s.use === old.use);
+        if (same) { p.spot = same; this.taken.set(same, id); continue; }
+        const spot = this.choose(id, p.act, 0);
+        if (spot) this.send(p, spot);
+      }
     }
     this.stamp++;
     for (let k = 0; k < list.length; k += 3) {
@@ -50,14 +56,27 @@ export class Occupants {
           p.path = [...inside.route({ cell: inside.entry, floor: 0 }, spot), [spot.x, spot.y, spot.z]];
         }
         this.people.set(id, p);
-      } else if (p.act !== act || (clock > p.next && act !== Act.Sleep && act !== Act.Heal && !p.path.length)) {
-        const spot = this.choose(id, act, Math.floor(clock));
+      } else if (p.act !== act || (clock > p.next && act !== Act.Sleep && act !== Act.Heal && act !== Act.Leave && !p.path.length)) {
         p.act = act; p.next = clock + 20 + (hash(id + Math.floor(clock)) % 70);
-        if (spot && spot !== p.spot) { p.path = [...inside.route(p.spot, spot), [spot.x, spot.y, spot.z]]; p.spot = spot; }
+        if (act === Act.Leave) {
+          const [x, z] = inside.front(), out = { cell: inside.entry, floor: 0 }, way = inside.route(p.spot, out);
+          if (way.length || p.spot.cell === out.cell && p.spot.floor === 0) p.path = [...way, [x, b.y, z]];
+        } else {
+          const spot = this.choose(id, act, Math.floor(clock));
+          if (spot && spot !== p.spot) this.send(p, spot);
+        }
       }
       p.info = info; p.seen = this.stamp;
     }
     for (const [id, p] of this.people) if (p.seen !== this.stamp) { this.people.delete(id); if (this.taken.get(p.spot) === id) this.taken.delete(p.spot); }
+  }
+
+  /** Walks somebody to another place, never through walls or ceilings. */
+  private send(p: Person, to: Spot): void {
+    const way = this.inside!.route(p.spot, to);
+    if (!way.length && (p.spot.cell !== to.cell || p.spot.floor !== to.floor)) return;
+    p.path = [...way, [to.x, to.y, to.z]];
+    p.spot = to;
   }
 
   private choose(id: number, act: number, salt: number): Spot | null {
@@ -74,7 +93,7 @@ export class Occupants {
   update(dt: number): void {
     this.count = 0;
     for (const [id, p] of this.people) {
-      let left = dt * 1.35;
+      let left = dt * (p.act === Act.Leave ? 2.4 : p.act === Act.Shelter ? 2 : 1.35);
       while (left > 0 && p.path.length) {
         const [x, y, z] = p.path[0], d = Math.hypot(x - p.x, y - p.y, z - p.z);
         if (Math.hypot(x - p.x, z - p.z) > 0.01) p.heading = Math.atan2(x - p.x, z - p.z);

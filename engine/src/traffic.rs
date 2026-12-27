@@ -407,7 +407,7 @@ impl World {
             },
             None => {
                 let at = self.map.at(self.people[i].x, self.people[i].z);
-                let path = at.and_then(|a| self.map.detour(a, road)).unwrap_or_default();
+                let path = at.and_then(|a| self.map.detour(a, road, 1, 2)).unwrap_or_default();
                 (0..path.len()).map(|i| self.corner(&path, i, 4.3)).collect()
             }
         };

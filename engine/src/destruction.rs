@@ -136,20 +136,51 @@ impl World {
             }
             let dy = y - self.map.ground(c.x, c.z) - 1.0;
             let d = ((c.x - x).powi(2) + (c.z - z).powi(2) + dy * dy).sqrt();
-            if d < radius * 1.5 {
+            if d < radius * 3.0 {
+                let at = (c.x, c.z);
                 let armour = if c.ride == Ride::Tank { 0.2 } else { 1.0 };
-                self.people[i].health -= (1.0 - d / (radius * 1.5)) * power / 160.0 * armour;
+                let shield = if y - self.map.ground(x, z) < 12.0 && self.walled((x, z), at) { 0.25 } else { 1.0 };
+                let force = (power / 160.0).clamp(0.2, 1.6);
+                // The fireball kills, the pressure wave only throws people down.
+                let fire = if d < radius * 0.4 { 0.7 + 1.2 * (1.0 - d / (radius * 0.4)) } else { 0.0 };
+                let wave = 0.4 * (1.0 - d / radius).max(0.0);
+                let mut harm = (fire + wave) * force * shield;
+                // Fragments fly far and miss more often than not.
+                let mut hit = force * 1.3 * (1.0 - d / (radius * 3.0)).powi(2) * shield;
+                for _ in 0..3 {
+                    if !self.rng.chance(hit.min(0.95)) {
+                        break;
+                    }
+                    harm += self.rng.range(0.12, 0.55);
+                    hit *= 0.45;
+                }
+                self.people[i].health -= harm * armour;
                 if self.people[i].health <= 0.0 {
                     self.kill(i);
                 } else {
                     self.collapse_person(i);
                 }
             }
+            let c = &self.people[i];
+            if c.alive && c.state == State::Moving && c.ride == Ride::Foot && d < (radius * 6.0).clamp(60.0, 260.0) {
+                self.take_cover(i, Some((x, z)));
+            }
         }
         let height = y - self.map.ground(x, z);
         if height < radius * 0.5 && radius > 5.0 {
             self.crater(x, z, radius);
         }
+    }
+
+    /// Whether a house stands between two points of the street.
+    fn walled(&self, a: (f32, f32), b: (f32, f32)) -> bool {
+        let n = ((a.0 - b.0).hypot(a.1 - b.1) / 3.0).ceil().max(1.0) as i32;
+        (1..n).any(|k| {
+            let t = k as f32 / n as f32;
+            self.map.at(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t).is_some_and(|c| {
+                self.map.building[c].checked_sub(1).is_some_and(|b| self.buildings[b as usize].floors > 0)
+            })
+        })
     }
 
     fn crater(&mut self, x: f32, z: f32, radius: f32) {

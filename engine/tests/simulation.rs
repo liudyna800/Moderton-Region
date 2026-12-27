@@ -457,7 +457,7 @@ fn an_unfinished_plant_gives_no_power_and_people_walk_around_houses() {
     assert!((w.cities[0].stats.supply - before).abs() < before * 0.2);
     w.buildings.pop();
     let homes: Vec<usize> = w.buildings.iter().filter(|b| b.alive).map(|b| b.access as usize).collect();
-    let path = w.map.detour(homes[0], homes[homes.len() / 2]).unwrap();
+    let path = w.map.detour(homes[0], homes[homes.len() / 2], 1, 2).unwrap();
     assert!(path.iter().all(|&c| w.map.building[c as usize] == 0));
 }
 
@@ -478,8 +478,42 @@ fn walkers_never_cross_a_strange_house() {
             let Some(goal) = w.b(p.goal) else { continue };
             let Some(house) = w.map.at(p.x, p.z).and_then(|c| w.map.building[c].checked_sub(1)) else { continue };
             let house = &w.buildings[house as usize];
-            // Drivers cross the parking lot to their own car.
-            assert!(w.def(house).style == 29 || (house.x, house.z) == (goal.x, goal.z));
+            // Drivers cross the parking lot to their own car, others step out of their own door.
+            assert!(house.floors == 0 || p.leg == 0 || (house.x, house.z) == (goal.x, goal.z));
+        }
+    }
+}
+
+#[test]
+fn residents_use_doors_and_survive_near_misses() {
+    let mut w = World::new(256, 7);
+    w.populate(1, 1, 1500);
+    (w.cfg.auto_war, w.cfg.auto_growth) = (false, false);
+    run(&mut w, 1500);
+    let mut old: Vec<(f32, f32, u16, State)> = vec![];
+    for _ in 0..1500 {
+        w.step();
+        for (p, o) in w.people.iter().zip(&old) {
+            if p.alive && p.gen == o.2 && p.ride == Ride::Foot && p.state != State::Transit && o.3 != State::Transit {
+                assert!((p.x - o.0).hypot(p.z - o.1) < 6.0, "{:?} -> {:?}", o.3, p.state);
+            }
+        }
+        old = w.people.iter().map(|p| (p.x, p.z, p.gen, p.state)).collect();
+    }
+    let hit = w.movers.iter().map(|&i| i as usize).find(|&i| w.people[i].state == State::Moving && w.people[i].ride == Ride::Foot).unwrap();
+    let (x, z) = (w.people[hit].x, w.people[hit].z);
+    let (mut close, mut dead) = (0, 0);
+    let near: Vec<usize> = w.movers.iter().map(|&i| i as usize).filter(|&i| (w.people[i].x - x).hypot(w.people[i].z - z) < 40.0).collect();
+    w.explode(x + 12.0, 1.0, z, 14.0, 160.0);
+    for i in near {
+        close += 1;
+        dead += (!w.people[i].alive || w.people[i].state == State::Corpse) as u32;
+    }
+    assert!(close > 0 && dead < close, "{dead} of {close}");
+    for &i in &w.movers {
+        let p = &w.people[i as usize];
+        if p.act == Act::Shelter && p.state == State::Moving {
+            assert!(w.b(p.goal).is_some_and(|b| (b.door.0 - x - 12.0).hypot(b.door.1 - z) >= 30.0));
         }
     }
 }

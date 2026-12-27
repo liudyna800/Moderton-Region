@@ -12,6 +12,8 @@ export class MeshWriter {
   count = 0;
   /** Without loose bits and reinforcement, for what is far away. */
   light = false;
+  /** Loose things smaller than this are left out, and cushions lose their round edges. */
+  small = 0;
   slot = 0;
   flags = 0;
   /** What is behind a window: floor, paint, curtains, width of the wall and furniture, 16 bits. */

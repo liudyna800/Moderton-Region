@@ -14,7 +14,8 @@ const num = (v: number): string => Math.round(v).toLocaleString('ru');
 const percent = (v: number): string => `${Math.round(v * 100)}%`;
 const safe = (s: string): string => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
-const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов'];
+const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов', 'Автозавод', 'Автосалон', 'Парковка'];
+let motorKinds = [27, 28, 29];
 const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит' };
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
 
@@ -61,7 +62,7 @@ const TOOLS: Record<string, Tool> = {
     if (frontier && !c) return say('Сначала высади жителей через «Стройка → Люди»');
     const owner = (await engine.describe(Subject.Cell,h.cell))?.city;
     const id = owner >= 0 ? owner : c?.id ?? -1;
-    if (!await engine.build(kind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
+    if (!await engine.build(kind >= 27 ? motorKinds[kind - 27] : kind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
     else if (id>=0) say('Стройплощадка готова. Жители достроят здание.');
   } },
   road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {
@@ -156,8 +157,8 @@ async function citizen(id: number): Promise<void> {
   const p = await engine.describe(Subject.Citizen, id);
   if (!p) return say('Этого жителя больше нет');
   const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
-  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Детей', `${p.children}`]],
-    [{ label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }]);
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
+    [{ label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
 }
 async function house(id: number): Promise<void> {
   const b = await engine.describe(Subject.Building, id);
@@ -176,7 +177,30 @@ async function house(id: number): Promise<void> {
   if(b.wiring) rows.unshift(['Проводка','Нужен ремонт']);
   if (b.progress < 1) rows.unshift(['Построено', percent(b.progress)]);
   if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);
-  card(BUILDINGS[b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
+  if (b.style === 29) rows.unshift(['Занято и забронировано', `${b.parking} из 14`]);
+  if (b.style === 27 || b.style === 28) rows.unshift(['Машин в наличии', num(b.cars)]);
+  card(BUILDINGS[b.style >= 27 ? b.style : b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
+}
+async function vehicle(id: number): Promise<void> {
+  const v = await engine.describe(Subject.Vehicle, id);
+  if (!v) return;
+  const owner = v.ownerKind === 'citizen' ? await engine.describe(Subject.Citizen, v.owner)
+    : v.ownerKind === 'city' ? await engine.describe(Subject.City, v.owner)
+    : await engine.describe(Subject.Building, v.owner);
+  const [driver, goal, riders] = await Promise.all([
+    v.driver ? engine.describe(Subject.Citizen, v.driver) : null,
+    v.goal ? engine.describe(Subject.Building, v.goal) : null,
+    Promise.all(v.passengers.map((h: number) => engine.describe(Subject.Citizen, h))),
+  ]);
+  const rows: Row[] = [['Владелец', owner?.name ?? BUILDINGS[owner?.style] ?? 'Муниципалитет'],
+    ['Состояние', v.parked ? 'на стоянке' : v.stalled ? 'остановилась вне парковки' : 'в пути'],
+    ['Пассажиры', riders.map((p) => p?.name).filter(Boolean).join(', ') || 'нет']];
+  if (driver) rows.push(['Водитель', driver.name]);
+  if (goal) rows.push(['Куда едет', BUILDINGS[goal.style] ?? BUILDINGS[goal.kind] ?? 'Здание']);
+  card(`Машина №${id}`, rows, [
+    { label: 'Показать на карте', run: () => look(v.x, v.z) },
+    ...(v.driver ? [{ label: 'Глазами водителя', run: () => person(v.driver, false) }] : []),
+  ]);
 }
 async function town(id: number): Promise<void> {
   const c = await engine.describe(Subject.City, id);
@@ -246,6 +270,7 @@ async function ready(): Promise<void> {
   $('#note').hidden = true; $('#menu').hidden = true;
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
   frontier = w.frontier;
+  motorKinds = w.motorKinds;
   setup(false);
   $('#save').hidden=false;
   engine.setMode(frontier ? 'pixel' : 'iso');
@@ -266,7 +291,12 @@ async function open(): Promise<void> {
   if (!data) return say('Сохранённого мира нет');
   engine.onError('Загружаю мир…');
   if (!engine.status.tick) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
-  if (await engine.load(data)) await ready(); else say('Сохранение сделано в другой версии игры и не подходит');
+  if (!await engine.load(data)) return say('Сохранение сделано в другой версии игры и не подходит');
+  await ready();
+  if (data[4] === 15 || data[4] === 16) {
+    const world = await engine.describe(Subject.World);
+    if (world.towed > 0) say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);
+  }
 }
 const speed = (v: number): void => { engine.speed = v; for (const b of all('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === v)); };
 
@@ -289,6 +319,8 @@ engine.controls.onTap = async (u, v) => {
   if (engine.controlling) return;
   const unit=trips().find(t=>Math.hypot(t.x-h.x,t.z-h.z)<4);
   if(unit) return followTrip(unit.id);
+  const car = engine.renderer.vehicleAt(h.x, h.z);
+  if (car) return vehicle(car);
   if (engine.renderer.politics) {
     const cell = await engine.describe(Subject.Cell, h.cell);
     if (cell?.city >= 0) return town(cell.city);
@@ -363,7 +395,7 @@ for (const e of ['gesturestart', 'dblclick']) document.addEventListener(e, (x) =
 setInterval(() => {
   const s = engine.status, m = Math.floor((s.hour % 1) * 60);
   $('#fleetCount').textContent=String(trips().length);
-  if (s.tick) $('#stat').textContent = `День ${s.day}, ${String(Math.floor(s.hour)).padStart(2, '0')}:${String(m).padStart(2, '0')} · жителей ${num(s.people)} · ${Math.round(s.fps)} FPS`;
+  if (s.tick) $('#stat').textContent = `День ${s.day}, ${String(Math.floor(s.hour)).padStart(2, '0')}:${String(m).padStart(2, '0')} · жителей ${num(s.people)} · машин ${num(s.vehicles)} · ${Math.round(s.fps)} FPS`;
 }, 400);
 
 engine.renderer.quality = (params.get('quality') as Quality) ?? (phone ? 'medium' : 'high');

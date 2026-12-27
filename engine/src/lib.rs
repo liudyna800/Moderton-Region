@@ -14,5 +14,6 @@ pub mod power;
 pub mod rng;
 pub mod services;
 pub mod roads;
+pub mod traffic;
 pub mod types;
 pub mod world;

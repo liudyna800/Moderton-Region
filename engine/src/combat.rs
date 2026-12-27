@@ -90,6 +90,7 @@ impl World {
                     if tank {
                         self.cities[k].stock[ARMS] -= 4.0;
                     }
+                    self.cancel_drive(i);
                     self.leave(i);
                     let c = &mut self.people[i];
                     c.state = State::Army;

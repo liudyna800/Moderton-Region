@@ -7,7 +7,7 @@ import { Renderer } from './renderer';
 import { Sound } from './audio';
 
 /** `describe` subjects. */
-export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories, Services }
+export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories, Services, Vehicle }
 export enum Shot { Drone, Missile, Interceptor, Shell, Bomb }
 /** Terrain kinds for `paint`; 255 raises or lowers the ground instead. */
 export enum Terrain { Deep, Shallow, Sand, Grass, Forest, Hill, Rock, Snow, Rubble, Scorched, Field }
@@ -20,7 +20,7 @@ export interface Followed {
 }
 export interface Status {
   tick: number; day: number; hour: number; people: number; outdoors: number; births: number; deaths: number;
-  fps: number; draws: number; triangles: number; simMs: number; ticksPerSecond: number;
+  vehicles: number; fps: number; draws: number; triangles: number; simMs: number; ticksPerSecond: number;
 }
 export interface Hit { x: number; y: number; z: number; cell: number }
 
@@ -34,7 +34,7 @@ export class ModertonEngine {
   readonly controls: Controls;
   onEvent: (e: GameEvent) => void = () => {};
   onError: (message: string) => void = (m) => console.error(m);
-  status: Status = { tick: 0, day: 0, hour: 0, people: 0, outdoors: 0, births: 0, deaths: 0, fps: 0, draws: 0, triangles: 0, simMs: 0, ticksPerSecond: 0 };
+  status: Status = { tick: 0, day: 0, hour: 0, people: 0, outdoors: 0, births: 0, deaths: 0, vehicles: 0, fps: 0, draws: 0, triangles: 0, simMs: 0, ticksPerSecond: 0 };
   followed: Followed | null = null;
 
   private worker: Worker | null = null;
@@ -282,7 +282,7 @@ export class ModertonEngine {
     r.occupants.sync(r.buildings.get(f.words[25] - 1), f.words.subarray(at, f.length), performance.now() / 1000);
     for (const e of r.readEvents(f)) { r.effect(e); this.sound.event(e, this.camera); this.onEvent(e); }
     const s = this.status, u = f.words, v = new Float32Array(u.buffer, 0, HEADER);
-    s.tick = u[0]; s.day = u[1]; s.hour = v[2]; s.people = u[3]; s.outdoors = u[11]; s.births = u[13]; s.deaths = u[14];
+    s.tick = u[0]; s.day = u[1]; s.hour = v[2]; s.people = u[3]; s.outdoors = u[11]; s.births = u[13]; s.deaths = u[14]; s.vehicles = u[27];
     s.simMs = lerp(s.simMs, f.cost, 0.1);
     s.ticksPerSecond = lerp(s.ticksPerSecond, (f.ticks * 1000) / FRAME_MS, 0.1);
   }
@@ -316,7 +316,7 @@ export class ModertonEngine {
     if (this.speedValue) this.renderer.occupants.update(dt);
     if (this.camera.mode === 'person') this.personCamera(dt);
     this.view(now);
-    this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? this.followId : 0);
+    this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? (this.current?.words[28] || this.followId) : 0);
     const s = this.status, h = this.renderer.hud;
     s.fps = h.fps; s.draws = h.draws; s.triangles = h.triangles;
   };

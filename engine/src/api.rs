@@ -129,7 +129,16 @@ impl World {
         match u(0) {
             1 => self.populate(u(1).min(60), u(2).min(50), u(3).min(20_000)) as f64,
             2 => self.add_country().map_or(-1.0, |c| c as f64),
-            3 => self.found_city(u(1) as u16, i(2), i(3), u(4).min(20_000)).map_or(-1.0, |c| c as f64 - 1.0),
+            3 => {
+                let first = self.people.len();
+                let people = u(4).min(20_000);
+                let Some(city) = self.found_city(u(1) as u16, i(2), i(3), people) else { return -1.0 };
+                if !self.frontier {
+                    self.seed_parking(city as usize - 1, people);
+                    self.import_cars(first);
+                }
+                city as f64 - 1.0
+            }
             4 => {
                 self.brush(f(1), f(2), f(3), u(4) as u8, f(5));
                 1.0

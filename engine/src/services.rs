@@ -77,6 +77,8 @@ const LEAVE: u8 = 22;
 const OUTSIDE: u16 = u16::MAX;
 /// Everything a crew of builders gets done in a shift is spread over this many ticks.
 const SHIFT: u32 = 3000;
+/// Ticks in a jam before a vehicle may crawl past the others.
+const SQUEEZE: u16 = 200;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Waste {
@@ -752,6 +754,7 @@ impl World {
         if !c.alive || c.health >= 0.45 || c.state != State::Moving || !self.served(c.city, &[HOSPITAL]) {
             return;
         }
+        self.cancel_drive(i);
         self.release_lane(i);
         let wake = self.tick + 4000;
         let c = &mut self.people[i];
@@ -853,9 +856,13 @@ impl World {
                 }
             }
         }
+        // One vehicle takes everybody who lies in the same place.
+        let mut places: BTreeSet<(Duty, u32)> = self.services.fleet.iter().filter(|t| matches!(t.duty, Morgue | Funeral)).map(|t| (t.duty, t.road)).collect();
         for (&h, b) in &self.services.bodies {
             let duty = if b.violent && bases.contains_key(&(b.city, HOSPITAL)) { Morgue } else { Funeral };
-            calls.push((duty, b.city, h, b.road, b.at));
+            if places.insert((duty, b.road)) {
+                calls.push((duty, b.city, h, b.road, b.at));
+            }
         }
         let mut staff: BTreeMap<Handle, Vec<Handle>> = BTreeMap::new();
         for (i, c) in self.people.iter().enumerate() {
@@ -884,8 +891,10 @@ impl World {
         }
         calls.sort_by_key(|c| c.0);
         let mut running: BTreeMap<(Duty, Handle), usize> = BTreeMap::new();
+        let mut streets: BTreeMap<(Duty, u16), usize> = BTreeMap::new();
         for t in &self.services.fleet {
             *running.entry((t.duty, t.target)).or_default() += 1;
+            *streets.entry((t.duty, self.b(t.base).map_or(0, |b| b.city))).or_default() += 1;
         }
         let mut sent = 0;
         // One vehicle at a time through every gate.
@@ -934,6 +943,19 @@ impl World {
                 })
             });
             let Some(base) = base else { continue };
+            // More vehicles than this only jam the streets.
+            let limit = match duty {
+                Fire | Haul | Repair => 5,
+                Medic | Supply => 4,
+                Loader => 3,
+                Funeral => 1,
+                _ => 2,
+            } * kinds.iter().filter_map(|&k| bases.get(&(city, k))).map(Vec::len).max().unwrap_or(1);
+            let out = streets.entry((duty, city)).or_default();
+            if *out >= limit {
+                continue;
+            }
+            *out += 1;
             *now += 1;
             gates.insert(base);
             let team = staff.get_mut(&base).expect("staffed");
@@ -1185,6 +1207,8 @@ impl World {
         // What lies ahead: bends, the end of the way and other vehicles.
         let near: Vec<Car> = self.services.cars.iter().filter(|c| c.id != t.id && (c.x - t.x).abs() < reach + 8.0 && (c.z - t.z).abs() < reach + 8.0).copied().collect();
         let tight = t.wait > 60;
+        // Locked in from all sides: crawls past instead of standing for hours.
+        let squeeze = t.wait >= SQUEEZE;
         let mut top = most;
         let (mut at, mut s, mut last) = ((t.x, t.z), 0.0f32, None::<f32>);
         let mut free = f32::MAX;
@@ -1238,8 +1262,11 @@ impl World {
         if s <= reach {
             top = top.min((2.0 * BRAKE * s).sqrt().max(0.06));
         }
-        // Two that block each other for half a minute squeeze past.
-        if free < f32::MAX && t.wait < 400 {
+        // The final body clearance still applies when a long queue starts moving again.
+        if squeeze {
+            top = top.min(0.4);
+            free = free.min(1e6);
+        } else if free < f32::MAX {
             top = top.min((2.0 * BRAKE * free).sqrt());
             if free < 0.05 {
                 top = 0.0;
@@ -1286,13 +1313,19 @@ impl World {
         // Nobody ever drives into anybody; only those who already touch may come apart.
         let body = |x: f32, z: f32, yaw: f32, half: f32| [-1.0, -0.33, 0.33, 1.0].map(|k| (x + yaw.sin() * k * (half - 1.1), z + yaw.cos() * k * (half - 1.1)));
         let gap = |a: [(f32, f32); 4], c: &Car| a.iter().flat_map(|p| [-1.0, -0.33, 0.33, 1.0].map(|k| (c.x + c.sin * k * (c.half - 1.1) - p.0).hypot(c.z + c.cos * k * (c.half - 1.1) - p.1))).fold(f32::MAX, f32::min);
-        if t.wait < 400 {
-            let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
-            if near.iter().any(|c| { gap(now, c) < 1.9 && gap(was, c) >= 1.9 }) {
-                (t.x, t.z, t.next, t.yaw, t.v) = (old.0, old.1, next, yaw, 0.0);
-                t.wait = held + 1;
-                return false;
+        let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
+        if squeeze {
+            t.wait = SQUEEZE;
+            if (t.x - old.0).hypot(t.z - old.1) > 0.01 && near.iter().all(|c| gap(now, c) >= 2.0) {
+                t.wait = 0;
             }
+        } else if near.iter().any(|c| {
+            let next = gap(now, c);
+            next < 1.9 && next + 0.001 < gap(was, c)
+        }) {
+            (t.x, t.z, t.next, t.yaw, t.v) = (old.0, old.1, next, yaw, 0.0);
+            t.wait = held + 1;
+            return false;
         }
         t.next as usize >= t.way.len()
     }
@@ -1336,16 +1369,32 @@ impl World {
             })
         })
     }
+    pub(crate) fn service_at_car(&self, x: f32, z: f32, heading: f32) -> bool {
+        let (s, c) = heading.sin_cos();
+        self.services.cars.iter().take_while(|o| o.id != 0)
+            .filter(|o| (o.x - x).abs() < 9.0 && (o.z - z).abs() < 9.0)
+            .any(|o| [-1.1, -0.363, 0.363, 1.1].iter().any(|k| {
+                [-1.0, -0.33, 0.33, 1.0].iter().any(|e| {
+                    let j = e * (o.half - 1.1);
+                    (o.x + o.sin * j - x - s * k).hypot(o.z + o.cos * j - z - c * k) < 2.0
+                })
+            }))
+    }
+
     /// Whether a private car would drive into a service vehicle with this step.
-    pub(crate) fn collides(&self, from: (f32, f32), to: (f32, f32)) -> bool {
-        let l = (to.0 - from.0).hypot(to.1 - from.1).max(1e-4);
-        let (s, c) = ((to.0 - from.0) / l, (to.1 - from.1) / l);
+    pub(crate) fn collides(&self, from: (f32, f32), heading: f32, to: (f32, f32), yaw: f32) -> bool {
         self.services.cars.iter().take_while(|o| o.id != 0).any(|o| {
             if (o.x - to.0).abs() > 9.0 || (o.z - to.1).abs() > 9.0 {
                 return false;
             }
-            let gap = |p: (f32, f32)| [-1.1, 0.0, 1.1].iter().flat_map(|k| [-1.0, -0.33, 0.33, 1.0].map(|e: f32| (o.x + o.sin * e * (o.half - 1.1) - p.0 - s * k).hypot(o.z + o.cos * e * (o.half - 1.1) - p.1 - c * k))).fold(f32::MAX, f32::min);
-            gap(to) < 1.9 && gap(from) >= 1.9
+            let gap = |p: (f32, f32), angle: f32| {
+                let (s, c) = angle.sin_cos();
+                [-1.1, -0.363, 0.363, 1.1].iter().flat_map(|k| {
+                    [-1.0, -0.33, 0.33, 1.0].map(|e: f32| (o.x + o.sin * e * (o.half - 1.1) - p.0 - s * k).hypot(o.z + o.cos * e * (o.half - 1.1) - p.1 - c * k))
+                }).fold(f32::MAX, f32::min)
+            };
+            let next = gap(to, yaw);
+            next < 1.95 && next + 0.001 < gap(from, heading)
         })
     }
     /// Everything on wheels, service vehicles first.
@@ -1378,6 +1427,7 @@ impl World {
     }
     fn kerb_free(&self, p: (f32, f32)) -> bool {
         self.services.bays.iter().all(|b| (b.0 - p.0).hypot(b.1 - p.1) > 11.0)
+            && self.private_curb_clear(p.0, p.1)
     }
 
     /// Walks a worker; true on arrival.
@@ -1875,6 +1925,11 @@ impl World {
             self.abandon(t);
             return false;
         }
+        if matches!(t.phase, Out | Back) && t.wait >= 1400 {
+            // Release a blocked crew and return unfinished work to the dispatch queue.
+            self.abandon(t);
+            return false;
+        }
         t.timer += 1;
         let fast = Self::speed(t.duty);
         let s = self.site(t.road, t.aim);
@@ -1974,6 +2029,11 @@ impl World {
         true
     }
 
+    /// Up to four of those who lay where the vehicle stopped.
+    fn aboard(&self, t: &Trip) -> Vec<Handle> {
+        let rest = self.services.bodies.iter().filter(|(&h, b)| h != t.target && b.road == t.road && b.violent == (t.duty == Morgue)).map(|(&h, _)| h);
+        self.services.bodies.contains_key(&t.target).then_some(t.target).into_iter().chain(rest).take(4).collect()
+    }
     fn finish_trip(&mut self, t: &mut Trip) -> bool {
         let base = slot(t.base);
         let kind = self.buildings[base].kind;
@@ -2001,15 +2061,20 @@ impl World {
             Morgue if t.load > 0 => {
                 // From the hospital the undertakers take over.
                 let (road, door, now) = (self.buildings[base].access, self.buildings[base].door, self.tick);
-                if let Some(b) = self.services.bodies.get_mut(&t.target) {
-                    (b.road, b.at, b.violent, b.tick) = (road, door, false, now);
+                for h in self.aboard(t) {
+                    if let Some(b) = self.services.bodies.get_mut(&h) {
+                        (b.road, b.at, b.violent, b.tick) = (road, door, false, now);
+                    }
                 }
             }
             Funeral if t.load > 0 => {
-                self.services.bodies.remove(&t.target);
-                self.services.buried += 1;
+                let all = self.aboard(t);
+                for h in &all {
+                    self.services.bodies.remove(h);
+                }
+                self.services.buried += all.len() as u32;
                 let g = self.goal_of(t);
-                *self.services.filled.entry(g).or_default() += 1;
+                *self.services.filled.entry(g).or_default() += all.len() as u32;
                 self.services.stale.insert(slot(g) as u32);
                 // Empty hearse returns home.
                 t.load = 0;
@@ -2070,8 +2135,15 @@ impl World {
         self.services.shifts = fleet.iter().filter(|t| t.duty == Repair && matches!(t.phase, Out | Work)).map(|t| t.target).collect();
         self.services.claims = fleet.iter().filter(|t| matches!(t.duty, Repair | Haul)).flat_map(|t| t.crew.iter().filter(|w| matches!(w.step, CLIMB | BUSY)).map(|w| (t.target, w.bay))).collect();
         self.survey(&fleet);
+        let positions: BTreeMap<_, _> = self.services.cars.iter().enumerate().take_while(|(_, c)| c.id != 0)
+            .map(|(i, c)| (c.id, i)).collect();
         fleet.retain_mut(|t| {
             let keep = self.advance_trip(t);
+            if let Some(&i) = positions.get(&t.id) {
+                let car = &mut self.services.cars[i];
+                (car.x, car.z) = (t.x, t.z);
+                (car.sin, car.cos) = t.yaw.sin_cos();
+            }
             for w in &t.crew {
                 if let Some(c) = self.p_mut(w.who).filter(|c| c.state == State::Transit && (t.phase != Work || w.step < CLIMB)) {
                     (c.x, c.z) = (t.x, t.z);

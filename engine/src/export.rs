@@ -90,7 +90,11 @@ impl World {
                 continue;
             }
             total += 1;
-            let (px, pz) = if car.shown.2 + 1 == frame { (car.shown.0, car.shown.1) } else { (car.x, car.z) };
+            let (dx, dz) = (car.x - car.shown.0, car.z - car.shown.1);
+            let (sin, cos) = car.heading.sin_cos();
+            // Fast-forward snapshots can span a whole turn. Do not interpolate a shortcut across it.
+            let same_segment = dx.hypot(dz) <= 6.0 && (dx * cos - dz * sin).abs() < 0.9;
+            let (px, pz) = if car.shown.2 + 1 == frame && same_segment { (car.shown.0, car.shown.1) } else { (car.x, car.z) };
             car.shown = (car.x, car.z, frame);
             let tag = 0x8000_0000 | id as u32 + 1;
             let angle = (car.heading / std::f32::consts::TAU).rem_euclid(1.0);
@@ -289,7 +293,7 @@ impl World {
                 };
                 write!(
                     s,
-                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"vehicleLimit":{},"motorKinds":[{},{},{}]}}"#,
+                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"towed":{},"vehicleLimit":{},"motorKinds":[{},{},{}]}}"#,
                     self.frontier,
                     self.tick,
                     self.day(),
@@ -303,7 +307,7 @@ impl World {
                     self.minted,
                     list(self.cities.len(), &|i| self.cities[i].alive),
                     list(self.countries.len(), &|i| self.countries[i].alive),
-                    self.traffic.vehicles.len(), crate::traffic::MAX_CARS,
+                    self.traffic.vehicles.len(), self.traffic.rules.towed, crate::traffic::MAX_CARS,
                     self.motor_kind(27), self.motor_kind(28), self.motor_kind(29)
                 )
             }

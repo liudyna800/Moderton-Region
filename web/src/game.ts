@@ -291,7 +291,12 @@ async function open(): Promise<void> {
   if (!data) return say('Сохранённого мира нет');
   engine.onError('Загружаю мир…');
   if (!engine.status.tick) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
-  if (await engine.load(data)) await ready(); else say('Сохранение сделано в другой версии игры и не подходит');
+  if (!await engine.load(data)) return say('Сохранение сделано в другой версии игры и не подходит');
+  await ready();
+  if (data[4] === 15 || data[4] === 16) {
+    const world = await engine.describe(Subject.World);
+    if (world.towed > 0) say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);
+  }
 }
 const speed = (v: number): void => { engine.speed = v; for (const b of all('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === v)); };
 

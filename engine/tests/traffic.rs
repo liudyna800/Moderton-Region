@@ -144,3 +144,80 @@ fn demolished_lot_leaves_its_cars_in_the_world() {
     );
     assert!(w.traffic.vehicles[id].bay.is_none());
 }
+
+#[test]
+fn opposing_commuters_share_one_driveway_without_an_everlasting_jam() {
+    let mut w = test_city();
+    w.draw_road(36, 15, 36, 26);
+    w.roads.rebuild(&w.map);
+    let left = w.place(kind::APARTMENT, 20, 21, 1, 1.0).unwrap();
+    let right = w.place(kind::APARTMENT, 51, 21, 1, 1.0).unwrap();
+    let lots = [
+        w.place(PARKING, 20, 18, 1, 1.0).unwrap(),
+        w.place(PARKING, 51, 18, 1, 1.0).unwrap(),
+    ];
+    let mut commuters = Vec::new();
+    for (home, job, lot) in [(left, right, lots[0]), (right, left, lots[1])] {
+        for _ in 0..6 {
+            let i = resident(&mut w, home);
+            let h = w.ph(i);
+            let id = w.add_vehicle(Owner::Citizen(h), lot).unwrap();
+            w.leave(i);
+            w.people[i].state = State::Moving;
+            let access = w.b(home).unwrap().access as usize;
+            (w.people[i].x, w.people[i].z) = w.map.center(access);
+            w.movers.push(i as u32);
+            commuters.push((i, job, id));
+        }
+    }
+    // Start both queues in the same tick, while each lot still has cars leaving.
+    for &(i, job, id) in &commuters {
+        w.go(i, job, Act::Work);
+        assert!(w.traffic.vehicles[id].trip.is_some());
+    }
+    wait_until(&mut w, |w| {
+        commuters
+            .iter()
+            .all(|&(i, job, _)| w.people[i].state == State::Inside && w.people[i].place == job)
+    });
+    for (i, _, id) in commuters {
+        let car = &w.traffic.vehicles[id];
+        assert_eq!(car.owner, Owner::Citizen(w.ph(i)));
+        assert!(car.bay.is_some() && car.trip.is_none());
+        assert!(!w.map.road[w.map.at(car.x, car.z).unwrap()]);
+    }
+    assert_eq!(w.traffic.rules.towed, 0);
+}
+
+#[test]
+fn release_023_save_clears_stalled_cars_without_losing_their_registrations() {
+    let mut w = test_city();
+    let home = w.place(kind::HOUSE, 21, 21, 1, 1.0).unwrap();
+    let lot = w.place(PARKING, 21, 18, 1, 1.0).unwrap();
+    let i = resident(&mut w, home);
+    let owner = w.ph(i);
+    let id = w.add_vehicle(Owner::Citizen(owner), lot).unwrap();
+    let mut legacy = b"MDRE\x0f".to_vec();
+    let road = w.map.idx(22, 20).unwrap();
+    let car = &mut w.traffic.vehicles[id];
+    (car.x, car.z) = w.map.center(road);
+    car.bay = None;
+    legacy.extend(
+        postcard::to_allocvec(&(
+            &w,
+            &w.services,
+            &w.services.works,
+            &w.services.plans,
+            &w.traffic,
+        ))
+        .unwrap(),
+    );
+    let restored = World::load(&legacy).unwrap();
+    assert_eq!(restored.traffic.owned.get(&owner), Some(&id));
+    assert_eq!(restored.traffic.vehicles[id].owner, Owner::Citizen(owner));
+    assert_eq!(restored.traffic.rules.towed, 1);
+    assert!(restored.traffic.vehicles[id].bay.is_some());
+    assert!(!restored.car_on_cell(road));
+    let next = restored.save();
+    assert_eq!(World::load(&next).unwrap().save(), next);
+}

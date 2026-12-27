@@ -302,6 +302,13 @@ impl World {
         }
     }
 
+    pub(crate) fn lane_open(&self, i: usize, cell: usize, direction: usize) -> bool {
+        let key = (cell * 4 + direction) as u32 + 1;
+        let owner = self.lanes[key as usize - 1];
+        owner == 0 || owner == i as u32 + 1 || !self.people[owner as usize - 1].alive
+            || self.people[owner as usize - 1].lane != key
+    }
+
     /// One car per lane cell; returns false when the way ahead is occupied.
     pub(crate) fn claim_lane(&mut self, i: usize, x: f32, z: f32, dx: f32, dz: f32) -> bool {
         let Some(cell) = self.map.at(x, z) else { return true };
@@ -310,12 +317,8 @@ impl World {
         if self.people[i].lane == key {
             return true;
         }
-        let owner = self.lanes[key as usize - 1];
-        if owner != 0 && owner != i as u32 + 1 {
-            let o = &self.people[owner as usize - 1];
-            if o.alive && o.lane == key {
-                return false;
-            }
+        if !self.lane_open(i, cell, dir) {
+            return false;
         }
         self.release_lane(i);
         self.people[i].waited = 0;

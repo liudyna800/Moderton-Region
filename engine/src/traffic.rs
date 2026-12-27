@@ -76,6 +76,14 @@ pub struct Traffic {
     crossing: BTreeMap<Handle, usize>,
     orders: BTreeMap<Handle, Handle>,
     locations: BTreeMap<usize, BTreeSet<usize>>,
+    #[serde(skip)]
+    pub rules: TrafficRules,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct TrafficRules {
+    parking: BTreeMap<Handle, usize>,
+    pub towed: u32,
 }
 
 impl Vehicle {
@@ -357,7 +365,7 @@ impl World {
             .take(12)
             .find_map(|(_, bay)| {
                 let end = self.bay_road(bay)?;
-                if road == end && !delivery {
+                if road == end {
                     return None;
                 }
                 self.roads
@@ -410,6 +418,121 @@ impl World {
         }
     }
 
+    /// A recovery leaves the registered vehicle in a real, vacant stall.
+    fn recover_car(&mut self, id: usize, reserved: Option<Bay>) -> bool {
+        let car = &self.traffic.vehicles[id];
+        let from = (car.x, car.z);
+        let bay = reserved
+            .filter(|&bay| {
+                self.bay_road(bay).is_some()
+                    && self.traffic.bays.get(&bay).is_none_or(|&owner| owner == id)
+            })
+            .or_else(|| {
+                self.buildings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        b.alive
+                            && b.progress >= 1.0
+                            && self.def(b).style == PARKING
+                            && self.map.road[b.access as usize]
+                    })
+                    .filter_map(|(i, b)| {
+                        let lot = self.bh(i);
+                        (0..14)
+                            .map(|stall| Bay { lot, stall })
+                            .find(|bay| !self.traffic.bays.contains_key(bay))
+                            .map(|bay| (distance(b.door, from), bay))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                    .map(|(_, bay)| bay)
+            });
+        let Some(bay) = bay else { return false };
+        let Some((point, heading, _)) = self.bay_geometry(bay) else {
+            return false;
+        };
+        self.track_vehicle(id, from, point);
+        let car = &mut self.traffic.vehicles[id];
+        (car.x, car.z) = point;
+        car.heading = heading;
+        car.bay = Some(bay);
+        car.shown = Default::default();
+        self.traffic.bays.insert(bay, id);
+        self.traffic.rules.towed += 1;
+        true
+    }
+
+    pub(crate) fn repair_legacy_traffic(&mut self) {
+        self.traffic.locations.clear();
+        self.traffic.bays.clear();
+        for (id, car) in self.traffic.vehicles.iter().enumerate() {
+            if let Some(cell) = self.map.at(car.x, car.z) {
+                self.traffic.locations.entry(cell).or_default().insert(id);
+            }
+            if let Some(bay) = car.bay {
+                self.traffic.bays.insert(bay, id);
+            }
+            if let Some(trip) = &car.trip {
+                self.traffic.bays.insert(trip.bay, id);
+            }
+        }
+        for id in 0..self.traffic.vehicles.len() {
+            let car = &self.traffic.vehicles[id];
+            if car.driving() || car.trip.is_some() && car.bay.is_none() {
+                self.finish_drive(id, false);
+            }
+            let car = &self.traffic.vehicles[id];
+            if car.trip.is_none() && car.bay.is_none() {
+                self.recover_car(id, None);
+            }
+        }
+        self.traffic.intersections.clear();
+        self.traffic.crossing.clear();
+    }
+
+    fn parking_is_busy(&self, lot: Handle, id: usize) -> bool {
+        self.traffic
+            .rules
+            .parking
+            .get(&lot)
+            .is_some_and(|&other| other != id)
+    }
+
+    fn release_parking(&mut self, id: usize) {
+        self.traffic.rules.parking.retain(|_, &mut car| car != id);
+    }
+
+    fn protected_cell(&self, cell: usize) -> bool {
+        self.map.road[cell]
+            && (self.map.road_mask(cell).count_ones() >= 3
+                || (0..4)
+                    .filter_map(|side| self.map.step(cell, side))
+                    .any(|adjacent| {
+                        let i = self.map.building[adjacent].wrapping_sub(1) as usize;
+                        self.buildings.get(i).is_some_and(|b| {
+                            b.alive
+                                && b.progress >= 1.0
+                                && b.access as usize == cell
+                                && self.def(b).style == PARKING
+                        })
+                    }))
+    }
+
+    fn road_exit(&self, path: &[u32], leg: usize, cell: usize) -> Option<(usize, usize)> {
+        let index = if path.get(leg) == Some(&(cell as u32)) {
+            leg + 1
+        } else {
+            leg
+        };
+        let end = *path.get(index)? as usize;
+        let (x, z) = self.map.xz(cell);
+        let (ex, ez) = self.map.xz(end);
+        let dir = DIRS
+            .iter()
+            .position(|&d| d == ((ex - x).signum(), (ez - z).signum()))?;
+        self.map.step(cell, dir).map(|next| (next, dir))
+    }
+
     fn finish_drive(&mut self, id: usize, parked: bool) {
         let car = &mut self.traffic.vehicles[id];
         let Some(t) = car.trip.take() else { return };
@@ -419,6 +542,11 @@ impl World {
             self.traffic.bays.remove(&t.bay);
         }
         let point = (car.x, car.z);
+        let needs_recovery = !parked && t.stage != Stage::Walk && car.bay.is_none();
+        self.release_parking(id);
+        if needs_recovery {
+            self.recover_car(id, Some(t.bay));
+        }
         if parked && t.delivery {
             self.complete_delivery(id, t.goal);
         }
@@ -464,12 +592,11 @@ impl World {
         true
     }
 
-    fn other_car_ahead(&self, id: usize, at: Point, next: Point, yaw: f32) -> bool {
+    fn other_car_ahead(&self, id: usize, at: Point, heading: f32, next: Point, yaw: f32) -> bool {
         let Some(cell) = self.map.at(next.0, next.1) else {
             return false;
         };
         let (x, z) = self.map.xz(cell);
-        let (sin, cos) = yaw.sin_cos();
         let (dx, dz) = (next.0 - at.0, next.1 - at.1);
         let length = dx.hypot(dz);
         let forward = (dx / length, dz / length);
@@ -499,7 +626,8 @@ impl World {
                         return true;
                     }
                     // Compare the swept clearance of the front, middle and rear.
-                    let gap = |p: Point| {
+                    let gap = |p: Point, yaw: f32| {
+                        let (sin, cos) = yaw.sin_cos();
                         [-1.25, 0.0, 1.25]
                             .into_iter()
                             .flat_map(|k| {
@@ -510,8 +638,8 @@ impl World {
                             })
                             .fold(f32::MAX, f32::min)
                     };
-                    let clearance = gap(next);
-                    if clearance < 1.75 && clearance + 0.001 < gap(at) {
+                    let clearance = gap(next, yaw);
+                    if clearance < 1.75 && clearance + 0.001 < gap(at, heading) {
                         return true;
                     }
                 }
@@ -608,7 +736,10 @@ impl World {
                 self.traffic.vehicles[id].trip = Some(t);
                 return true;
             }
-            if self.service_at_car(at.0, at.1, heading) {
+            let start = self.traffic.vehicles[id].bay;
+            if start.is_some_and(|bay| self.parking_is_busy(bay.lot, id))
+                || self.service_at_car(at.0, at.1, heading)
+            {
                 t.wait = t.wait.saturating_add(1);
                 self.traffic.vehicles[id].trip = Some(t);
                 if self.traffic.vehicles[id].trip.as_ref().unwrap().wait >= 600 {
@@ -628,6 +759,7 @@ impl World {
             self.leave_boarding(id, &t);
             let start = self.traffic.vehicles[id].bay.take();
             if let Some(bay) = start {
+                self.traffic.rules.parking.insert(bay.lot, id);
                 self.traffic.bays.remove(&bay);
                 if let Some((_, _, mut exit)) = self.bay_geometry(bay) {
                     exit.reverse();
@@ -684,22 +816,52 @@ impl World {
         let mut blocked = false;
         if d > 1e-4 {
             let wanted = dx.atan2(dz);
-            let turn = (wanted - heading).sin().atan2((wanted - heading).cos());
+            let delta = wanted - heading;
+            let turn = if t.stage != Stage::Road && delta.cos() < -0.5 {
+                (-delta.sin()).atan2(-delta.cos())
+            } else {
+                delta.sin().atan2(delta.cos())
+            };
             let yaw = heading + turn.clamp(-0.18, 0.18);
             let on_street =
                 t.stage == Stage::Road || t.stage == Stage::Exit && t.next + 1 == t.turns.len();
-            let crossing =
-                next_cell.filter(|&k| self.map.road[k] && self.map.road_mask(k).count_ones() >= 3);
-            blocked = crossing.is_some_and(|k| {
-                self.traffic
-                    .intersections
-                    .get(&k)
-                    .is_some_and(|&other| other != h)
-            }) || self.other_car_ahead(id, at, next, heading)
+            let crossing = next_cell.filter(|&k| self.protected_cell(k));
+            let held = self.traffic.crossing.get(&h).copied();
+            let road_end = self.bay_road(t.bay);
+            let entering_lot = t.stage == Stage::Road && next_cell == road_end;
+            let no_exit = crossing.is_some_and(|k| {
+                if Some(k) == held || t.stage == Stage::Park {
+                    return false;
+                }
+                if entering_lot {
+                    return self.parking_is_busy(t.bay.lot, id);
+                }
+                let path = &self.people[i].path;
+                self.road_exit(path, if t.stage == Stage::Exit { 0 } else { leg }, k)
+                    .is_some_and(|(next, dir)| {
+                        !self.lane_open(i, next, dir)
+                            || self
+                                .traffic
+                                .intersections
+                                .get(&next)
+                                .is_some_and(|&other| other != h)
+                    })
+            });
+            blocked = no_exit
+                || crossing.is_some_and(|k| {
+                    self.traffic
+                        .intersections
+                        .get(&k)
+                        .is_some_and(|&other| other != h)
+                })
+                || self.other_car_ahead(id, at, heading, next, yaw)
                 || self.blocked(at.0, at.1, (dx, dz))
                 || self.collides(at, heading, next, yaw)
                 || on_street && !self.claim_lane(i, next.0, next.1, dx, dz);
             if !blocked {
+                if entering_lot {
+                    self.traffic.rules.parking.insert(t.bay.lot, id);
+                }
                 if crossing != self.traffic.crossing.get(&h).copied() {
                     self.release_crossing(h);
                     if let Some(k) = crossing {
@@ -747,6 +909,7 @@ impl World {
                                 self.finish_drive(id, true);
                                 return false;
                             }
+                            self.release_parking(id);
                             t.stage = Stage::Road;
                             self.people[i].leg = 1.min(self.people[i].path.len() as u16 - 1);
                         }

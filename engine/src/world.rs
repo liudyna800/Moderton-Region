@@ -460,22 +460,31 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x10" } else { b"MDRE\x0f" }).to_vec();
-        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic)).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x12" } else { b"MDRE\x11" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules)).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
+        let rules = bytes.strip_prefix(b"MDRE\x11").or_else(|| bytes.strip_prefix(b"MDRE\x12"));
         let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
         let stages = bytes.strip_prefix(b"MDRE\x0b").or_else(|| bytes.strip_prefix(b"MDRE\x0c"));
         // 0.0.17 did not know repairs bay by bay.
         let crews = bytes.strip_prefix(b"MDRE\x09").or_else(|| bytes.strip_prefix(b"MDRE\x0a"));
-        let body = traffic.or(modern).or(stages).or(crews).or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
-        let mut w: World = if let Some(data) = traffic {
+        let body = rules.or(traffic).or(modern).or(stages).or(crews).or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
+        let mut w: World = if let Some(data) = rules {
+            let (mut world, services, works, plans, garage, traffic_rules): (World, crate::services::Dispatch, _, _, _, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
+            world.services = services;
+            world.services.works = works;
+            world.services.plans = plans;
+            world.traffic = garage;
+            world.traffic.rules = traffic_rules;
+            world
+        } else if let Some(data) = traffic {
             let (mut world, services, works, plans, garage): (World, crate::services::Dispatch, _, _, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
             world.services = services;
             world.services.works = works;
@@ -503,8 +512,10 @@ impl World {
             world.restore_sites();
             world
         };
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10");
-        if traffic.is_none() {
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12");
+        if traffic.is_some() {
+            w.repair_legacy_traffic();
+        } else if rules.is_none() {
             for def in catalog::defaults().into_iter().skip(27) {
                 if !w.defs.iter().any(|d| d.style == def.style) && w.defs.len() < 256 { w.defs.push(def); }
             }

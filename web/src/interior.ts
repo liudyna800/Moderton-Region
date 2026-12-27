@@ -71,6 +71,8 @@ const LAYOUTS: Record<number, Layout> = {
   22: { ground: [['garage', 1], ['storage', 1], ['office', 1], ['storage', 1]], upper: [['hall', 1], ['office', 1], ['canteen', 1], ['bath', 1]] },
   25: { ground: [['reception',1],['hall',2],['office',1]], upper: OFFICES },
   26: { ground: [['storage',3],['garage',2],['office',1]], upper: OFFICES },
+  27: { ground: [['garage',4],['storage',2],['machines',2]], upper: OFFICES },
+  28: { ground: [['garage',3],['reception',2],['office',1]], upper: OFFICES },
 };
 const FALLBACK: Layout = { ground: OFFICES, upper: OFFICES };
 const TILED = new Set<RoomKind>(['bath', 'kitchen', 'surgery', 'ward', 'corridor', 'shop', 'canteen', 'reception', 'cell']);
@@ -375,7 +377,7 @@ export class Interior {
     if (known) return known;
     const { b, layer } = this;
     const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], tears: [], spots: [] };
-    const layout = LAYOUTS[b.kind] ?? LAYOUTS[b.style] ?? FALLBACK;
+    const layout = LAYOUTS[b.style] ?? LAYOUTS[b.kind] ?? FALLBACK;
     const program = y ? layout.upper : layout.ground;
     const add = (kind: RoomKind, unit: number, cells: number[]): void => {
       cells = cells.filter((c) => this.planned(c, y) && f.room[c] < 0);

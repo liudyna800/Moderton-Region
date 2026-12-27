@@ -1,0 +1,1005 @@
+//! Persistent civilian vehicles and the parking spaces reserved for their trips.
+use crate::catalog::MATERIALS;
+use crate::map::DIRS;
+use crate::types::{slot, Act, Handle, Ride, State};
+use crate::world::World;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const FACTORY: u8 = 27;
+pub const DEALER: u8 = 28;
+pub const PARKING: u8 = 29;
+pub const MAX_CARS: usize = 50_000;
+const PRICE: f64 = 360.0;
+const PARTS: f32 = 12.0;
+const SEATS: usize = 3;
+type Point = (f32, f32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Bay {
+    lot: Handle,
+    stall: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Owner {
+    Citizen(Handle),
+    Business(Handle),
+    City(u16),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Trip {
+    pub driver: Handle,
+    pub from: Handle,
+    pub goal: Handle,
+    pub bay: Bay,
+    pub passengers: Vec<Handle>,
+    delivery: bool,
+    stage: Stage,
+    pickup: Vec<Point>,
+    speed: f32,
+    wait: u16,
+    turns: Vec<Point>,
+    next: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Stage {
+    Walk,
+    Exit,
+    Road,
+    Park,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Vehicle {
+    pub owner: Owner,
+    pub x: f32,
+    pub z: f32,
+    pub heading: f32,
+    pub bay: Option<Bay>,
+    pub trip: Option<Trip>,
+    #[serde(skip)]
+    pub shown: (f32, f32, u32),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Traffic {
+    pub vehicles: Vec<Vehicle>,
+    pub owned: BTreeMap<Handle, usize>,
+    bays: BTreeMap<Bay, usize>,
+    drivers: BTreeMap<Handle, usize>,
+    riders: BTreeMap<Handle, usize>,
+    boarding: BTreeMap<(Handle, Handle), Vec<usize>>,
+    intersections: BTreeMap<usize, Handle>,
+    crossing: BTreeMap<Handle, usize>,
+    orders: BTreeMap<Handle, Handle>,
+    locations: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl Vehicle {
+    pub fn driving(&self) -> bool {
+        self.trip.as_ref().is_some_and(|t| t.stage != Stage::Walk)
+    }
+}
+
+fn distance(a: Point, b: Point) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+impl World {
+    pub fn motor_kind(&self, style: u8) -> u8 {
+        self.defs
+            .iter()
+            .position(|d| d.style == style)
+            .unwrap_or(style as usize) as u8
+    }
+
+    fn bay_road(&self, bay: Bay) -> Option<usize> {
+        self.b(bay.lot)
+            .filter(|b| b.progress >= 1.0 && self.map.road[b.access as usize])
+            .map(|b| b.access as usize)
+    }
+
+    pub fn parking_entrance(&self, h: Handle) -> Option<f32> {
+        let b = self.b(h).filter(|b| self.def(b).style == PARKING)?;
+        let (dx, dz) = DIRS[b.side as usize];
+        let center = self.center_of(slot(h));
+        Some((b.door.0 - center.0) * -dz as f32 + (b.door.1 - center.1) * dx as f32)
+    }
+
+    /// A bay's position, orientation and manoeuvring points from the entrance.
+    fn bay_geometry(&self, bay: Bay) -> Option<(Point, f32, Vec<Point>)> {
+        self.bay_road(bay)?;
+        let b = self.b(bay.lot)?;
+        let (dx, dz) = DIRS[b.side as usize];
+        let (dx, dz) = (dx as f32, dz as f32);
+        let entrance = self.parking_entrance(bay.lot)?;
+        let front = bay.stall < 6;
+        let across = if front {
+            (0..8)
+                .map(|k| k as f32 * 3.0 - 10.5)
+                .filter(|x| (x - entrance).abs() >= 3.0)
+                .nth(bay.stall as usize)?
+        } else {
+            (bay.stall - 6) as f32 * 3.0 - 10.5
+        };
+        let center = self.center_of(slot(bay.lot));
+        let aisle = (center.0 - dz * across, center.1 + dx * across);
+        let gate = (b.door.0 - dx * 12.0, b.door.1 - dz * 12.0);
+        let dir = if front { 1.0 } else { -1.0 };
+        let p = (aisle.0 + dx * 7.0 * dir, aisle.1 + dz * 7.0 * dir);
+        Some((p, (dx * dir).atan2(dz * dir), vec![b.door, gate, aisle, p]))
+    }
+
+    fn free_bays(&self, near: Handle, exclude: Option<Bay>) -> Vec<(f32, Bay)> {
+        let Some(b) = self.b(near) else { return vec![] };
+        let (x, z) = self.map.xz(b.access as usize);
+        let mut result = Vec::new();
+        for dz in -9..=9 {
+            for dx in -9..=9 {
+                let Some(k) = self.map.idx(x + dx, z + dz) else {
+                    continue;
+                };
+                let slot = self.map.building[k].wrapping_sub(1) as usize;
+                let Some(lot) = self.buildings.get(slot).filter(|lot| {
+                    lot.alive
+                        && lot.progress >= 1.0
+                        && self.def(lot).style == PARKING
+                        && lot.x as i32 == x + dx
+                        && lot.z as i32 == z + dz
+                }) else {
+                    continue;
+                };
+                if !self.map.road[lot.access as usize] {
+                    continue;
+                }
+                let h = self.bh(slot);
+                for stall in 0..14 {
+                    let bay = Bay { lot: h, stall };
+                    if Some(bay) == exclude || self.traffic.bays.contains_key(&bay) {
+                        continue;
+                    }
+                    if let Some((point, _, _)) = self.bay_geometry(bay) {
+                        let d = distance(point, b.door);
+                        if d <= 105.0 {
+                            result.push((d, bay));
+                        }
+                    }
+                }
+            }
+        }
+        result.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        result
+    }
+
+    pub fn add_vehicle(&mut self, owner: Owner, near: Handle) -> Option<usize> {
+        if self.traffic.vehicles.len() >= MAX_CARS
+            || matches!(owner, Owner::Citizen(h) if self.p(h).is_none() || self.traffic.owned.contains_key(&h))
+        {
+            return None;
+        }
+        let candidates = self.free_bays(near, None);
+        let bay = candidates
+            .iter()
+            .find(|(_, bay)| bay.lot == near)
+            .or_else(|| candidates.first())?
+            .1;
+        let ((x, z), heading, _) = self.bay_geometry(bay)?;
+        let id = self.traffic.vehicles.len();
+        self.traffic.vehicles.push(Vehicle {
+            owner,
+            x,
+            z,
+            heading,
+            bay: Some(bay),
+            trip: None,
+            shown: Default::default(),
+        });
+        self.traffic.bays.insert(bay, id);
+        if let Some(cell) = self.map.at(x, z) {
+            self.traffic.locations.entry(cell).or_default().insert(id);
+        }
+        if let Owner::Citizen(h) = owner {
+            self.traffic.owned.insert(h, id);
+            self.people[slot(h)].has_car = true;
+        }
+        Some(id)
+    }
+
+    pub fn import_cars(&mut self, start: usize) {
+        for i in start..self.people.len() {
+            let c = &mut self.people[i];
+            let hinted = std::mem::take(&mut c.has_car);
+            if hinted && c.alive && c.state != State::Corpse && c.home != 0 {
+                self.add_vehicle(Owner::Citizen(self.ph(i)), self.people[i].home);
+            }
+        }
+    }
+
+    pub fn cancel_drive(&mut self, i: usize) {
+        let h = self.ph(i);
+        if let Some(id) = self.traffic.riders.remove(&h) {
+            if let Some(t) = self.traffic.vehicles[id].trip.as_mut() {
+                t.passengers.retain(|&r| r != h);
+            }
+            self.people[i].ride = Ride::Foot;
+        }
+        if let Some(id) = self.traffic.drivers.remove(&h) {
+            self.finish_drive(id, false);
+        }
+    }
+
+    pub fn inherit_car(&mut self, i: usize) {
+        self.cancel_drive(i);
+        let h = self.ph(i);
+        self.traffic.orders.remove(&h);
+        let Some(id) = self.traffic.owned.remove(&h) else {
+            return;
+        };
+        let c = &mut self.people[i];
+        c.has_car = false;
+        let (spouse, city) = (c.spouse, c.city);
+        self.traffic.vehicles[id].owner =
+            if self.p(spouse).is_some_and(|p| p.state != State::Corpse)
+                && !self.traffic.owned.contains_key(&spouse)
+            {
+                self.traffic.owned.insert(spouse, id);
+                self.people[slot(spouse)].has_car = true;
+                Owner::Citizen(spouse)
+            } else {
+                Owner::City(city)
+            };
+    }
+
+    pub fn retire_parking(&mut self, h: Handle) {
+        for car in &mut self.traffic.vehicles {
+            if car.owner == Owner::Business(h) {
+                car.owner = Owner::City(self.buildings[slot(h)].city);
+            }
+            if let Some(bay) = car.bay.filter(|bay| bay.lot == h) {
+                self.traffic.bays.remove(&bay);
+                car.bay = None;
+            }
+        }
+    }
+
+    pub fn start_drive(
+        &mut self,
+        i: usize,
+        from: Handle,
+        goal: Handle,
+        foot_distance: i32,
+    ) -> bool {
+        let h = self.ph(i);
+        // Prefer an available seat when a neighbour is going to the same building.
+        if let Some(id) = self
+            .traffic
+            .boarding
+            .get(&(from, goal))
+            .filter(|_| from != 0)
+            .and_then(|ids| {
+                ids.iter().copied().find(|&id| {
+                    self.traffic.vehicles[id]
+                        .trip
+                        .as_ref()
+                        .is_some_and(|t| t.stage == Stage::Walk && t.passengers.len() < SEATS)
+                })
+            })
+        {
+            let t = self.traffic.vehicles[id].trip.as_mut().unwrap();
+            t.passengers.push(h);
+            self.traffic.riders.insert(h, id);
+            self.people[i].path.clear();
+            return true;
+        }
+        let Some(&id) = self.traffic.owned.get(&h) else {
+            return false;
+        };
+        let c = &self.people[i];
+        let car = &self.traffic.vehicles[id];
+        let start = (car.x, car.z);
+        let walk = distance((c.x, c.z), start);
+        if car.trip.is_some()
+            || self.age(c) < 18.0
+            || walk > 115.0
+            || foot_distance < 10 && (goal != c.home || foot_distance < 1)
+        {
+            return false;
+        }
+        self.plan_drive(i, id, from, goal, false)
+    }
+
+    fn plan_drive(
+        &mut self,
+        i: usize,
+        id: usize,
+        from: Handle,
+        goal: Handle,
+        delivery: bool,
+    ) -> bool {
+        let h = self.ph(i);
+        let car = &self.traffic.vehicles[id];
+        let start = (car.x, car.z);
+        let old_bay = car.bay;
+        let Some(road) = old_bay
+            .and_then(|bay| self.bay_road(bay))
+            .or_else(|| self.map.at(start.0, start.1).filter(|&k| self.map.road[k]))
+            .or_else(|| self.nearest_road(start.0, start.1))
+        else {
+            return false;
+        };
+        let start_walk = self.b(from).map(|b| b.access as usize).or_else(|| {
+            self.map
+                .at(self.people[i].x, self.people[i].z)
+                .filter(|&k| self.map.road[k])
+        });
+        let mut pickup = match start_walk {
+            Some(a) => match self.roads.route(&self.map, a, road) {
+                Some(path) => path
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| self.corner(&path, i, 4.3))
+                    .collect(),
+                None => return false,
+            },
+            None => vec![],
+        };
+        if let Some((_, _, mut points)) = old_bay.and_then(|bay| self.bay_geometry(bay)) {
+            pickup.append(&mut points);
+        } else {
+            pickup.push(start);
+        }
+        let chosen = self
+            .free_bays(goal, old_bay)
+            .into_iter()
+            .take(12)
+            .find_map(|(_, bay)| {
+                let end = self.bay_road(bay)?;
+                if road == end && !delivery {
+                    return None;
+                }
+                self.roads
+                    .route(&self.map, road, end)
+                    .map(|path| (bay, path))
+            });
+        let Some((bay, path)) = chosen else {
+            return false;
+        };
+        self.traffic.bays.insert(bay, id);
+        self.traffic.drivers.insert(h, id);
+        if !delivery {
+            self.traffic
+                .boarding
+                .entry((from, goal))
+                .or_default()
+                .push(id);
+        }
+        self.traffic.vehicles[id].trip = Some(Trip {
+            driver: h,
+            from,
+            goal,
+            bay,
+            passengers: vec![],
+            delivery,
+            stage: Stage::Walk,
+            pickup,
+            speed: 0.0,
+            wait: 0,
+            turns: vec![],
+            next: 0,
+        });
+        self.people[i].path = path;
+        true
+    }
+
+    fn leave_boarding(&mut self, id: usize, t: &Trip) {
+        let key = (t.from, t.goal);
+        if let Some(ids) = self.traffic.boarding.get_mut(&key) {
+            ids.retain(|&k| k != id);
+            if ids.is_empty() {
+                self.traffic.boarding.remove(&key);
+            }
+        }
+    }
+
+    fn release_crossing(&mut self, h: Handle) {
+        if let Some(cell) = self.traffic.crossing.remove(&h) {
+            self.traffic.intersections.remove(&cell);
+        }
+    }
+
+    fn finish_drive(&mut self, id: usize, parked: bool) {
+        let car = &mut self.traffic.vehicles[id];
+        let Some(t) = car.trip.take() else { return };
+        if parked {
+            car.bay = Some(t.bay);
+        } else {
+            self.traffic.bays.remove(&t.bay);
+        }
+        let point = (car.x, car.z);
+        if parked && t.delivery {
+            self.complete_delivery(id, t.goal);
+        }
+        self.traffic.drivers.remove(&t.driver);
+        self.leave_boarding(id, &t);
+        self.release_crossing(t.driver);
+        let i = slot(t.driver);
+        self.release_lane(i);
+        let c = &mut self.people[i];
+        c.ride = Ride::Foot;
+        c.path.clear();
+        c.leg = 0;
+        if t.delivery {
+            c.goal = 0;
+        }
+        for h in t.passengers {
+            self.traffic.riders.remove(&h);
+            if let Some(p) = self.p_mut(h) {
+                if p.state == State::Transit {
+                    p.state = State::Moving;
+                    (p.x, p.z) = point;
+                }
+                p.ride = Ride::Foot;
+                p.leg = 0;
+            }
+        }
+    }
+
+    fn walk_to_car(&mut self, i: usize, pickup: &[Point]) -> bool {
+        let c = &mut self.people[i];
+        while let Some(&point) = pickup.get(c.leg as usize) {
+            let (dx, dz) = (point.0 - c.x, point.1 - c.z);
+            let d = dx.hypot(dz);
+            if d < 0.35 {
+                c.leg += 1;
+            } else {
+                c.heading = dx.atan2(dz);
+                c.x += dx / d * 0.28;
+                c.z += dz / d * 0.28;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn other_car_ahead(&self, id: usize, at: Point, next: Point, yaw: f32) -> bool {
+        let Some(cell) = self.map.at(next.0, next.1) else {
+            return false;
+        };
+        let (x, z) = self.map.xz(cell);
+        let (sin, cos) = yaw.sin_cos();
+        let (dx, dz) = (next.0 - at.0, next.1 - at.1);
+        let length = dx.hypot(dz);
+        let forward = (dx / length, dz / length);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let positions = self
+                    .map
+                    .idx(x + dx, z + dz)
+                    .and_then(|cell| self.traffic.locations.get(&cell));
+                for &other in positions.into_iter().flatten() {
+                    if other == id {
+                        continue;
+                    }
+                    let car = &self.traffic.vehicles[other];
+                    let (dx, dz) = (car.x - at.0, car.z - at.1);
+                    if dx.abs() > 7.0 || dz.abs() > 7.0 {
+                        continue;
+                    }
+                    let (s, c) = car.heading.sin_cos();
+                    let ahead = dx * forward.0 + dz * forward.1;
+                    let across = (dx * forward.1 - dz * forward.0).abs();
+                    if ahead > 0.0
+                        && ahead < 5.2
+                        && across < 1.55
+                        && s * forward.0 + c * forward.1 > 0.8
+                    {
+                        return true;
+                    }
+                    // Compare the swept clearance of the front, middle and rear.
+                    let gap = |p: Point| {
+                        [-1.25, 0.0, 1.25]
+                            .into_iter()
+                            .flat_map(|k| {
+                                [-1.25, 0.0, 1.25].map(|j| {
+                                    (car.x + s * j - p.0 - sin * k)
+                                        .hypot(car.z + c * j - p.1 - cos * k)
+                                })
+                            })
+                            .fold(f32::MAX, f32::min)
+                    };
+                    let clearance = gap(next);
+                    if clearance < 1.75 && clearance + 0.001 < gap(at) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn track_vehicle(&mut self, id: usize, previous: Point, next: Point) {
+        let from = self.map.at(previous.0, previous.1);
+        let to = self.map.at(next.0, next.1);
+        if from == to {
+            return;
+        }
+        if let Some(k) = from {
+            if let Some(ids) = self.traffic.locations.get_mut(&k) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.traffic.locations.remove(&k);
+                }
+            }
+        }
+        if let Some(k) = to {
+            self.traffic.locations.entry(k).or_default().insert(id);
+        }
+    }
+
+    pub(crate) fn private_curb_clear(&self, x: f32, z: f32) -> bool {
+        let Some(cell) = self.map.at(x, z) else {
+            return true;
+        };
+        let (cx, cz) = self.map.xz(cell);
+        (-1..=1).all(|dz| {
+            (-1..=1).all(|dx| {
+                self.map
+                    .idx(cx + dx, cz + dz)
+                    .and_then(|k| self.traffic.locations.get(&k))
+                    .is_none_or(|ids| {
+                        ids.iter().all(|&id| {
+                            let car = &self.traffic.vehicles[id];
+                            car.driving() || (car.x - x).hypot(car.z - z) > 4.4
+                        })
+                    })
+            })
+        })
+    }
+
+    pub fn car_on_cell(&self, cell: usize) -> bool {
+        self.traffic.locations.contains_key(&cell)
+    }
+
+    pub fn advance_vehicle(&mut self, i: usize) -> bool {
+        let h = self.ph(i);
+        if let Some(&id) = self.traffic.riders.get(&h) {
+            let car = &mut self.traffic.vehicles[id];
+            let trip = car.trip.take().expect("registered passenger");
+            let here = self.walk_to_car(i, &trip.pickup);
+            self.traffic.vehicles[id].trip = Some(trip);
+            if !here {
+                return true;
+            }
+            self.people[i].state = State::Transit;
+            self.people[i].ride = Ride::Car;
+            return true;
+        }
+        let Some(&id) = self.traffic.drivers.get(&h) else {
+            return false;
+        };
+        let mut t = self.traffic.vehicles[id]
+            .trip
+            .take()
+            .expect("registered trip");
+        let car = &self.traffic.vehicles[id];
+        let at = (car.x, car.z);
+        let heading = car.heading;
+        let valid = self.b(t.goal).is_some() && self.bay_road(t.bay).is_some();
+        if !valid {
+            self.traffic.vehicles[id].trip = Some(t);
+            self.finish_drive(id, false);
+            return false;
+        }
+
+        if t.stage == Stage::Walk {
+            let here = self.walk_to_car(i, &t.pickup);
+            if !here
+                || t.passengers
+                    .iter()
+                    .any(|&p| self.p(p).is_some_and(|c| c.state != State::Transit))
+                    && t.wait < 160
+            {
+                if here {
+                    t.wait += 1;
+                }
+                self.traffic.vehicles[id].trip = Some(t);
+                return true;
+            }
+            if self.service_at_car(at.0, at.1, heading) {
+                t.wait = t.wait.saturating_add(1);
+                self.traffic.vehicles[id].trip = Some(t);
+                if self.traffic.vehicles[id].trip.as_ref().unwrap().wait >= 600 {
+                    self.finish_drive(id, false);
+                    return false;
+                }
+                return true;
+            }
+            t.passengers.retain(|p| {
+                if self.people[slot(*p)].state == State::Transit {
+                    true
+                } else {
+                    self.traffic.riders.remove(p);
+                    false
+                }
+            });
+            self.leave_boarding(id, &t);
+            let start = self.traffic.vehicles[id].bay.take();
+            if let Some(bay) = start {
+                self.traffic.bays.remove(&bay);
+                if let Some((_, _, mut exit)) = self.bay_geometry(bay) {
+                    exit.reverse();
+                    t.turns.extend(exit.into_iter().skip(1));
+                }
+            }
+            t.turns.push(self.waypoint(i, 0, 1.8));
+            t.stage = Stage::Exit;
+            t.wait = 0;
+            let driver = &mut self.people[i];
+            driver.ride = Ride::Car;
+            (driver.x, driver.z) = at;
+            driver.heading = heading;
+        }
+
+        let leg = self.people[i].leg as usize;
+        let target = if t.stage == Stage::Road {
+            self.waypoint(i, leg, 1.8)
+        } else {
+            t.turns[t.next]
+        };
+        let (dx, dz) = (target.0 - at.0, target.1 - at.1);
+        let d = dx.hypot(dz);
+        let max_speed = if t.stage == Stage::Road && d > 3.0 {
+            1.35
+        } else {
+            0.55
+        };
+        t.speed = (t.speed + 0.075).min(max_speed);
+        let step = t.speed.min(d);
+        let next = if d > 1e-4 {
+            (at.0 + dx / d * step, at.1 + dz / d * step)
+        } else {
+            target
+        };
+        let next_cell = self.map.at(next.0, next.1);
+        if t.stage == Stage::Road && next_cell.is_none_or(|k| !self.map.road[k]) {
+            let route = self
+                .map
+                .at(at.0, at.1)
+                .zip(self.bay_road(t.bay))
+                .and_then(|(a, b)| self.roads.route(&self.map, a, b));
+            if let Some(path) = route.filter(|path| *path != self.people[i].path) {
+                self.people[i].path = path;
+                self.people[i].leg = 0;
+                self.traffic.vehicles[id].trip = Some(t);
+                return true;
+            }
+            self.traffic.vehicles[id].trip = Some(t);
+            self.finish_drive(id, false);
+            return false;
+        }
+
+        let mut blocked = false;
+        if d > 1e-4 {
+            let wanted = dx.atan2(dz);
+            let turn = (wanted - heading).sin().atan2((wanted - heading).cos());
+            let yaw = heading + turn.clamp(-0.18, 0.18);
+            let on_street =
+                t.stage == Stage::Road || t.stage == Stage::Exit && t.next + 1 == t.turns.len();
+            let crossing =
+                next_cell.filter(|&k| self.map.road[k] && self.map.road_mask(k).count_ones() >= 3);
+            blocked = crossing.is_some_and(|k| {
+                self.traffic
+                    .intersections
+                    .get(&k)
+                    .is_some_and(|&other| other != h)
+            }) || self.other_car_ahead(id, at, next, heading)
+                || self.blocked(at.0, at.1, (dx, dz))
+                || self.collides(at, heading, next, yaw)
+                || on_street && !self.claim_lane(i, next.0, next.1, dx, dz);
+            if !blocked {
+                if crossing != self.traffic.crossing.get(&h).copied() {
+                    self.release_crossing(h);
+                    if let Some(k) = crossing {
+                        self.traffic.intersections.insert(k, h);
+                        self.traffic.crossing.insert(h, k);
+                    }
+                }
+                self.track_vehicle(id, at, next);
+                let car = &mut self.traffic.vehicles[id];
+                car.heading = yaw;
+                (car.x, car.z) = next;
+                let heading = car.heading;
+                let c = &mut self.people[i];
+                (c.x, c.z) = next;
+                c.heading = heading;
+                for &p in &t.passengers {
+                    if let Some(c) = self.p_mut(p) {
+                        (c.x, c.z) = next;
+                        c.heading = heading;
+                    }
+                }
+            }
+        }
+
+        if blocked {
+            t.speed = 0.0;
+            t.wait = t.wait.saturating_add(1);
+            if t.wait >= 600 {
+                self.traffic.vehicles[id].trip = Some(t);
+                self.finish_drive(id, false);
+                return false;
+            }
+        } else {
+            t.wait = 0;
+            if step >= d {
+                match t.stage {
+                    Stage::Exit | Stage::Park => {
+                        t.next += 1;
+                        if t.next == t.turns.len() {
+                            if t.stage == Stage::Park {
+                                if let Some((_, heading, _)) = self.bay_geometry(t.bay) {
+                                    self.traffic.vehicles[id].heading = heading;
+                                }
+                                self.traffic.vehicles[id].trip = Some(t);
+                                self.finish_drive(id, true);
+                                return false;
+                            }
+                            t.stage = Stage::Road;
+                            self.people[i].leg = 1.min(self.people[i].path.len() as u16 - 1);
+                        }
+                    }
+                    Stage::Road if leg + 1 < self.people[i].path.len() => self.people[i].leg += 1,
+                    Stage::Road => {
+                        t.stage = Stage::Park;
+                        t.turns = self.bay_geometry(t.bay).unwrap().2;
+                        t.next = 0;
+                    }
+                    Stage::Walk => unreachable!(),
+                }
+            }
+        }
+        self.traffic.vehicles[id].trip = Some(t);
+        true
+    }
+
+    fn business_ready(&self, h: Handle) -> bool {
+        self.b(h).is_some_and(|b| {
+            b.progress >= 1.0
+                && b.powered
+                && b.fire <= 0.0
+                && b.integrity() > 0.65
+                && b.workers > 0
+                && b.company > 0
+                && self.map.road[b.access as usize]
+        })
+    }
+
+    pub fn vehicle_market(&mut self, produce: bool) {
+        let mut factories = BTreeMap::<u16, Vec<Handle>>::new();
+        let mut shops = BTreeMap::<u16, Vec<Handle>>::new();
+        for (i, b) in self.buildings.iter().enumerate() {
+            let style = self.def(b).style;
+            if matches!(style, FACTORY | DEALER) && self.business_ready(self.bh(i)) {
+                (if style == FACTORY {
+                    &mut factories
+                } else {
+                    &mut shops
+                })
+                .entry(b.city)
+                .or_default()
+                .push(self.bh(i));
+            }
+        }
+        if factories.is_empty() && shops.is_empty() {
+            return;
+        }
+
+        let mut stock = BTreeMap::<Handle, Vec<usize>>::new();
+        let mut inbound = BTreeMap::<Handle, usize>::new();
+        for (id, car) in self.traffic.vehicles.iter().enumerate() {
+            if let Some(trip) = &car.trip {
+                if trip.delivery {
+                    *inbound.entry(trip.goal).or_default() += 1;
+                }
+            } else if let Owner::Business(h) = car.owner {
+                stock.entry(h).or_default().push(id);
+            }
+        }
+
+        let mut staff = BTreeMap::<Handle, Vec<usize>>::new();
+        let mut buyers = BTreeMap::<u16, Vec<usize>>::new();
+        for (i, p) in self.people.iter().enumerate() {
+            if !p.alive || p.state != State::Inside {
+                continue;
+            }
+            if p.act == Act::Work
+                && self
+                    .b(p.place)
+                    .is_some_and(|b| self.def(b).style == FACTORY)
+            {
+                staff.entry(p.place).or_default().push(i);
+            } else if shops.contains_key(&p.city)
+                && !p.has_car
+                && p.money >= PRICE + 100.0
+                && p.home != 0
+                && p.health >= 0.65
+                && (18.0..70.0).contains(&self.age(p))
+                && !self.traffic.orders.contains_key(&self.ph(i))
+            {
+                buyers.entry(p.city).or_default().push(i);
+            }
+        }
+
+        for (&city, facilities) in &factories {
+            let k = city.wrapping_sub(1) as usize;
+            for &h in facilities {
+                if !produce {
+                    continue;
+                }
+                let Some(workers) = staff.get(&h).filter(|workers| !workers.is_empty()) else {
+                    continue;
+                };
+                let capacity = (workers.len() / 4).clamp(1, 6);
+                let cars = stock.entry(h).or_default();
+                for _ in 0..capacity.min(8usize.saturating_sub(cars.len())) {
+                    if self.cities[k].stock[MATERIALS] < PARTS {
+                        break;
+                    }
+                    let Some(id) = self.add_vehicle(Owner::Business(h), h) else {
+                        break;
+                    };
+                    self.cities[k].stock[MATERIALS] -= PARTS;
+                    cars.push(id);
+                }
+            }
+        }
+        for (city, dealers) in shops {
+            let mut customers = buyers.remove(&city).unwrap_or_default().into_iter();
+            for dealer in dealers {
+                let on_sale = stock.get(&dealer).map_or(0, Vec::len);
+                let orders = self
+                    .traffic
+                    .orders
+                    .values()
+                    .filter(|&&h| h == dealer)
+                    .count();
+                for i in customers.by_ref().take(on_sale.saturating_sub(orders)) {
+                    self.traffic.orders.insert(self.ph(i), dealer);
+                }
+                let need =
+                    6usize.saturating_sub(on_sale + inbound.get(&dealer).copied().unwrap_or(0));
+                let Some(facilities) = factories.get(&city) else {
+                    continue;
+                };
+                let mut sent = 0;
+                for &h in facilities {
+                    let (Some(workers), Some(cars)) = (staff.get_mut(&h), stock.get_mut(&h)) else {
+                        continue;
+                    };
+                    while sent < need {
+                        let (Some(&i), Some(&id)) = (workers.last(), cars.last()) else {
+                            break;
+                        };
+                        if !self.plan_drive(i, id, h, dealer, true) {
+                            break;
+                        }
+                        workers.pop();
+                        cars.pop();
+                        self.leave(i);
+                        let p = &mut self.people[i];
+                        p.state = State::Moving;
+                        p.leg = 0;
+                        p.goal = dealer;
+                        self.movers.push(i as u32);
+                        sent += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete_delivery(&mut self, id: usize, dealer: Handle) {
+        let Some(b) = self.b(dealer) else { return };
+        let seller = match self.traffic.vehicles[id].owner {
+            Owner::Business(from) => self.b(from).map(|b| b.company).unwrap_or(0),
+            _ => 0,
+        };
+        let buyer = b.company;
+        if seller != buyer && seller != 0 && buyer != 0 {
+            let (buyer, seller) = (buyer as usize - 1, seller as usize - 1);
+            let amount = self.companies[buyer].cash.min(PRICE * 0.55).max(0.0);
+            self.companies[buyer].cash -= amount;
+            self.companies[buyer].spent += amount;
+            self.companies[seller].cash += amount;
+            self.companies[seller].income += amount;
+        }
+        self.traffic.vehicles[id].owner = Owner::Business(dealer);
+    }
+
+    pub fn visit_dealer(&mut self, i: usize) -> bool {
+        let p = &self.people[i];
+        let who = self.ph(i);
+        let place = p.place;
+        let at_dealer = self.b(place).is_some_and(|b| self.def(b).style == DEALER);
+        if at_dealer
+            && p.act == Act::Shop
+            && p.has_car
+            && self.b(p.home).is_some()
+            && p.home != place
+        {
+            self.go(i, p.home, Act::Home);
+            return true;
+        }
+        let Some(dealer) = self.traffic.orders.remove(&who) else {
+            return false;
+        };
+        if !self.business_ready(dealer)
+            || p.has_car
+            || p.money < PRICE
+            || p.hunger > 1.0
+            || p.energy < 0.3
+        {
+            return false;
+        }
+        self.go(i, dealer, Act::Shop);
+        true
+    }
+
+    pub fn buy_vehicle(&mut self, i: usize, dealer: Handle) {
+        let c = &self.people[i];
+        if c.has_car || c.money < PRICE || !self.business_ready(dealer) {
+            return;
+        }
+        let Some(id) = self
+            .traffic
+            .vehicles
+            .iter()
+            .position(|car| car.owner == Owner::Business(dealer) && car.trip.is_none())
+        else {
+            return;
+        };
+        let seller = self.buildings[slot(dealer)].company as usize - 1;
+        let who = self.ph(i);
+        self.people[i].money -= PRICE;
+        self.companies[seller].cash += PRICE;
+        self.companies[seller].income += PRICE;
+        self.people[i].has_car = true;
+        self.traffic.owned.insert(who, id);
+        self.traffic.vehicles[id].owner = Owner::Citizen(who);
+    }
+
+    pub fn is_road_trip(&self, h: Handle) -> bool {
+        self.traffic.drivers.get(&h).is_some_and(|&id| {
+            self.traffic.vehicles[id]
+                .trip
+                .as_ref()
+                .is_some_and(|t| t.stage == Stage::Road)
+        })
+    }
+
+    pub fn active_car(&self, h: Handle) -> Option<usize> {
+        self.p(h).filter(|p| p.ride == Ride::Car)?;
+        self.traffic
+            .drivers
+            .get(&h)
+            .or_else(|| self.traffic.riders.get(&h))
+            .copied()
+    }
+
+    pub fn business_cars(&self, h: Handle) -> usize {
+        self.traffic
+            .vehicles
+            .iter()
+            .filter(|car| car.owner == Owner::Business(h))
+            .count()
+    }
+
+    pub fn parking_count(&self, h: Handle) -> usize {
+        (0..14)
+            .filter(|&j| self.traffic.bays.contains_key(&Bay { lot: h, stall: j }))
+            .count()
+    }
+}

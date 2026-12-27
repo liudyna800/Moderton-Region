@@ -173,6 +173,7 @@ fn service_vehicles_steer_smoothly_and_do_not_overlap() {
         w.ignite(i, 100.0);
     }
     let (mut close, mut all, mut sharp, mut leap, mut stuck, mut done) = (0, 0, 0, 0.0f32, 0u32, 0);
+    let mut civilians = 0;
     let mut old: std::collections::BTreeMap<u32, (f32, f32, f32, Phase, u32)> = Default::default();
     for _ in 0..60_000 {
         w.step();
@@ -184,7 +185,9 @@ fn service_vehicles_steer_smoothly_and_do_not_overlap() {
             all += 1;
             let me = at(a.x, a.z, a.yaw, World::half(a.duty));
             close += f[..k].iter().any(|b| touch(me, at(b.x, b.z, b.yaw, World::half(b.duty)))) as u32;
-            close += w.movers.iter().filter(|&&c| { let c = &w.people[c as usize]; c.alive && c.state == State::Moving && c.ride == Ride::Car && (a.x - c.x).abs() < 9.0 && (a.z - c.z).abs() < 9.0 && touch(me, at(c.x, c.z, c.heading, 2.2)) }).count() as u32;
+            let private = w.movers.iter().filter(|&&c| { let c = &w.people[c as usize]; c.alive && c.state == State::Moving && c.ride == Ride::Car && (a.x - c.x).abs() < 9.0 && (a.z - c.z).abs() < 9.0 && touch(me, at(c.x, c.z, c.heading, 2.2)) }).count() as u32;
+            civilians += private;
+            close += private;
             if let Some(&(x, z, yaw, phase, since)) = old.get(&a.id) {
                 let yaw: f32 = yaw;
                 let turn = ((a.yaw - yaw + 9.42477796f32).rem_euclid(6.2831853) - 3.14159265).abs();
@@ -197,6 +200,6 @@ fn service_vehicles_steer_smoothly_and_do_not_overlap() {
         }
         old = next;
     }
-    println!("overlaps {close} of {all}, sharp turns {sharp}, longest step {leap}, longest drive {stuck}, trips {done}");
+    println!("overlaps {close} of {all} ({civilians} civilian), sharp turns {sharp}, longest step {leap}, longest drive {stuck}, trips {done}");
     assert!(close * 100 < all && sharp == 0 && leap < 1.8 && stuck < 6000);
 }

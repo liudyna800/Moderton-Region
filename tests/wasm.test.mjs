@@ -22,7 +22,14 @@ test('snapshot layout matches the renderer', async () => {
   const agents = s[4] + s[5] + s[6] + s[7];
   assert.ok(agents > 0);
   assert.equal(s.length, 32 + agents * 6 + s[8] * 8 + s[9] * 12 + s[10] * 7 + s[26] * 3);
-  assert.equal(s[3], sim.describe(0, 0).population);
+  const world = sim.describe(0, 0);
+  assert.equal(s[3], world.population);
+  assert.equal(s[27], world.vehicles);
+  assert.ok(s[27] > 0 && s[6] > 0);
+  const carId = s[32 + (s[4] + s[5]) * 6 + 4] & 0x7fffffff;
+  const car = sim.describe(9, carId);
+  assert.equal(car.id, carId);
+  assert.equal(sim.describe(1, car.owner).vehicle, carId);
 });
 
 test('every description is valid JSON and unknown ids give null', async () => {
@@ -32,7 +39,7 @@ test('every description is valid JSON and unknown ids give null', async () => {
   assert.equal(sim.describe(1, city.mayor).rank, 'Mayor');
   assert.ok(sim.describe(4, 0).presidentName.length > 3);
   assert.ok(sim.describe(5, 0).name);
-  for (let what = 0; what < 9; what++) for (const id of [0, 1, 0xffffffff]) sim.describe(what, id);
+  for (let what = 0; what < 10; what++) for (const id of [0, 1, 0xffffffff]) sim.describe(what, id);
   assert.equal(sim.describe(1, 0xffffffff), null);
 });
 
@@ -75,4 +82,23 @@ test('empty worlds start on land at every menu size and preserve their mode', as
       assert.ok(sim.describe(3,0).housing > 0);
     }
   }
+});
+
+test('every starting car occupies a marked lot on a separate parcel', async () => {
+  const sim = await Simulation.create(wasm, options);
+  const { vehicles, motorKinds } = sim.describe(0, 0);
+  assert.ok(vehicles >= 20);
+  const lots = new Set();
+  const seen = new Set();
+  for (let id = 1; id <= vehicles; id++) {
+    const car = sim.describe(9, id);
+    const cell = sim.describe(6, Math.floor(car.z / 12) * options.size + Math.floor(car.x / 12));
+    assert.ok(car.parked && !cell.road && cell.building);
+    assert.equal(sim.describe(2, cell.building).kind, motorKinds[2]);
+    const space = `${car.x},${car.z}`;
+    assert.ok(!seen.has(space), 'one car per parking space');
+    seen.add(space);
+    lots.add(cell.building);
+  }
+  assert.ok(lots.size >= 4);
 });

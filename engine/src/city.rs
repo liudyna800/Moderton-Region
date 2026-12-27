@@ -624,6 +624,10 @@ impl World {
             self.trade_day();
             self.migrate();
         }
+        let hour_ticks = self.hour_ticks();
+        if n > 0 && [9, 12, 15, 18].iter().any(|&h| day_tick == h * hour_ticks) {
+            self.vehicle_market(day_tick == 9 * hour_ticks);
+        }
         // Companies close their books spread over the day.
         let total = self.companies.len();
         let span = self.cfg.day_ticks as usize;
@@ -666,6 +670,47 @@ impl World {
         }
     }
 
+    /// Distribute public parking on unused parcels before registering the starting fleet.
+    pub(crate) fn seed_parking(&mut self, k: usize, people: u32) {
+        if people < 45 { return; }
+        let kind = self.motor_kind(crate::traffic::PARKING);
+        if self.defs.get(kind as usize).is_none_or(|d| d.style != crate::traffic::PARKING) {
+            return;
+        }
+        let (cx, cz) = (self.cities[k].cx, self.cities[k].cz);
+        let blocks: Vec<_> = self.cities[k].blocks.iter().copied().collect();
+        for (bx, bz) in blocks {
+            let (x0, z0) = (cx + bx as i32 * PX + 1, cz + bz as i32 * PZ + 1);
+            let center = |p: i32, q: i32| (p - (x0 + 2)).abs() + (q - (z0 + 2)).abs();
+            let lot = (z0..=z0 + PZ - 3).flat_map(|z| (x0..=x0 + PX - 3).map(move |x| (x, z)))
+                .filter(|&(x, z)| self.fits(x, z, 2, 2).is_some())
+                .min_by_key(|&(x, z)| center(x, z));
+            if let Some((x, z)) = lot {
+                self.place(kind, x, z, k as u16 + 1, 1.0);
+            }
+        }
+
+    }
+
+    fn transport_needed(&self, k: usize, people: f32) -> Option<u8> {
+        // New settlements use their first construction slots for housing and basic services.
+        if self.frontier && people < 2800.0 {
+            return None;
+        }
+        let count = |kind| self.cities[k].buildings.iter().filter(|&&i| self.buildings[i as usize].kind == kind).count();
+        for (style, minimum, ratio) in [
+            (crate::traffic::PARKING, 90.0, 85.0),
+            (crate::traffic::FACTORY, 180.0, 2200.0),
+            (crate::traffic::DEALER, 160.0, 1000.0),
+        ] {
+            let kind = self.motor_kind(style);
+            if self.defs.get(kind as usize).is_some_and(|d| d.style == style) && people >= minimum && (count(kind) as f32) < (people / ratio).ceil() {
+                return Some(kind);
+            }
+        }
+        None
+    }
+
     fn grow(&mut self, k: usize) {
         let s = &self.cities[k].stats;
         let (people, adults) = (s.people as f32, s.adults as f32);
@@ -681,7 +726,13 @@ impl World {
         if building > 2 + people as usize / 600 {
             return;
         }
-        let Some(kind) = self.wanted(k, people * 1.03, adults) else { return };
+        let normal = self.wanted(k, people * 1.03, adults);
+        let transport = self.transport_needed(k, people);
+        let kind = match (normal, transport) {
+            (Some(OFFICE | FACTORY), Some(transport)) | (None, Some(transport)) => transport,
+            (Some(kind), _) => kind,
+            (None, None) => return,
+        };
         let cost = self.defs[kind as usize].cost;
         if self.cities[k].stock[MATERIALS] >= cost && self.build(k, kind, 0.02).is_some() {
             self.pay_construction(k, cost);
@@ -747,6 +798,8 @@ impl World {
 
     /// Ready-made world: countries with several cities each.
     pub fn populate(&mut self, countries: u32, cities: u32, people: u32) -> u32 {
+        let first_city = self.cities.len();
+        let first_person = self.people.len();
         let first = self.countries.len();
         for _ in 0..countries {
             self.add_country();
@@ -759,6 +812,12 @@ impl World {
                     made += self.found_city(c as u16, x, z, people).is_some() as u32;
                 }
             }
+        }
+        if !self.frontier {
+            for k in first_city..self.cities.len() {
+                self.seed_parking(k, people);
+            }
+            self.import_cars(first_person);
         }
         made
     }

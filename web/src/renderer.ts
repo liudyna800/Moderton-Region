@@ -324,7 +324,7 @@ export class Renderer {
         const total = d[at + 6] * 2 * d[at + 7] * 2 * d[at + 8];
         const extra = d[at + 16];
         const b: Building = {
-          slot, level: extra & 31, cleared: Math.min(1, (extra & 31) / 28), tidy: ((extra >>> 5) & 7) / 4, kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9],
+          slot, level: extra & 31, cleared: Math.min(1, (extra & 31) / 28), tidy: ((extra >>> 5) & 7) / 4, kind: d[at + 2], style: d[at + 3], x: d[at + 4], z: d[at + 5], w: d[at + 6], d: d[at + 7], floors: d[at + 8], side: d[at + 9] & 3, parkingEntrance: (d[at + 9] << 8) >> 16,
           seed: d[at + 10], y: f[at + 11], progress: f[at + 12], handle: d[at + 14], integrity: f[at + 15],
           modules: new Uint8Array(d.buffer, (at + 17) * 4, total).slice(),
           glass: new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4)) * 4, total).slice(),
@@ -656,6 +656,19 @@ export class Renderer {
     }
     gl.bindVertexArray(null);
     return vao;
+  }
+
+  vehicleAt(x: number, z: number): number {
+    const raw = this.words;
+    const positions = new Float32Array(raw.buffer, raw.byteOffset, raw.length);
+    const start = HEADER + (raw[4] + raw[5]) * AGENT_WORDS;
+    let id = 0, best = 2.8;
+    for (let at = start; at < start + raw[6] * AGENT_WORDS; at += AGENT_WORDS) {
+      const d = Math.hypot(lerp(positions[at], positions[at + 2], this.alpha) - x,
+        lerp(positions[at + 1], positions[at + 3], this.alpha) - z);
+      if (d < best) { best = d; id = raw[at + 4] & 0x7fffffff; }
+    }
+    return id;
   }
 
   private drawAgents(p: Program, vp: Mat4, hide: number, classes: number[]): void {

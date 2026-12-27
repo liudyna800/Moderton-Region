@@ -752,6 +752,7 @@ impl World {
         if !c.alive || c.health >= 0.45 || c.state != State::Moving || !self.served(c.city, &[HOSPITAL]) {
             return;
         }
+        self.cancel_drive(i);
         self.release_lane(i);
         let wake = self.tick + 4000;
         let c = &mut self.people[i];
@@ -1238,7 +1239,7 @@ impl World {
         if s <= reach {
             top = top.min((2.0 * BRAKE * s).sqrt().max(0.06));
         }
-        // Two that block each other for half a minute squeeze past.
+        // The final body clearance still applies when a long queue starts moving again.
         if free < f32::MAX && t.wait < 400 {
             top = top.min((2.0 * BRAKE * free).sqrt());
             if free < 0.05 {
@@ -1286,13 +1287,14 @@ impl World {
         // Nobody ever drives into anybody; only those who already touch may come apart.
         let body = |x: f32, z: f32, yaw: f32, half: f32| [-1.0, -0.33, 0.33, 1.0].map(|k| (x + yaw.sin() * k * (half - 1.1), z + yaw.cos() * k * (half - 1.1)));
         let gap = |a: [(f32, f32); 4], c: &Car| a.iter().flat_map(|p| [-1.0, -0.33, 0.33, 1.0].map(|k| (c.x + c.sin * k * (c.half - 1.1) - p.0).hypot(c.z + c.cos * k * (c.half - 1.1) - p.1))).fold(f32::MAX, f32::min);
-        if t.wait < 400 {
-            let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
-            if near.iter().any(|c| { gap(now, c) < 1.9 && gap(was, c) >= 1.9 }) {
-                (t.x, t.z, t.next, t.yaw, t.v) = (old.0, old.1, next, yaw, 0.0);
-                t.wait = held + 1;
-                return false;
-            }
+        let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
+        if near.iter().any(|c| {
+            let next = gap(now, c);
+            next < 1.9 && next + 0.001 < gap(was, c)
+        }) {
+            (t.x, t.z, t.next, t.yaw, t.v) = (old.0, old.1, next, yaw, 0.0);
+            t.wait = held + 1;
+            return false;
         }
         t.next as usize >= t.way.len()
     }
@@ -1336,16 +1338,32 @@ impl World {
             })
         })
     }
+    pub(crate) fn service_at_car(&self, x: f32, z: f32, heading: f32) -> bool {
+        let (s, c) = heading.sin_cos();
+        self.services.cars.iter().take_while(|o| o.id != 0)
+            .filter(|o| (o.x - x).abs() < 9.0 && (o.z - z).abs() < 9.0)
+            .any(|o| [-1.1, -0.363, 0.363, 1.1].iter().any(|k| {
+                [-1.0, -0.33, 0.33, 1.0].iter().any(|e| {
+                    let j = e * (o.half - 1.1);
+                    (o.x + o.sin * j - x - s * k).hypot(o.z + o.cos * j - z - c * k) < 2.0
+                })
+            }))
+    }
+
     /// Whether a private car would drive into a service vehicle with this step.
-    pub(crate) fn collides(&self, from: (f32, f32), to: (f32, f32)) -> bool {
-        let l = (to.0 - from.0).hypot(to.1 - from.1).max(1e-4);
-        let (s, c) = ((to.0 - from.0) / l, (to.1 - from.1) / l);
+    pub(crate) fn collides(&self, from: (f32, f32), heading: f32, to: (f32, f32), yaw: f32) -> bool {
         self.services.cars.iter().take_while(|o| o.id != 0).any(|o| {
             if (o.x - to.0).abs() > 9.0 || (o.z - to.1).abs() > 9.0 {
                 return false;
             }
-            let gap = |p: (f32, f32)| [-1.1, 0.0, 1.1].iter().flat_map(|k| [-1.0, -0.33, 0.33, 1.0].map(|e: f32| (o.x + o.sin * e * (o.half - 1.1) - p.0 - s * k).hypot(o.z + o.cos * e * (o.half - 1.1) - p.1 - c * k))).fold(f32::MAX, f32::min);
-            gap(to) < 1.9 && gap(from) >= 1.9
+            let gap = |p: (f32, f32), angle: f32| {
+                let (s, c) = angle.sin_cos();
+                [-1.1, -0.363, 0.363, 1.1].iter().flat_map(|k| {
+                    [-1.0, -0.33, 0.33, 1.0].map(|e: f32| (o.x + o.sin * e * (o.half - 1.1) - p.0 - s * k).hypot(o.z + o.cos * e * (o.half - 1.1) - p.1 - c * k))
+                }).fold(f32::MAX, f32::min)
+            };
+            let next = gap(to, yaw);
+            next < 1.95 && next + 0.001 < gap(from, heading)
         })
     }
     /// Everything on wheels, service vehicles first.
@@ -1378,6 +1396,7 @@ impl World {
     }
     fn kerb_free(&self, p: (f32, f32)) -> bool {
         self.services.bays.iter().all(|b| (b.0 - p.0).hypot(b.1 - p.1) > 11.0)
+            && self.private_curb_clear(p.0, p.1)
     }
 
     /// Walks a worker; true on arrival.
@@ -1875,6 +1894,11 @@ impl World {
             self.abandon(t);
             return false;
         }
+        if matches!(t.phase, Out | Back) && t.wait >= 1400 {
+            // Release a blocked crew and return unfinished work to the dispatch queue.
+            self.abandon(t);
+            return false;
+        }
         t.timer += 1;
         let fast = Self::speed(t.duty);
         let s = self.site(t.road, t.aim);
@@ -2070,8 +2094,15 @@ impl World {
         self.services.shifts = fleet.iter().filter(|t| t.duty == Repair && matches!(t.phase, Out | Work)).map(|t| t.target).collect();
         self.services.claims = fleet.iter().filter(|t| matches!(t.duty, Repair | Haul)).flat_map(|t| t.crew.iter().filter(|w| matches!(w.step, CLIMB | BUSY)).map(|w| (t.target, w.bay))).collect();
         self.survey(&fleet);
+        let positions: BTreeMap<_, _> = self.services.cars.iter().enumerate().take_while(|(_, c)| c.id != 0)
+            .map(|(i, c)| (c.id, i)).collect();
         fleet.retain_mut(|t| {
             let keep = self.advance_trip(t);
+            if let Some(&i) = positions.get(&t.id) {
+                let car = &mut self.services.cars[i];
+                (car.x, car.z) = (t.x, t.z);
+                (car.sin, car.cos) = t.yaw.sin_cos();
+            }
             for w in &t.crew {
                 if let Some(c) = self.p_mut(w.who).filter(|c| c.state == State::Transit && (t.phase != Work || w.step < CLIMB)) {
                     (c.x, c.z) = (t.x, t.z);

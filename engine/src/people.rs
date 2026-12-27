@@ -1,10 +1,9 @@
 use crate::catalog::*;
 use crate::map::{CELL, DIRS};
 use crate::types::*;
-use crate::world::{World, WHEEL};
+use crate::world::{World, START_TICK, WHEEL};
 
 pub(crate) const WALK: f32 = 0.2;
-const CAR: f32 = 1.3;
 pub const WAGE: f64 = 60.0;
 
 
@@ -63,7 +62,7 @@ impl World {
             path: vec![],
             leg: 0,
             ride: Ride::Foot,
-            has_car: age >= 18.0 && r.chance(0.35),
+            has_car: age >= 18.0 && r.chance(0.35) && !self.frontier && self.tick == START_TICK,
             lane: 0,
             waited: 0,
             cooldown: 0,
@@ -98,6 +97,7 @@ impl World {
     }
 
     fn enter(&mut self, i: usize, b: Handle, door: (f32, f32), act: Act, ticks: u32) {
+        self.cancel_drive(i);
         self.release_lane(i);
         if let Some(b) = self.b_mut(b) {
             b.occupants += 1;
@@ -160,6 +160,7 @@ impl World {
         }
         let (x, z, me) = (self.people[i].x, self.people[i].z, self.ph(i));
         let outdoors = self.people[i].state != State::Inside;
+        self.inherit_car(i);
         self.report_death(i);
         self.leave(i);
         self.quit_job(i);
@@ -268,14 +269,13 @@ impl World {
     fn look(&self, i: usize) -> Look {
         let c = &self.people[i];
         match c.ride {
-            Ride::Car => Look { offset: 1.8, speed: CAR },
             Ride::Tank => Look { offset: 1.8, speed: 0.8 },
-            Ride::Foot => Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * (0.85 + (c.seed >> 4 & 7) as f32 * 0.045) },
+            Ride::Foot | Ride::Car => Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * (0.85 + (c.seed >> 4 & 7) as f32 * 0.045) },
         }
     }
 
     /// Point of the lane or pavement for a leg of the route.
-    fn waypoint(&self, i: usize, leg: usize, offset: f32) -> (f32, f32) {
+    pub(crate) fn waypoint(&self, i: usize, leg: usize, offset: f32) -> (f32, f32) {
         self.corner(&self.people[i].path, leg, offset)
     }
     pub(crate) fn corner(&self, path: &[u32], leg: usize, offset: f32) -> (f32, f32) {
@@ -314,15 +314,7 @@ impl World {
         if owner != 0 && owner != i as u32 + 1 {
             let o = &self.people[owner as usize - 1];
             if o.alive && o.lane == key {
-                // Patience runs out only when the one ahead is stuck as well.
-                if o.waited == 0 && matches!(o.state, State::Moving | State::Transit) {
-                    self.people[i].waited = 1;
-                    return false;
-                }
-                if self.people[i].waited < 90 {
-                    self.people[i].waited += 1;
-                    return false;
-                }
+                return false;
             }
         }
         self.release_lane(i);
@@ -333,6 +325,7 @@ impl World {
     }
 
     fn advance(&mut self, i: usize) {
+        if self.advance_vehicle(i) { return; }
         let look = self.look(i);
         let goal = self.people[i].goal;
         let Some(door) = self.b(goal).map(|b| b.door) else {
@@ -358,15 +351,6 @@ impl World {
             if dist > 1e-3 {
                 let take = left.min(dist);
                 let (nx, nz) = (x + dx / dist * take, z + dz / dist * take);
-                if self.people[i].ride == Ride::Car && on_road {
-                    if self.people[i].waited < 250 && (self.blocked(x, z, (dx, dz)) || self.collides((x, z), (nx, nz))) {
-                        self.people[i].waited += 1;
-                        return;
-                    }
-                    if !self.claim_lane(i, nx, nz, dx, dz) {
-                        return;
-                    }
-                }
                 let c = &mut self.people[i];
                 (c.x, c.z) = (nx, nz);
                 c.heading = dx.atan2(dz);
@@ -377,10 +361,6 @@ impl World {
             }
             if on_road {
                 self.people[i].leg += 1;
-                // The car is parked at the door, no driving over the pavement.
-                if self.people[i].ride == Ride::Car && leg + 1 == self.people[i].path.len() {
-                    return self.arrive(i, goal, door);
-                }
             } else {
                 return self.arrive(i, goal, door);
             }
@@ -428,8 +408,8 @@ impl World {
                 (a.0 - b.0).abs() + (a.1 - b.1).abs()
             })
             .sum();
-        let drive = self.people[i].has_car && cells > 14 && self.age(&self.people[i]) >= 18.0;
         let was_moving = !inside;
+        self.cancel_drive(i);
         self.release_lane(i);
         let c = &mut self.people[i];
         c.state = State::Moving;
@@ -438,16 +418,8 @@ impl World {
         c.path = path;
         c.leg = 0;
         c.waited = 0;
-        c.ride = if drive { Ride::Car } else { Ride::Foot };
-        if drive && inside {
-            let p = self.waypoint(i, 0, 1.25);
-            if self.services.cars.iter().take_while(|o| o.id != 0).any(|o| (o.x - p.0).hypot(o.z - p.1) < 7.0) {
-                // A service vehicle stands in front of the garage.
-                self.people[i].ride = Ride::Foot;
-            } else {
-                (self.people[i].x, self.people[i].z) = p;
-            }
-        }
+        c.ride = Ride::Foot;
+        self.start_drive(i, place, to, cells);
         if !was_moving {
             self.movers.push(i as u32);
         }
@@ -523,6 +495,7 @@ impl World {
                     c.hunger = (c.hunger - n * 0.5).max(0.0);
                 }
             }
+            Act::Shop if self.b(place).is_some_and(|b| self.def(b).style == crate::traffic::DEALER) => self.buy_vehicle(i, place),
             Act::Shop => {
                 let c = &self.people[i];
                 let want = 14.0 + self.dependants(i) as f32 * 7.0 - c.meals as f32;
@@ -575,7 +548,7 @@ impl World {
         for k in 0..n {
             let i = c.buildings[(start + k) % n] as usize;
             let b = &self.buildings[i];
-            if self.defs[b.kind as usize].role == role && b.progress >= 1.0 && b.fire <= 0.0 {
+            if self.defs[b.kind as usize].role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 {
                 return self.bh(i);
             }
         }
@@ -598,6 +571,7 @@ impl World {
         let age = self.age(&self.people[i]);
         let hour = self.hour();
         let alarm = self.cities.get(city.wrapping_sub(1) as usize).is_some_and(|c| c.alarm > self.tick);
+        if !alarm && self.visit_dealer(i) { return; }
         if self.b(self.people[i].home).is_none() {
             self.people[i].home = 0;
             self.find_home(i);
@@ -873,6 +847,7 @@ impl World {
         }
         let i = slot(h);
         let inside = c.state == State::Inside;
+        self.cancel_drive(i);
         self.leave(i);
         self.release_lane(i);
         let c = &mut self.people[i];
@@ -893,14 +868,14 @@ impl World {
             c.goal = 0;
         }
     }
-    pub fn drive(&mut self, h: Handle, x: f32, z: f32, heading: f32, car: bool) {
+    pub fn drive(&mut self, h: Handle, x: f32, z: f32, heading: f32, _car: bool) {
         let size = self.map.size() - 0.1;
         if let Some(c) = self.p_mut(h).filter(|c| c.state == State::Possessed) {
             if x.is_finite() && z.is_finite() && heading.is_finite() {
                 c.x = x.clamp(0.1, size);
                 c.z = z.clamp(0.1, size);
                 c.heading = heading;
-                c.ride = if car { Ride::Car } else { Ride::Foot };
+                c.ride = Ride::Foot;
             }
         }
     }

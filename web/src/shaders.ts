@@ -119,6 +119,7 @@ void main(){
     alb*=mix(1.,(.84+.3*h21(id))*mix(.55,1.,smoothstep(.004,.016+px,gap)),fade);
     alb=mix(alb,vec3(.30,.20,.16)*(.85+.3*h21(id)),step(.24,edge)*step(edge,.74)*.75);}
    alb*=.88+.22*ns(w*.7);
+
   }
   if(u_night>.02&&dist<700.)for(int k=0;k<5;k++){vec2 l;ivec2 o=k==0?ivec2(0):k==1?ivec2(1,0):k==2?ivec2(-1,0):k==3?ivec2(0,1):ivec2(0,-1);
    if(lampAt(c+o,l)){l-=w;glow+=alb*vec3(1.,.74,.42)*2.3*u_night/(1.+dot(l,l)*.07)*smoothstep(15.,9.,length(l));}}
@@ -390,7 +391,7 @@ void main(){
   v_c=slot==0?skin:slot==1?hair:slot==2?top:slot==3?tr:slot==4?vec3(.15,.12,.1):slot==5?vec3(.08):vec3(.2);
  }else if(u_class==2){
   float t=r1(seed,3u);v_c=slot==2?(t<.25?vec3(.86):t<.45?vec3(.13,.14,.16):t<.6?vec3(.5,.53,.56):t<.72?vec3(.62,.13,.11):t<.84?vec3(.14,.27,.5):t<.93?vec3(.24,.38,.27):vec3(.8,.6,.2)):slot==5?vec3(.07):slot==6?vec3(.10,.13,.16):slot==7?vec3(1.,.95,.8):vec3(.7,.06,.04);
-  if(slot==7)v_glow=u_nightV*5.;if(slot==8)v_glow=u_nightV*2.;
+  if(slot==7&&anim!=0)v_glow=u_nightV*5.;if(slot==8&&anim!=0)v_glow=u_nightV*2.;
  }else{v_c=slot==2?u_uniform[int(ctry)]*.85:slot==9?vec3(.22,.24,.2):vec3(.09);}
  float c=cos(ang),s=sin(ang);p.xz=vec2(p.x*c+p.z*s,-p.x*s+p.z*c);n.xz=vec2(n.x*c+n.z*s,-n.x*s+n.z*c);
  v_n=n;v_p=vec3(w.x,y,w.y)+p;gl_Position=u_vp*vec4(v_p,1.);}`;

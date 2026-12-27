@@ -43,7 +43,7 @@ impl World {
             let d2 = rx * rx + rz * rz;
             let follow = h == v.follow;
             let behind = d2 > 900.0 && rx * v.dx + rz * v.dz < -0.1 * d2.sqrt();
-            if !c.alive || matches!(c.state, State::Inside | State::Transit) || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
+            if !c.alive || c.ride == Ride::Car || matches!(c.state, State::Inside | State::Transit) || !follow && (d2 > v.far * v.far || behind) || total >= v.limit {
                 continue;
             }
             total += 1;
@@ -80,6 +80,23 @@ impl World {
             let (px, pz) = if c.shown.2 + 1 == frame { (c.shown.0, c.shown.1) } else { (c.x, c.z) };
             c.shown = (c.x, c.z, frame);
             lists[list].extend([bits(px), bits(pz), bits(c.x), bits(c.z), h, packed]);
+        }
+        // The same registration and paint follow the vehicle while parked or driving.
+        let car_far = v.far.min(900.0);
+        for (id, car) in self.traffic.vehicles.iter_mut().enumerate() {
+            let (rx, rz) = (car.x - v.x, car.z - v.z);
+            let d2 = rx * rx + rz * rz;
+            if d2 > car_far * car_far || d2 > 900.0 && rx * v.dx + rz * v.dz < -0.1 * d2.sqrt() || total >= v.limit {
+                continue;
+            }
+            total += 1;
+            let (px, pz) = if car.shown.2 + 1 == frame { (car.shown.0, car.shown.1) } else { (car.x, car.z) };
+            car.shown = (car.x, car.z, frame);
+            let tag = 0x8000_0000 | id as u32 + 1;
+            let angle = (car.heading / std::f32::consts::TAU).rem_euclid(1.0);
+            let moving = car.driving();
+            let packed = (angle * 256.0) as u32 & 255 | u32::from(moving) << 8 | ((crate::rng::hash(id as u32) & 0xfff) << 12);
+            lists[2].extend([bits(px), bits(pz), bits(car.x), bits(car.z), tag, packed]);
         }
         for (k, l) in lists.iter().enumerate() {
             out[4 + k] = l.len() as u32 / 6;
@@ -145,6 +162,10 @@ impl World {
             }
         }
         out[24] = self.buildings.len() as u32;
+        out[27] = self.traffic.vehicles.len() as u32;
+        if let Some(id) = self.active_car(v.follow) {
+            out[28] = 0x8000_0000 | id as u32 + 1;
+        }
     }
 
     /// One byte per building slot: power, fire and how many people are in.
@@ -205,7 +226,7 @@ impl World {
                 b.w as u32,
                 b.d as u32,
                 b.floors as u32,
-                b.side as u32,
+                b.side as u32 | ((self.parking_entrance(self.bh(slot as usize)).unwrap_or_default() as i16 as u16 as u32) << 8),
                 b.seed,
                 bits(b.y),
                 bits(b.progress),
@@ -268,7 +289,7 @@ impl World {
                 };
                 write!(
                     s,
-                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}]}}"#,
+                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"vehicleLimit":{},"motorKinds":[{},{},{}]}}"#,
                     self.frontier,
                     self.tick,
                     self.day(),
@@ -281,13 +302,15 @@ impl World {
                     self.total_money(),
                     self.minted,
                     list(self.cities.len(), &|i| self.cities[i].alive),
-                    list(self.countries.len(), &|i| self.countries[i].alive)
+                    list(self.countries.len(), &|i| self.countries[i].alive),
+                    self.traffic.vehicles.len(), crate::traffic::MAX_CARS,
+                    self.motor_kind(27), self.motor_kind(28), self.motor_kind(29)
                 )
             }
             1 => match self.p(id) {
                 Some(c) => write!(
                     s,
-                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{}}}"#,
+                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{}}}"#,
                     self.person_name(id),
                     c.male,
                     self.age(c),
@@ -311,7 +334,9 @@ impl World {
                     c.mother,
                     c.father,
                     c.children,
-                    c.has_car
+                    c.has_car,
+                    self.traffic.owned.get(&id).map_or(0, |&k| k + 1),
+                    self.active_car(id).map_or(0, |k| k + 1)
                 ),
                 None => write!(s, "null"),
             },
@@ -330,7 +355,7 @@ impl World {
                     let (choice, wait) = self.decision(i);
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"style":{},"parking":{},"cars":{},"reactor":{r}}}"#,
                         self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
                         self.services.cleared(id),
                         b.fault==u32::MAX,
@@ -351,7 +376,10 @@ impl World {
                         b.residents,
                         b.workers,
                         b.occupants,
-                        b.on_duty
+                        b.on_duty,
+                        self.def(b).style,
+                        if self.def(b).style == crate::traffic::PARKING { self.parking_count(id) } else { 0 },
+                        if matches!(self.def(b).style, crate::traffic::FACTORY | crate::traffic::DEALER) { self.business_cars(id) } else { 0 }
                     )
                 }
                 None => write!(s, "null"),
@@ -442,6 +470,20 @@ impl World {
                     self.map.city[k] as i32 - 1,
                     self.map.radiation[k]
                 ),
+                None => write!(s, "null"),
+            },
+            9 => match k.checked_sub(1).and_then(|i| self.traffic.vehicles.get(i)) {
+                Some(car) => {
+                    let (owner, kind) = match car.owner {
+                        crate::traffic::Owner::Citizen(h) => (h, "citizen"),
+                        crate::traffic::Owner::Business(h) => (h, "business"),
+                        crate::traffic::Owner::City(city) => (city.saturating_sub(1) as u32, "city"),
+                    };
+                    let (driver, goal, passengers) = car.trip.as_ref().map_or((0, 0, String::new()), |t| {
+                        (t.driver, t.goal, t.passengers.iter().filter(|&&h| self.p(h).is_some_and(|p| p.state == State::Transit)).map(ToString::to_string).collect::<Vec<_>>().join(","))
+                    });
+                    write!(s, r#"{{"id":{id},"x":{:.2},"z":{:.2},"owner":{owner},"ownerKind":"{kind}","driver":{driver},"goal":{goal},"passengers":[{passengers}],"parked":{},"stalled":{}}}"#, car.x, car.z, car.trip.is_none() && car.bay.is_some(), car.trip.is_none() && car.bay.is_none())
+                }
                 None => write!(s, "null"),
             },
             _ => write!(s, "null"),

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WHEEL: usize = 1024;
+pub const START_TICK: u32 = 14_400 / 24 * 7;
 
 #[derive(Serialize, Deserialize)]
 pub struct World {
@@ -15,6 +16,8 @@ pub struct World {
     pub frontier: bool,
     #[serde(skip)]
     pub services: crate::services::Dispatch,
+    #[serde(skip)]
+    pub traffic: crate::traffic::Traffic,
     pub cfg: Config,
     pub seed: u32,
     pub tick: u32,
@@ -72,9 +75,10 @@ impl World {
         World {
             frontier: false,
             services: Default::default(),
+            traffic: Default::default(),
             cfg: Config::default(),
             seed,
-            tick: 14_400 / 24 * 7,
+            tick: START_TICK,
             rng: Rng::new(seed as u64),
             map,
             roads,
@@ -276,7 +280,7 @@ impl World {
         for cz in z..z + d {
             for cx in x..x + w {
                 let i = self.map.idx(cx, cz)?;
-                if !self.map.buildable(i) {
+                if !self.map.buildable(i) || self.car_on_cell(i) {
                     return None;
                 }
                 let h = self.map.cell_height(i);
@@ -322,7 +326,11 @@ impl World {
         }
         let y = (y / n).max(0.6);
         self.map.flatten(x, z, w, d, y);
-        let seed = self.rng.next();
+        let seed = if def.style == crate::traffic::PARKING {
+            crate::rng::hash(self.seed ^ x as u32 ^ (z as u32).rotate_left(16))
+        } else {
+            self.rng.next()
+        };
         let floors = match def.role {
             Role::Home | Role::Producer if def.floors > 1 && def.w == 2 => {
                 (def.floors as i32 + (seed % (def.floors as u32 / 3 + 1)) as i32).clamp(1, 60) as u8
@@ -394,6 +402,7 @@ impl World {
             return;
         }
         let h = self.bh(i);
+        self.retire_parking(h);
         self.record_demolition(i, rubble);
         self.evict(i);
         let b = self.buildings[i].clone();
@@ -451,21 +460,29 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x0e" } else { b"MDRE\x0d" }).to_vec();
-        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans)).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x10" } else { b"MDRE\x0f" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic)).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
+        let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
         let stages = bytes.strip_prefix(b"MDRE\x0b").or_else(|| bytes.strip_prefix(b"MDRE\x0c"));
         // 0.0.17 did not know repairs bay by bay.
         let crews = bytes.strip_prefix(b"MDRE\x09").or_else(|| bytes.strip_prefix(b"MDRE\x0a"));
-        let body = modern.or(stages).or(crews).or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
-        let mut w: World = if let Some(data) = modern {
+        let body = traffic.or(modern).or(stages).or(crews).or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
+        let mut w: World = if let Some(data) = traffic {
+            let (mut world, services, works, plans, garage): (World, crate::services::Dispatch, _, _, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
+            world.services = services;
+            world.services.works = works;
+            world.services.plans = plans;
+            world.traffic = garage;
+            world
+        } else if let Some(data) = modern {
             let (mut world, services, works, plans): (World, crate::services::Dispatch, _, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
             world.services = services;
             world.services.works = works;
@@ -486,7 +503,27 @@ impl World {
             world.restore_sites();
             world
         };
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e");
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10");
+        if traffic.is_none() {
+            for def in catalog::defaults().into_iter().skip(27) {
+                if !w.defs.iter().any(|d| d.style == def.style) && w.defs.len() < 256 { w.defs.push(def); }
+            }
+            if !w.frontier {
+                for k in 0..w.cities.len() {
+                    if w.cities[k].alive { w.seed_parking(k, w.cities[k].stats.people); }
+                }
+            }
+            w.import_cars(0);
+            w.lanes.fill(0);
+            for c in &mut w.people {
+                c.lane = 0;
+                if c.ride == Ride::Car {
+                    c.ride = Ride::Foot;
+                    c.path.clear();
+                    c.leg = 0;
+                }
+            }
+        }
         w.restore_crews();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();

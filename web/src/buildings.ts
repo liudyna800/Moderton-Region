@@ -15,6 +15,7 @@ export interface Building {
   level?: number;
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
+  parkingEntrance?: number;
   y: number; progress: number; integrity: number;
   /** One byte per module: bit 0 present, bits 1-2 wear, bits 3-6 opening width (15 = fallen facade), bit 7 destroyed. */
   modules: Uint8Array;
@@ -46,7 +47,7 @@ const CONCRETE = rgb(0xa8a59d), STEEL = rgb(0x8b949c), WHITE = rgb(0xe9e9e4), RE
 const BASE: Record<number, number> = {
   3: rgb(0xd9d2c3), 4: rgb(0xcfae8c), 5: rgb(0x7f99ad), 6: rgb(0x9a9f9a), 7: rgb(0x9c4236), 8: rgb(0x7d776d), 9: rgb(0xb5aa98),
   10: rgb(0xd4d7d6), 11: rgb(0xeceeec), 12: rgb(0xd7b36c), 13: rgb(0xb5483d), 14: rgb(0x8fa3ba), 15: rgb(0xe3d7bd), 16: rgb(0xf0ebdf),
-  25: rgb(0xb9b2a6), 26: rgb(0x8798a3),
+  25: rgb(0xb9b2a6), 26: rgb(0x8798a3), 27: rgb(0x777e87), 28: rgb(0xc4d5dd),
   17: rgb(0x7c8464), 18: rgb(0x6c7556), 19: rgb(0x6f785a), 20: rgb(0x6d7276), 22: rgb(0xc9a14e),
 };
 
@@ -74,6 +75,25 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const x0 = b.x * CELL + INSET, z0 = b.z * CELL + INSET, x1 = x0 + sx * nx, z1 = z0 + sz * nz;
   const y0 = b.y, h = hash(b.seed), wall = wallColor(b.style, b.seed);
   const built = b.progress >= 1;
+  if (b.style === 29) {
+    if (!built) return;
+    const cx = (b.x + b.w / 2) * CELL, cz = (b.z + b.d / 2) * CELL;
+    const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][b.side];
+    const at = (a: number, d: number): [number, number] => [cx - dz * a + dx * d, cz + dx * a + dz * d];
+    const strip = (a0: number, d0: number, a1: number, d1: number, h: number, color: number): void => {
+      const [x0, z0] = at(a0, d0), [x1, z1] = at(a1, d1);
+      m.quad([Math.min(x0,x1), h, Math.max(z0,z1)], [Math.max(x0,x1), h, Math.max(z0,z1)],
+        [Math.max(x0,x1), h, Math.min(z0,z1)], [Math.min(x0,x1), h, Math.min(z0,z1)], [0, 1, 0], color, Mat.Concrete, [0, 0, Math.abs(x1-x0), Math.abs(z1-z0)]);
+    };
+    strip(-12, -12, 12, 12, y0 + 0.012, rgb(0x424850));
+    if (!far) for (const side of [-1, 1]) {
+      for (let x = -12; x <= 12; x += 3) {
+        if (side > 0 && Math.abs(x - (b.parkingEntrance ?? 0)) < 3) continue;
+        strip(x - 0.055, 4.45 * side, x + 0.055, 9.55 * side, y0 + 0.021, WHITE);
+      }
+    }
+    return;
+  }
   const floors = built ? b.floors : Math.min(b.floors, Math.ceil(b.progress * b.floors));
   const layer = nx * nz;
   const at = (x: number, y: number, z: number): number =>
@@ -83,7 +103,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
 
   const wallMat = !built ? Mat.Concrete : b.style === 5 ? Mat.Curtain : Mat.Wall;
   const inside = far ? null : Interior.of(b);
-  const front = b.style === 3 || b.style === 4;
+  const front = b.style === 3 || b.style === 4 || b.style === 28;
 
   if (far) {
     // The outline follows the storeys that are still there.
@@ -367,6 +387,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       porch(1.8, 2.3);
       break;
     }
+    case 28:
     case 3: case 4: {
       if (solid) {
         const c = AWNING[h % AWNING.length];
@@ -545,6 +566,11 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     case 25:
       if(solid) pitchedRoof(x1,z1,2.1,rgb(0x3f4554));
       columns(m,b,x0,x1,z0,z1,y0,ex,ez,far);porch(2,2.5);
+      break;
+    case 27:
+      if (solid) pitchedRoof(x1, z1, 1.4, rgb(0x40566a));
+      porch(3.2, 2.5);
+      units(3);
       break;
     case 26:
       if(solid) pitchedRoof(x1,z1,1.6,rgb(0x567488));

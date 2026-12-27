@@ -277,8 +277,8 @@ impl World {
         match c.ride {
             Ride::Tank => Look { offset: 1.8, speed: 0.8 },
             Ride::Foot | Ride::Car => {
-                let age = self.age(c);
-                let pace = if age < 7.0 { 0.72 } else if age > 65.0 { 0.68 } else { 0.85 + (c.seed >> 4 & 7) as f32 * 0.045 };
+                let (days, year) = (self.day() - c.born, self.cfg.year_days as i32);
+                let pace = if days < 7 * year { 0.72 } else if days > 65 * year { 0.68 } else { 0.85 + (c.seed >> 4 & 7) as f32 * 0.045 };
                 let run = if c.act == Act::Shelter { 2.3 } else { 1.0 };
                 Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * pace * run }
             }
@@ -377,18 +377,27 @@ impl World {
                 // Nobody walks along a ruler: the line sways gently and settles at every corner.
                 let sway = if on_road && dist > 3.0 && self.people[i].ride == Ride::Foot {
                     let c = &self.people[i];
-                    (self.tick as f32 * 0.035 + (c.seed & 1023) as f32).sin() * 0.11 * (dist / 12.0).min(1.0)
+                    {
+                        // A parabola close enough to a sine, for thousands of walkers.
+                        let t = ((self.tick.wrapping_mul(6) + (c.seed & 1023)) & 1023) as f32 / 512.0 - 1.0;
+                        t * (1.0 - t.abs()) * 0.44 * (dist / 12.0).min(1.0)
+                    }
                 } else {
                     0.0
                 };
                 let (dx, dz) = (dx - dz * sway, dx * sway + dz);
                 let (mut nx, mut nz) = (x + dx / dist * take, z + dz / dist * take);
                 // House walls stay an arm's length away.
-                if let Some(cell) = self.map.at(x, z).filter(|&k| on_road && self.map.building[k] == 0) {
-                    if self.map.at(nx, nz).is_some_and(|k| self.map.building[k] != 0) {
+                if on_road && self.map.at(nx, nz).is_some_and(|k| self.map.building[k] != 0) {
+                    if let Some(cell) = self.map.at(x, z).filter(|&k| self.map.building[k] == 0) {
                         let (cx, cz) = self.map.center(cell);
                         let r = CELL * 0.5 - 0.05;
                         (nx, nz) = (nx.clamp(cx - r, cx + r), nz.clamp(cz - r, cz + r));
+                        // A house has been put up across the way since it was chosen.
+                        if (nx - x).hypot(nz - z) < take * 0.3 {
+                            self.repath(i);
+                            return;
+                        }
                     }
                 }
                 let c = &mut self.people[i];
@@ -574,7 +583,7 @@ impl World {
         // First down the stairs and through the hall to the front door; the errand waits in `goal`.
         let way = self.b(place).filter(|b| inside && b.floors > 0).map(|b| {
             let floor = hash(self.people[i].seed) % b.floors as u32;
-            (30 + floor * 30).min(300) / if act == Act::Shelter { 2 } else { 1 }
+            (20 + floor * 12).min(140) / if act == Act::Shelter { 2 } else { 1 }
         });
         if let Some(way) = way.filter(|_| self.people[i].goal != to) {
             self.people[i].goal = to;

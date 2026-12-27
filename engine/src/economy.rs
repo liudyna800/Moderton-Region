@@ -5,6 +5,7 @@ use crate::types::*;
 use crate::world::World;
 
 const SALES_TAX: f64 = 0.05;
+const USED_CAR: f64 = 420.0;
 
 impl World {
     /// The state pays; when the treasury is empty it issues money, and `minted` records it.
@@ -157,10 +158,10 @@ impl World {
             self.people[i].money -= extra * 0.1;
             self.cities[k].market += extra * 0.1;
         }
-        if !self.people[i].has_car && self.people[i].money > 1500.0 {
-            self.people[i].money -= 900.0;
-            self.cities[k].market += 900.0;
-            self.people[i].has_car = true;
+        // A used car from outside the city, for those who did not wait for the dealer.
+        if !self.people[i].has_car && self.people[i].money > USED_CAR * 1.5 && (18.0..70.0).contains(&self.age(&self.people[i])) && self.settle_car(i) {
+            self.people[i].money -= USED_CAR;
+            self.cities[k].market += USED_CAR;
         }
     }
 

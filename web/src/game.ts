@@ -48,9 +48,9 @@ const TOOLS: Record<string, Tool> = {
     void map.refresh();
   } },
   country: { name: 'Страна', hint: 'Нажми на свободную землю: появится страна со столицей', use: async (h) => {
-    const c = await engine.addCountry();
-    if (c < 0) return say('Больше стран добавить нельзя');
-    if (await engine.foundCity(c, h.x, h.z, frontier ? 24 : 800) < 0) say('Здесь не хватает ровной свободной земли');
+    if (await engine.foundCity(-1, h.x, h.z, frontier ? 24 : 800) >= 0) return;
+    const w = await engine.describe(Subject.World);
+    say(w.countries.length >= 60 ? 'Больше стран добавить нельзя' : 'Здесь не хватает ровной свободной земли');
   } },
   city: { name: 'Город', hint: 'Нажми на землю: город войдёт в ближайшую страну', use: async (h) => {
     const c = await near(h);
@@ -157,7 +157,7 @@ async function citizen(id: number): Promise<void> {
   const p = await engine.describe(Subject.Citizen, id);
   if (!p) return say('Этого жителя больше нет');
   const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
-  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
     [{ label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
 }
 async function house(id: number): Promise<void> {
@@ -215,7 +215,7 @@ async function state(id: number): Promise<void> {
   const others = (await Promise.all(w.countries.filter((k: number) => k !== id).map((k: number) => engine.describe(Subject.Country, k)))) as any[];
   const enemies = others.filter((o) => c.war.includes(o.id));
   card(c.name, [['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
-    others.slice(0, 8).map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
+    others.map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
 }
 const map = atlas(engine, look, town, state);
 
@@ -231,7 +231,8 @@ function mark(): void {
 async function person(id: number, control: boolean): Promise<void> {
   if (!await engine.live(id, control)) return say('Рядом нет жителей на улице');
   group(''); $('#card').hidden = true; mark();
-  if (control) say(phone ? 'Слева джойстик, справа веди пальцем, чтобы осмотреться' : 'WASD — идти, Shift — бежать, мышь — смотреть');
+  if (control && !engine.controlling) say('Сейчас им нельзя управлять: он ранен, погиб или на выезде. Можно смотреть его глазами');
+  else if (control) say(phone ? 'Слева джойстик, справа веди пальцем, чтобы осмотреться' : 'WASD — идти, Shift — бежать, мышь — смотреть');
 }
 async function mode(m: CameraMode): Promise<void> {
   if (m === 'person') {
@@ -254,7 +255,7 @@ const store = (type: IDBTransactionMode, act: (s: IDBObjectStore) => IDBRequest)
   const r = indexedDB.open('moderton-region', 1);
   r.onupgradeneeded = () => r.result.createObjectStore('worlds');
   r.onerror = () => no(r.error);
-  r.onsuccess = () => { const q = act(r.result.transaction('worlds', type).objectStore('worlds')); q.onsuccess = () => { ok(q.result); r.result.close(); }; q.onerror = () => no(q.error); };
+  r.onsuccess = () => { const t = r.result.transaction('worlds', type), q = act(t.objectStore('worlds')); t.oncomplete = () => { ok(q.result); r.result.close(); }; t.onabort = t.onerror = () => { no(t.error ?? q.error); r.result.close(); }; };
 });
 async function save(): Promise<void> {
   try { await store('readwrite', (s) => s.put(null, 'probe')); const data = await engine.save(); await store('readwrite', (s) => s.put(data, 'main')); say('Мир сохранён'); } catch { say('Не удалось сохранить: браузер не дал место'); }
@@ -312,6 +313,8 @@ async function news(e: GameEvent): Promise<void> {
   else if (e.kind === EventKind.Meltdown) say('Авария на АЭС: реактор расплавился');
 }
 engine.onEvent = (e) => void news(e);
+engine.onLost = () => { engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
+engine.onReleased = () => say('Управление прервано: житель ранен или его забрали');
 engine.controls.onTap = async (u, v) => {
   const h = engine.pick(u, v);
   if (!h) return;

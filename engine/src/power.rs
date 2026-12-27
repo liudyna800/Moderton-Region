@@ -13,6 +13,7 @@ impl World {
         let nets = self.roads.nets + 1;
         let mut supply = vec![0.0f32; nets];
         let mut demand = vec![0.0f32; nets];
+        let mut made = vec![];
         let winter = 1.0 + self.winter() * 0.4;
         let hour = self.hour();
         let evening = if (6.0..23.0).contains(&hour) { 1.0 } else { 0.55 };
@@ -22,11 +23,13 @@ impl World {
                 continue;
             }
             let def = &self.defs[b.kind as usize];
+            let b_city = b.city;
             let net = self.roads.net[b.access as usize] as usize;
             match def.role {
                 Role::ThermalPower | Role::NuclearPower => {
                     let out = self.run_plant(i);
                     supply[net] += out;
+                    made.push((b_city, out));
                 }
                 _ if b.progress >= 1.0 => {
                     let scale = if def.role == Role::Home { winter * evening } else { winter };
@@ -65,6 +68,11 @@ impl World {
             c.stats.demand = 0.0;
             c.stats.supply = 0.0;
         }
+        for (city, out) in made {
+            if let Some(c) = self.cities.get_mut(city.wrapping_sub(1) as usize) {
+                c.stats.supply += out;
+            }
+        }
         for (_, i) in order {
             let i = i as usize;
             let b = &self.buildings[i];
@@ -79,9 +87,6 @@ impl World {
             if let Some(c) = self.cities.get_mut(b.city.wrapping_sub(1) as usize) {
                 c.stats.demand += need;
                 c.stats.dark += (!ok && need > 0.0) as u32;
-                if def.supply > 0.0 {
-                    c.stats.supply += supply[net];
-                }
             }
             self.buildings[i].powered = ok;
         }

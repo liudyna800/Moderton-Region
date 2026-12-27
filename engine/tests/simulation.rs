@@ -376,3 +376,110 @@ fn impact_affects_occupants_and_drops_debris_outside() {
     assert!(w.debris.iter().filter(|d| d.rest && d.pos[0] < g.x0).count() >= 8);
 }
 
+
+#[test]
+fn a_country_never_appears_without_a_capital() {
+    let mut w = World::new(128, 7);
+    assert_eq!(w.command(&[3.0, -1.0, -50.0, -50.0, 100.0]), -1.0);
+    assert!(w.countries.is_empty());
+    for _ in 0..60 {
+        w.add_country();
+    }
+    let (x, z) = w.city_site(20).unwrap();
+    assert!(w.command(&[3.0, -1.0, x as f64, z as f64, 100.0]) >= 0.0);
+    assert_eq!((w.countries.len(), w.countries[0].capital), (60, 1));
+}
+
+#[test]
+fn a_loaded_resident_lives_without_the_player() {
+    let mut w = World::new(128, 7);
+    w.populate(1, 1, 300);
+    let i = (0..w.people.len()).find(|&i| w.possess(w.ph(i))).unwrap();
+    let mut w = World::load(&w.save()).unwrap();
+    assert_ne!(w.people[i].state, State::Possessed);
+    for _ in 0..3000 {
+        w.step();
+    }
+    assert!(w.people[i].place != 0 || w.people[i].goal != 0);
+}
+
+#[test]
+fn trucks_keep_their_speed_and_rubble_stays_after_reload() {
+    let mut w = World::new(256, 7);
+    w.populate(1, 1, 900);
+    w.cfg.auto_war = false;
+    run(&mut w, 2400);
+    let i = w.buildings.iter().position(|b| b.alive && b.floors >= 3).unwrap();
+    let (x, z) = w.center_of(i);
+    let cell = w.map.at(x, z).unwrap();
+    w.remove_building(i, true);
+    w.brush(x, z, 40.0, 3, 0.0);
+    let (cx, cz) = w.map.xz(cell);
+    assert_eq!(w.draw_road(cx, cz, cx, cz), 0);
+    for _ in 0..6000 {
+        w.step();
+        if w.motion().iter().any(|m| m.0 > 0.3) {
+            break;
+        }
+    }
+    assert!(w.motion().iter().any(|m| m.0 > 0.3));
+    let mut c = World::load(&w.save()).unwrap();
+    assert_eq!(c.motion(), w.motion());
+    w.step();
+    c.step();
+    let at = |w: &World| w.services.fleet.iter().map(|t| (t.x, t.z)).collect::<Vec<_>>();
+    assert_eq!(at(&c), at(&w));
+}
+
+#[test]
+fn a_removed_road_is_not_rebuilt_by_an_old_order() {
+    let mut w = World::new(128, 7);
+    w.populate(1, 1, 300);
+    w.step();
+    let c = (0..w.map.road.len()).find(|&c| w.map.road[c]).unwrap();
+    w.road_repairs.insert(c as u32, w.tick + 10);
+    let (x, z) = w.map.xz(c);
+    w.command(&[6.0, x as f64, z as f64]);
+    assert!(!w.map.road[c] && w.road_repairs.is_empty());
+}
+
+#[test]
+fn an_unfinished_plant_gives_no_power_and_people_walk_around_houses() {
+    let mut w = World::new(256, 7);
+    w.populate(1, 1, 900);
+    w.cfg.auto_war = false;
+    run(&mut w, 200);
+    let (p, before) = (w.buildings.iter().position(|b| b.alive && w.def(b).role == Role::ThermalPower).unwrap(), w.cities[0].stats.supply);
+    let mut site = w.buildings[p].clone();
+    site.progress = 0.02;
+    w.buildings.push(site);
+    w.update_power();
+    assert!((w.cities[0].stats.supply - before).abs() < before * 0.2);
+    w.buildings.pop();
+    let homes: Vec<usize> = w.buildings.iter().filter(|b| b.alive).map(|b| b.access as usize).collect();
+    let path = w.map.detour(homes[0], homes[homes.len() / 2]).unwrap();
+    assert!(path.iter().all(|&c| w.map.building[c as usize] == 0));
+}
+
+#[test]
+fn walkers_never_cross_a_strange_house() {
+    let mut w = World::new(256, 7);
+    w.populate(1, 1, 1500);
+    (w.cfg.auto_war, w.cfg.auto_growth) = (false, false);
+    run(&mut w, 1500);
+    let roads: Vec<usize> = w.buildings.iter().filter(|b| b.alive).step_by(3).map(|b| b.access as usize).collect();
+    for c in roads {
+        let (x, z) = w.map.xz(c);
+        w.command(&[6.0, x as f64, z as f64]);
+    }
+    for _ in 0..40 {
+        run(&mut w, 50);
+        for p in w.people.iter().filter(|p| p.alive && p.state == State::Moving && p.ride == Ride::Foot) {
+            let Some(goal) = w.b(p.goal) else { continue };
+            let Some(house) = w.map.at(p.x, p.z).and_then(|c| w.map.building[c].checked_sub(1)) else { continue };
+            let house = &w.buildings[house as usize];
+            // Drivers cross the parking lot to their own car.
+            assert!(w.def(house).style == 29 || (house.x, house.z) == (goal.x, goal.z));
+        }
+    }
+}

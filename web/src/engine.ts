@@ -24,7 +24,7 @@ export interface Status {
 }
 export interface Hit { x: number; y: number; z: number; cell: number }
 
-const POSSESSED = 4;
+const POSSESSED = 4, CORPSE = 5;
 
 /** Entry point of Moderton Engine for Moderton Region: simulation worker + renderer + input + sound. */
 export class ModertonEngine {
@@ -34,6 +34,10 @@ export class ModertonEngine {
   readonly controls: Controls;
   onEvent: (e: GameEvent) => void = () => {};
   onError: (message: string) => void = (m) => console.error(m);
+  /** The followed person died or left the world. */
+  onLost: () => void = () => {};
+  /** The simulation took the controlled person back. */
+  onReleased: () => void = () => {};
   status: Status = { tick: 0, day: 0, hour: 0, people: 0, outdoors: 0, births: 0, deaths: 0, vehicles: 0, fps: 0, draws: 0, triangles: 0, simMs: 0, ticksPerSecond: 0 };
   followed: Followed | null = null;
 
@@ -242,11 +246,15 @@ export class ModertonEngine {
     const f = this.current ? new Float32Array(this.current.words.buffer) : null, u = this.current?.words;
     if (!f || !u || !this.followId) return;
     const c = this.camera;
-    if (u[15] === 0) { if (this.followed) { this.followed = null; } return; }
+    if (u[15] === 0 || u[15] === CORPSE) {
+      if (this.followed) { this.followed = null; this.onLost(); }
+      return;
+    }
     const prev = this.followed;
     const inside = u[21] !== 0;
     this.followed = { id: this.followId, state: u[15], x: f[16], z: f[17], heading: f[18], health: f[20], inside, driving: u[19] > 0 };
-    if (this.possessed && u[15] === POSSESSED) return this.walk(dt);
+    if (this.possessed && u[15] === POSSESSED) return this.walk(this.speedValue ? dt : 0);
+    if (this.possessed && this.body) { this.possessed = false; this.body = null; this.onReleased(); }
     // The header holds the newest position, so it is smoothed instead of interpolated.
     const t = 1 - Math.exp(-dt * 9);
     let turn = f[18] - this.heading;

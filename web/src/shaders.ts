@@ -373,21 +373,30 @@ void main(){
  if(u_class<2){
   v_glow=indoors?u_lamp:u_big>1.?.55:0.;
   float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&!down;
-  float run=anim==2?1.:0.,sp=run>0.?11.:8.;
+  float run=anim==2?1.:0.,sp=(run>0.?11.:7.4)*(child?1.2:1.)*(.94+.12*r1(seed,7u));
+  float stand=u_clock*.7+float(seed)*1.7,talk=anim==13?1.:0.;
+  // Pieces of clothing that only some people wear.
+  bool civil=!army&&!duty;
+  if(slot==11&&(!fem||!civil||r1(seed,11u)<.3)||slot==12&&(!fem||!civil||anim==7||down||r1(seed,12u)<.62)||slot==13&&(!civil||r1(seed,13u)<.5)||slot==14&&(!civil||r1(seed,14u)<(child?.45:.84)||anim==7||down)||slot==16&&(!civil||r1(seed,15u)<.86)){gl_Position=vec4(2,2,2,1);return;}
   float ph=u_clock*sp+float(seed);float s=walk?sin(ph):0.,amp=run>0.?.85:.55;
   if(limb==10){if(!army){gl_Position=vec4(2,2,2,1);return;}rx(p,n,1.25,.1,anim==3?0.:.7);}
-  if(fem&&slot==1)p.xz*=1.1,p.y=p.y<1.7?p.y-.12:p.y;
+  if(slot<4||slot>10)p.xz*=limb==0?mix(.92,fem?1.05:1.16,r1(seed,16u)):1.;
+  if(fem&&limb==0&&slot==2&&p.y>1.3)p.x*=.92;
   if(u_class==0){
-   if(limb==8||limb==9){float k=limb==8?s:-s;rx(p,n,.5,0.,walk?max(0.,-cos(ph)*(limb==8?1.:-1.))*(.7+run*.7):0.);}
+   if(limb==8||limb==9){float g=limb==8?1.:-1.;rx(p,n,.5,0.,walk?.08+max(0.,cos(ph)*g)*(.85+run*.75)+max(0.,-s*g)*.12:.03);}
+   if(slot==12&&walk)p.z+=(p.x>0.?-s:s)*amp*(1.-p.y)*.55*(abs(p.x)+.06)*3.;
    if(anim==7&&(limb==8||limb==9))rx(p,n,.5,0.,1.5);
    if(anim==7&&limb>=6&&limb<=9)rx(p,n,.9,0.,-1.5);
    if(limb>=6&&limb<=9){rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);}
-   if(limb==4||limb==5)rx(p,n,1.14,0.,anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):-.25-run*1.1);
-   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,army||anim==11?-.55:anim==9?-.4:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):k*-amp*.8);}
+   if(limb==4||limb==5)rx(p,n,1.14,0.,anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.95-.5*sin(stand*4.1+float(limb)*2.2):-.22-run*1.25-(walk?max(0.,(limb==4?-s:s))*.3:0.));
+   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,army||anim==11?-.55:anim==9?-.4:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.22*sin(stand*3.3+float(limb)*1.9):walk?k*-amp*(.62+run*.35):.03*sin(stand+float(limb)*2.6));}
+   // Shoulders turn against the hips, the head looks around.
+   if(anim!=7&&!down){float tw=walk?s*(limb==0&&p.y<1.03?-.07:.1)*(1.+run):talk*.08*sin(stand*1.7);if(limb>5)tw=0.;if(limb==1)tw=walk?sin(stand)*.12:.42*sin(stand*.6)*smoothstep(-.2,.6,sin(stand*.37));float a=cos(tw),b=sin(tw);p.xz=vec2(p.x*a+p.z*b,p.z*a-p.x*b);n.xz=vec2(n.x*a+n.z*b,n.z*a-n.x*b);}
+   if(limb==1&&talk>0.)rx(p,n,1.5,0.,.09*sin(stand*5.));
    if(anim==10&&limb<6)rx(p,n,.9,0.,.38);
   }else if(limb==6||limb==7)rx(p,n,.9,0.,(limb==6?s:-s)*-amp);
-  p.y+=walk?abs(cos(ph))*.035:sin(u_clock*1.6+float(seed))*.004;
-  if(run>0.)rx(p,n,0.,0.,.14);
+  p.y+=walk?abs(cos(ph))*(.026+run*.03)-.01:p.y>1.?sin(u_clock*1.6+float(seed))*.004:0.;if(walk)p.x+=s*-.014*p.y;else if(anim==0&&limb<6)p.x+=sin(stand*.5)*.014*p.y;
+  if(run>0.)rx(p,n,.9,0.,limb<6||limb>9?.2:0.);
   float h=child?.68:(fem?.94:1.)*(.96+r1(seed,9u)*.09);p*=h;
   if(child&&limb==1)p.xz*=1.12;
   p*=u_big;
@@ -404,7 +413,7 @@ void main(){
    hair=d==0?vec3(.85,.68,.08):d>3&&d!=9?vec3(.92,.9,.82):d==3?vec3(.05,.07,.15):hair;
    if(slot==1&&d!=1&&d!=2&&d!=9){p.xz*=1.14;p.y+=.02;}
    if((d==0||d>3&&d!=9)&&slot==2&&a_p.y>1.13&&a_p.y<1.24)top=vec3(.85,.87,.6);}
-  v_c=slot==0?skin:slot==1?hair:slot==2?top:slot==3?tr:slot==4?vec3(.15,.12,.1):slot==5?vec3(.08):vec3(.2);
+  v_c=slot==0?skin:slot==1||slot==11?hair:slot==12?mix(tr,top.zxy,.55)*.9:slot==13?mix(top.yzx*.55,vec3(.12,.14,.18),r1(seed,17u)):slot==14||slot==16?.14+.5*r1(seed,18u)*(.5+.5*cos(t*1.7+vec3(0,2.1,4.2))):slot==15?skin*vec3(.78,.5,.48):slot==10?vec3(.88):slot==2?top:slot==3?tr:slot==4?vec3(.15,.12,.1):slot==5?vec3(.08):vec3(.2);
  }else if(u_class==2){
   float t=r1(seed,3u);v_c=slot==2?(t<.25?vec3(.86):t<.45?vec3(.13,.14,.16):t<.6?vec3(.5,.53,.56):t<.72?vec3(.62,.13,.11):t<.84?vec3(.14,.27,.5):t<.93?vec3(.24,.38,.27):vec3(.8,.6,.2)):slot==5?vec3(.07):slot==6?vec3(.10,.13,.16):slot==7?vec3(1.,.95,.8):vec3(.7,.06,.04);
   if(slot==7&&anim!=0)v_glow=u_nightV*5.;if(slot==8&&anim!=0)v_glow=u_nightV*2.;

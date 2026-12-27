@@ -1,5 +1,6 @@
 use crate::catalog::*;
 use crate::map::{CELL, DIRS};
+use crate::rng::hash;
 use crate::types::*;
 use crate::world::{World, START_TICK, WHEEL};
 
@@ -106,8 +107,11 @@ impl World {
             }
         }
         let wake = self.tick + ticks.max(1);
+        let step = self.b(b).map_or(door, |b| self.doorstep(b));
         let c = &mut self.people[i];
-        (c.x, c.z) = door;
+        (c.x, c.z) = step;
+        c.goal = 0;
+        c.leg = 0;
         c.state = State::Inside;
         c.place = b;
         c.act = act;
@@ -212,7 +216,9 @@ impl World {
             if !c.alive || c.state != State::Inside {
                 continue;
             }
-            if c.wake == self.tick {
+            if c.wake == self.tick && c.goal != 0 {
+                self.depart(i as usize);
+            } else if c.wake == self.tick {
                 self.finish_activity(i as usize);
                 if self.people[i as usize].alive {
                     self.decide(i as usize);
@@ -270,7 +276,12 @@ impl World {
         let c = &self.people[i];
         match c.ride {
             Ride::Tank => Look { offset: 1.8, speed: 0.8 },
-            Ride::Foot | Ride::Car => Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * (0.85 + (c.seed >> 4 & 7) as f32 * 0.045) },
+            Ride::Foot | Ride::Car => {
+                let (days, year) = (self.day() - c.born, self.cfg.year_days as i32);
+                let pace = if days < 7 * year { 0.72 } else if days > 65 * year { 0.68 } else { 0.85 + (c.seed >> 4 & 7) as f32 * 0.045 };
+                let run = if c.act == Act::Shelter { 2.3 } else { 1.0 };
+                Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * pace * run }
+            }
         }
     }
 
@@ -343,17 +354,52 @@ impl World {
             }
             return;
         };
+        if self.people[i].place == goal {
+            return self.stroll(i, goal);
+        }
         let mut left = look.speed;
-        for _ in 0..4 {
+        for _ in 0..5 {
             let leg = self.people[i].leg as usize;
             let on_road = leg < self.people[i].path.len();
-            let (tx, tz) = if on_road { self.waypoint(i, leg, look.offset) } else { door };
+            let last = leg > self.people[i].path.len();
+            let (tx, tz) = if on_road {
+                if self.people[i].ride == Ride::Foot { self.footstep(i, leg) } else { self.waypoint(i, leg, look.offset) }
+            } else if last {
+                self.b(goal).map_or(door, |b| self.doorstep(b))
+            } else {
+                door
+            };
             let (x, z) = (self.people[i].x, self.people[i].z);
             let (dx, dz) = (tx - x, tz - z);
             let dist = (dx * dx + dz * dz).sqrt();
             if dist > 1e-3 {
                 let take = left.min(dist);
-                let (nx, nz) = (x + dx / dist * take, z + dz / dist * take);
+                // Nobody walks along a ruler: the line sways gently and settles at every corner.
+                let sway = if on_road && dist > 3.0 && self.people[i].ride == Ride::Foot {
+                    let c = &self.people[i];
+                    {
+                        // A parabola close enough to a sine, for thousands of walkers.
+                        let t = ((self.tick.wrapping_mul(6) + (c.seed & 1023)) & 1023) as f32 / 512.0 - 1.0;
+                        t * (1.0 - t.abs()) * 0.44 * (dist / 12.0).min(1.0)
+                    }
+                } else {
+                    0.0
+                };
+                let (dx, dz) = (dx - dz * sway, dx * sway + dz);
+                let (mut nx, mut nz) = (x + dx / dist * take, z + dz / dist * take);
+                // House walls stay an arm's length away.
+                if on_road && self.map.at(nx, nz).is_some_and(|k| self.map.building[k] != 0) {
+                    if let Some(cell) = self.map.at(x, z).filter(|&k| self.map.building[k] == 0) {
+                        let (cx, cz) = self.map.center(cell);
+                        let r = CELL * 0.5 - 0.05;
+                        (nx, nz) = (nx.clamp(cx - r, cx + r), nz.clamp(cz - r, cz + r));
+                        // A house has been put up across the way since it was chosen.
+                        if (nx - x).hypot(nz - z) < take * 0.3 {
+                            self.repath(i);
+                            return;
+                        }
+                    }
+                }
                 let c = &mut self.people[i];
                 (c.x, c.z) = (nx, nz);
                 c.heading = dx.atan2(dz);
@@ -362,8 +408,10 @@ impl World {
             if left <= 1e-4 {
                 return;
             }
-            if on_road {
+            if !last {
                 self.people[i].leg += 1;
+            } else if self.b(goal).is_some_and(|b| b.floors == 0 && self.def(b).role == Role::Park) {
+                return self.stroll(i, goal);
             } else {
                 return self.arrive(i, goal, door);
             }
@@ -378,9 +426,137 @@ impl World {
         // From a lot people leave through its gate.
         let lot = self.map.building[at].checked_sub(1).and_then(|b| self.buildings.get(b as usize));
         let from = lot.map_or(at, |b| b.access as usize);
-        let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to));
+        let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to, 1, 2));
         let c = &mut self.people[i];
         (c.path, c.leg) = (path.unwrap_or_default(), 0);
+    }
+
+    /// Point of the pavement or lawn this person aims for; everybody keeps a line of their own.
+    fn footstep(&self, i: usize, leg: usize) -> (f32, f32) {
+        let c = &self.people[i];
+        let cell = c.path[leg] as usize;
+        let h = hash(c.seed ^ (cell as u32).wrapping_mul(2_654_435_761));
+        let (a, b) = ((h & 255) as f32 / 255.0, (h >> 8 & 255) as f32 / 255.0);
+        if self.map.road[cell] {
+            return self.corner(&c.path, leg, 4.2 + a);
+        }
+        let (x, z) = self.map.center(cell);
+        (x + (a - 0.5) * 8.0, z + (b - 0.5) * 8.0)
+    }
+
+    /// Time spent in a park or square: from spot to spot, with stops, until it is time to go on.
+    fn stroll(&mut self, i: usize, park: Handle) {
+        if self.people[i].place != park {
+            let act = self.people[i].act;
+            let ticks = self.duration(i, act);
+            let c = &mut self.people[i];
+            (c.place, c.wake) = (park, self.tick + ticks.max(1));
+            c.path.clear();
+        }
+        if self.tick >= self.people[i].wake {
+            let c = &mut self.people[i];
+            c.joy = (c.joy + 0.25).min(1.0);
+            (c.place, c.goal, c.wake, c.leg) = (0, 0, 0, 0);
+            return;
+        }
+        let Some((x0, z0, w, d)) = self.b(park).map(|b| (b.x as f32 * CELL, b.z as f32 * CELL, b.w as f32 * CELL, b.d as f32 * CELL)) else { return };
+        let speed = self.look(i).speed * 0.7;
+        let c = &mut self.people[i];
+        let part = (self.tick.wrapping_add(c.seed)) / 260;
+        let h = hash(c.seed ^ part.wrapping_mul(7919));
+        let to = (x0 + 1.5 + (h & 1023) as f32 / 1023.0 * (w - 3.0), z0 + 1.5 + (h >> 10 & 1023) as f32 / 1023.0 * (d - 3.0));
+        let (dx, dz) = (to.0 - c.x, to.1 - c.z);
+        let far = dx.hypot(dz);
+        if far > 0.3 {
+            c.heading = dx.atan2(dz);
+            c.x += dx / far * speed.min(far);
+            c.z += dz / far * speed.min(far);
+        }
+    }
+
+    /// Runs for cover: a sound building close by, never one that lies towards the danger.
+    pub fn take_cover(&mut self, i: usize, threat: Option<(f32, f32)>) {
+        let c = &self.people[i];
+        let (me, home) = ((c.x, c.z), c.home);
+        let (cx, cz) = ((me.0 / CELL) as i32, (me.1 / CELL) as i32);
+        let far = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let mut best: Option<(f32, usize)> = None;
+        for dz in -13..=13 {
+            for dx in -13..=13 {
+                let Some(k) = self.map.idx(cx + dx, cz + dz).and_then(|k| self.map.building[k].checked_sub(1)) else { continue };
+                let b = &self.buildings[k as usize];
+                if b.progress < 1.0 || b.floors == 0 || b.fire > 0.0 || b.integrity() < 0.6 {
+                    continue;
+                }
+                let mut cost = far(me, b.door) - if self.bh(k as usize) == home { 30.0 } else { 0.0 };
+                if let Some(at) = threat {
+                    let gap = far(at, b.door);
+                    if gap < 30.0 {
+                        continue;
+                    }
+                    cost += (far(at, me) - gap).max(0.0) * 3.0;
+                }
+                if best.is_none_or(|b| cost < b.0) {
+                    best = Some((cost, k as usize));
+                }
+            }
+        }
+        let to = match best {
+            Some((_, k)) => self.bh(k),
+            None if home != 0 && threat.is_none() => home,
+            None => return,
+        };
+        let c = &self.people[i];
+        if c.act != Act::Shelter || c.goal != to {
+            self.go(i, to, Act::Shelter);
+        }
+    }
+
+    /// The front door in the wall of a house, the same one the rooms are planned around.
+    pub fn doorstep(&self, b: &Building) -> (f32, f32) {
+        if b.floors == 0 {
+            return b.door;
+        }
+        let g = b.grid();
+        let style = self.def(b).style;
+        let solid = |x: usize, z: usize| crate::destruction::shape(style, b.seed, g.nx, g.nz, g.floors, x, 0, z);
+        let (mut ax, mut az, mut bx, mut bz) = (g.nx, g.nz, 0, 0);
+        for z in 0..g.nz {
+            for x in (0..g.nx).filter(|&x| solid(x, z)) {
+                (ax, bx, az, bz) = (ax.min(x), bx.max(x), az.min(z), bz.max(z));
+            }
+        }
+        if ax > bx {
+            return b.door;
+        }
+        let along = bx - ax >= bz - az;
+        let (lo, hi, from, to) = if along { (az, bz, ax, bx) } else { (ax, bx, az, bz) };
+        let mut line = None;
+        if hi - lo >= 2 {
+            let mut best = -1.0;
+            for l in lo..=hi {
+                let mut score = -(l as f32 - (lo + hi + 1) as f32 / 2.0).abs() * 0.1 - if l == lo || l == hi { 0.5 } else { 0.0 };
+                score += (from..=to).filter(|&k| if along { solid(k, l) } else { solid(l, k) }).count() as f32;
+                if score > best {
+                    (best, line) = (score, Some(l));
+                }
+            }
+        }
+        let across = b.side % 2 == 0;
+        let (n, depth) = if across { (g.nx, g.nz) } else { (g.nz, g.nx) };
+        let middle = line.filter(|_| across != along).map_or((if across { ax + bx + 1 } else { az + bz + 1 }) as f32 / 2.0, |l| l as f32);
+        let mut best: Option<(f32, usize, usize)> = None;
+        for j in 0..n {
+            let front = (0..depth).map(|k| if matches!(b.side, 0 | 3) { k } else { depth - 1 - k }).find(|&d| if across { solid(j, d) } else { solid(d, j) });
+            let gap = (j as f32 - middle).abs();
+            if let Some(d) = front.filter(|_| best.is_none_or(|b| gap < b.0)) {
+                best = Some((gap, if across { j } else { d }, if across { d } else { j }));
+            }
+        }
+        let Some((_, x, z)) = best else { return b.door };
+        let at = g.center(x, 0, z, 0.0);
+        let (dx, dz) = DIRS[b.side as usize];
+        (at[0] + dx as f32 * g.sx * 0.5, at[2] + dz as f32 * g.sz * 0.5)
     }
 
     fn wander(&mut self, i: usize) {
@@ -404,6 +580,17 @@ impl World {
             self.enter(i, to, door, act, ticks);
             return;
         }
+        // First down the stairs and through the hall to the front door; the errand waits in `goal`.
+        let way = self.b(place).filter(|b| inside && b.floors > 0).map(|b| {
+            let floor = hash(self.people[i].seed) % b.floors as u32;
+            (20 + floor * 12).min(140) / if act == Act::Shelter { 2 } else { 1 }
+        });
+        if let Some(way) = way.filter(|_| self.people[i].goal != to) {
+            self.people[i].goal = to;
+            self.people[i].leg = act as u16;
+            self.schedule(i, self.tick + way);
+            return;
+        }
         let from = if inside {
             self.b(place).map(|b| b.access as usize)
         } else {
@@ -412,13 +599,25 @@ impl World {
                 if self.map.road[k] {
                     return Some(k);
                 }
+                if let Some(lot) = self.map.building[k].checked_sub(1) {
+                    return Some(self.buildings[lot as usize].access as usize);
+                }
                 (0..4).filter_map(|d| self.map.step(k, d)).find(|&j| self.map.road[j])
             })
         };
-        let start = if inside { from } else { self.map.at(self.people[i].x, self.people[i].z) };
-        let path = from
-            .and_then(|a| self.roads.route(&self.map, a, access))
-            .or_else(|| self.map.detour(start?, access))
+        let here = self.map.at(self.people[i].x, self.people[i].z).filter(|&k| self.map.building[k] == 0);
+        let start = here.or(from);
+        // Across the lawns when it is near, along the streets otherwise.
+        let near = start.is_some_and(|a| {
+            let (a, b) = (self.map.xz(a), self.map.xz(access));
+            (a.0 - b.0).abs() + (a.1 - b.1).abs() < 26
+        });
+        let lawns = near && (matches!(act, Act::Leisure | Act::Shelter) || self.people[i].seed % 3 == 0);
+        let path = start
+            .filter(|_| lawns)
+            .and_then(|a| self.map.detour(a, access, 3, 2))
+            .or_else(|| from.and_then(|a| self.roads.route(&self.map, a, access)))
+            .or_else(|| self.map.detour(start?, access, 1, 2))
             .unwrap_or_default();
         self.leave(i);
         let cells: i32 = path
@@ -433,15 +632,30 @@ impl World {
         self.release_lane(i);
         let c = &mut self.people[i];
         c.state = State::Moving;
+        c.place = 0;
         c.goal = to;
         c.act = act;
         c.path = path;
         c.leg = 0;
         c.waited = 0;
         c.ride = Ride::Foot;
-        self.start_drive(i, place, to, cells);
+        if act != Act::Shelter {
+            self.start_drive(i, place, to, cells);
+        }
         if !was_moving {
             self.movers.push(i as u32);
+        }
+    }
+
+    /// Steps out of the front door on the errand chosen upstairs.
+    fn depart(&mut self, i: usize) {
+        const ACTS: [Act; 11] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build];
+        let (to, act) = (self.people[i].goal, ACTS[self.people[i].leg as usize % ACTS.len()]);
+        if self.b(to).is_some() {
+            self.go(i, to, act);
+        } else {
+            self.people[i].goal = 0;
+            self.decide(i);
         }
     }
 
@@ -614,7 +828,9 @@ impl World {
             if self.people[i].state == State::Inside {
                 return self.stay(i, Act::Shelter);
             }
-            return self.go(i, shelter, Act::Shelter);
+            self.people[i].goal = 0;
+            self.take_cover(i, None);
+            return if self.people[i].goal == 0 { self.go(i, shelter, Act::Shelter) } else { () };
         }
         if health < 0.5 {
             let to = self.pick(city, Role::Hospital);

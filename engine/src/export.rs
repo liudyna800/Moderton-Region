@@ -133,7 +133,7 @@ impl World {
             for (i, c) in self.people.iter().enumerate() {
                 if c.alive && c.state == State::Inside && c.place == place && guests < 380 {
                     let child = ((self.age(c) < 14.0) as u32) << 30;
-                    out.extend([handle(i, c.gen), c.act as u32, (c.seed & 0xfff) << 12 | child | (!c.male as u32) << 31]);
+                    out.extend([handle(i, c.gen), if c.goal != 0 { 11 } else { c.act as u32 }, (c.seed & 0xfff) << 12 | child | (!c.male as u32) << 31]);
                     guests += 1;
                 }
             }

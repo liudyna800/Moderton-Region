@@ -41,6 +41,20 @@ impl World {
         Some(n as u16)
     }
 
+    /// Founds a country together with its capital, or nothing when the place does not suit.
+    pub fn settle_country(&mut self, x: i32, z: i32, people: u32) -> Option<u16> {
+        if self.cities.len() >= 1000 || !self.block_ok(x, z, (0, 0), 0) {
+            return None;
+        }
+        // Countries that never got a capital give their place away.
+        let empty = self.countries.iter().position(|c| c.alive && c.capital == 0).map(|c| c as u16);
+        let country = match empty {
+            Some(c) => c,
+            None => self.add_country()?,
+        };
+        self.found_city(country, x, z, people)
+    }
+
     fn block_ok(&self, cx: i32, cz: i32, b: (i16, i16), city: u16) -> bool {
         let (x0, z0) = (cx + b.0 as i32 * PX, cz + b.1 as i32 * PZ);
         let mut land = 0;
@@ -292,8 +306,11 @@ impl World {
             .min_by_key(|&(a,b)| (x-a-PX/2).pow(2) + (z-b-PZ/2).pow(2))?;
         let owner = self.cities.iter().filter(|c| c.alive && self.countries[c.country as usize].alive)
             .min_by_key(|c| (c.cx-x).pow(2)+(c.cz-z).pow(2)).map(|c| c.country);
-        let country = match owner { Some(c) => c, None => self.add_country()? };
-        self.found_city(country, a, b, count).map(|id| id as usize - 1)
+        match owner {
+            Some(c) => self.found_city(c, a, b, count),
+            None => self.settle_country(a, b, count),
+        }
+        .map(|id| id as usize - 1)
     }
 
     fn arrivals(&mut self, k: usize, count: u32) {

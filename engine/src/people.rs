@@ -370,6 +370,19 @@ impl World {
         }
     }
 
+    /// Finds the way to the goal again for somebody left in the middle of the city, like after a drive.
+    pub(crate) fn repath(&mut self, i: usize) {
+        let c = &self.people[i];
+        let Some(to) = self.b(c.goal).map(|b| b.access as usize) else { return };
+        let Some(at) = self.map.at(c.x, c.z) else { return };
+        // From a lot people leave through its gate.
+        let lot = self.map.building[at].checked_sub(1).and_then(|b| self.buildings.get(b as usize));
+        let from = lot.map_or(at, |b| b.access as usize);
+        let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to));
+        let c = &mut self.people[i];
+        (c.path, c.leg) = (path.unwrap_or_default(), 0);
+    }
+
     fn wander(&mut self, i: usize) {
         let r = &mut self.rng;
         let (dx, dz) = (r.range(-1.0, 1.0), r.range(-1.0, 1.0));
@@ -402,7 +415,11 @@ impl World {
                 (0..4).filter_map(|d| self.map.step(k, d)).find(|&j| self.map.road[j])
             })
         };
-        let path = from.and_then(|a| self.roads.route(&self.map, a, access)).unwrap_or_default();
+        let start = if inside { from } else { self.map.at(self.people[i].x, self.people[i].z) };
+        let path = from
+            .and_then(|a| self.roads.route(&self.map, a, access))
+            .or_else(|| self.map.detour(start?, access))
+            .unwrap_or_default();
         self.leave(i);
         let cells: i32 = path
             .windows(2)

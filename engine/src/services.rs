@@ -328,6 +328,20 @@ impl World {
         }
     }
 
+    /// Speeds and waiting times of the trucks, stored beside the fleet.
+    pub fn motion(&self) -> Vec<(f32, u16)> {
+        self.services.fleet.iter().map(|t| (t.v, t.wait)).collect()
+    }
+    pub fn restore_motion(&mut self, motion: &[(f32, u16)]) {
+        for (t, &(v, wait)) in self.services.fleet.iter_mut().zip(motion) {
+            (t.v, t.wait) = (v, wait);
+        }
+    }
+    /// Cells still under the rubble of demolished buildings.
+    pub fn heaps(&self) -> BTreeSet<u32> {
+        self.services.waste.values().filter(|w| w.left > 0).flat_map(|w| w.lot.iter().copied()).collect()
+    }
+
     /// Takes rubble from a heap and frees the ground step by step.
     fn take_waste(&mut self, h: Handle, most: u32) -> u32 {
         let before = self.services.cleared(h);
@@ -726,7 +740,6 @@ impl World {
     pub fn restore_crews(&mut self) {
         let mut fleet = std::mem::take(&mut self.services.fleet);
         for t in &mut fleet {
-            t.v = 0.0;
             for w in t.crew.iter_mut().filter(|_| t.phase == Work) {
                 if w.step >= CLIMB || t.duty == Repair {
                     (w.step, w.carry) = (0, 0);

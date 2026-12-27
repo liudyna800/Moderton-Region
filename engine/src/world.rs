@@ -188,6 +188,7 @@ impl World {
     // ---- roads and terrain ---------------------------------------------------------------
 
     pub fn set_road(&mut self, i: usize, on: bool) -> bool {
+        self.road_repairs.remove(&(i as u32));
         if on && self.map.kind.get(i)==Some(&terrain::RUBBLE) {return false;}
         if self.map.road[i] == on || (on && self.map.building[i] != 0) {
             return false;
@@ -233,6 +234,7 @@ impl World {
         let (cx, cz) = (x / CELL, z / CELL);
         let w = self.map.n + 1;
         let reach = r.ceil() as i32 + 1;
+        let heaps = self.heaps();
         for dz in -reach..=reach {
             for dx in -reach..=reach {
                 let (ix, iz) = (cx.floor() as i32 + dx, cz.floor() as i32 + dz);
@@ -247,7 +249,7 @@ impl World {
                     }
                 } else if let Some(i) = self.map.idx(ix, iz) {
                     let d = ((ix as f32 + 0.5 - cx).powi(2) + (iz as f32 + 0.5 - cz).powi(2)).sqrt() / r;
-                    if d < 1.0 && kind < terrain::COUNT && !self.map.is_water(i) && self.map.building[i] == 0 {
+                    if d < 1.0 && kind < terrain::COUNT && !self.map.is_water(i) && self.map.building[i] == 0 && !heaps.contains(&(i as u32)) {
                         self.map.kind[i] = kind.max(terrain::SAND);
                         self.map.touch(i);
                     }
@@ -258,7 +260,7 @@ impl World {
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
                     if let Some(i) = self.map.idx(cx.floor() as i32 + dx, cz.floor() as i32 + dz) {
-                        if self.map.building[i] == 0 {
+                        if self.map.building[i] == 0 && !heaps.contains(&(i as u32)) {
                             let k = self.map.natural_kind(i);
                             let keep = k == terrain::GRASS && self.map.kind[i] == terrain::FOREST;
                             if !keep {
@@ -460,15 +462,17 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x12" } else { b"MDRE\x11" }).to_vec();
-        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules)).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x14" } else { b"MDRE\x13" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion())).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
-        let rules = bytes.strip_prefix(b"MDRE\x11").or_else(|| bytes.strip_prefix(b"MDRE\x12"));
+        // 0.0.28 forgot how fast the trucks were going.
+        let motion = bytes.starts_with(b"MDRE\x13") || bytes.starts_with(b"MDRE\x14");
+        let rules = bytes.strip_prefix(b"MDRE\x13").or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
         let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
@@ -477,12 +481,17 @@ impl World {
         let crews = bytes.strip_prefix(b"MDRE\x09").or_else(|| bytes.strip_prefix(b"MDRE\x0a"));
         let body = rules.or(traffic).or(modern).or(stages).or(crews).or(frontier).or(old.as_deref()).or(bytes.strip_prefix(b"MDRE\x05")).ok_or("not a Moderton Region save or unsupported version")?;
         let mut w: World = if let Some(data) = rules {
-            let (mut world, services, works, plans, garage, traffic_rules): (World, crate::services::Dispatch, _, _, _, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
+            type Parts = (World, crate::services::Dispatch, std::collections::BTreeMap<Handle, Vec<u8>>, std::collections::BTreeMap<Handle, crate::services::Plan>, crate::traffic::Traffic, crate::traffic::TrafficRules);
+            let ((mut world, services, works, plans, garage, traffic_rules), rest): (Parts, &[u8]) = postcard::take_from_bytes(data).map_err(|_| "damaged save")?;
             world.services = services;
             world.services.works = works;
             world.services.plans = plans;
             world.traffic = garage;
             world.traffic.rules = traffic_rules;
+            if motion {
+                let speeds: Vec<(f32, u16)> = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
+                world.restore_motion(&speeds);
+            }
             world
         } else if let Some(data) = traffic {
             let (mut world, services, works, plans, garage): (World, crate::services::Dispatch, _, _, _) = postcard::from_bytes(data).map_err(|_| "damaged save")?;
@@ -512,7 +521,7 @@ impl World {
             world.restore_sites();
             world
         };
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12");
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14");
         if traffic.is_some() {
             w.repair_legacy_traffic();
         } else if rules.is_none() {
@@ -537,6 +546,18 @@ impl World {
         }
         for i in 0..w.people.len() {
             w.people[i].has_car = w.traffic.owned.contains_key(&w.ph(i));
+        }
+        // The player does not come back into a body with the save.
+        for c in w.people.iter_mut().filter(|c| c.state == State::Possessed) {
+            (c.state, c.ride, c.goal) = (State::Moving, Ride::Foot, 0);
+            c.path.clear();
+        }
+        // Rubble painted over in 0.0.28 and before.
+        for i in w.heaps() {
+            let i = i as usize;
+            if w.map.building[i] == 0 && !w.map.road[i] {
+                w.map.kind[i] = terrain::RUBBLE;
+            }
         }
         w.restore_crews();
         w.map.touch_all();

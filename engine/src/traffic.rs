@@ -396,7 +396,7 @@ impl World {
                 .at(self.people[i].x, self.people[i].z)
                 .filter(|&k| self.map.road[k])
         });
-        let mut pickup = match start_walk {
+        let mut pickup: Vec<Point> = match start_walk {
             Some(a) => match self.roads.route(&self.map, a, road) {
                 Some(path) => path
                     .iter()
@@ -405,7 +405,11 @@ impl World {
                     .collect(),
                 None => return false,
             },
-            None => vec![],
+            None => {
+                let at = self.map.at(self.people[i].x, self.people[i].z);
+                let path = at.and_then(|a| self.map.detour(a, road)).unwrap_or_default();
+                (0..path.len()).map(|i| self.corner(&path, i, 4.3)).collect()
+            }
         };
         if let Some((_, _, mut points)) = old_bay.and_then(|bay| self.bay_geometry(bay)) {
             pickup.append(&mut points);
@@ -615,6 +619,7 @@ impl World {
         if t.delivery {
             c.goal = 0;
         }
+        self.repath(i);
         for h in t.passengers {
             self.traffic.riders.remove(&h);
             if let Some(p) = self.p_mut(h) {
@@ -624,6 +629,7 @@ impl World {
                 }
                 p.ride = Ride::Foot;
                 p.leg = 0;
+                self.repath(slot(h));
             }
         }
     }
@@ -801,14 +807,13 @@ impl World {
                 }
                 return true;
             }
-            t.passengers.retain(|p| {
-                if self.people[slot(*p)].state == State::Transit {
-                    true
-                } else {
-                    self.traffic.riders.remove(p);
-                    false
-                }
-            });
+            let (aboard, late) = t.passengers.iter().partition(|&&p| self.people[slot(p)].state == State::Transit);
+            t.passengers = aboard;
+            let late: Vec<Handle> = late;
+            for p in late {
+                self.traffic.riders.remove(&p);
+                self.repath(slot(p));
+            }
             self.leave_boarding(id, &t);
             let start = self.traffic.vehicles[id].bay.take();
             if let Some(bay) = start {

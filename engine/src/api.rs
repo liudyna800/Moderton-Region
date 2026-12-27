@@ -132,7 +132,9 @@ impl World {
             3 => {
                 let first = self.people.len();
                 let people = u(4).min(20_000);
-                let Some(city) = self.found_city(u(1) as u16, i(2), i(3), people) else { return -1.0 };
+                // A negative country asks for a new one with this city as its capital.
+                let city = if n(1) < 0.0 { self.settle_country(i(2), i(3), people) } else { self.found_city(u(1) as u16, i(2), i(3), people) };
+                let Some(city) = city else { return -1.0 };
                 if !self.frontier {
                     self.seed_parking(city as usize - 1, people);
                     self.import_cars(first);
@@ -149,7 +151,10 @@ impl World {
                 made as f64
             }
             6 => {
-                let on = self.map.idx(i(1), i(2)).is_some_and(|c| self.set_road(c, false));
+                let on = self.map.idx(i(1), i(2)).is_some_and(|c| {
+                    let planned = self.road_repairs.remove(&(c as u32)).is_some();
+                    self.set_road(c, false) || planned
+                });
                 self.roads.rebuild(&self.map);
                 flag(on)
             }

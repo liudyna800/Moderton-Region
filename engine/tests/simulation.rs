@@ -554,3 +554,20 @@ fn families_have_flats_and_offices_close_for_the_night() {
     assert!(shut * 10 >= dark * 8, "{shut} of {dark} locked");
     assert_eq!(World::load(&w.save()).unwrap().flats, w.flats);
 }
+
+#[test]
+fn people_stop_to_talk_and_go_on() {
+    let mut w = World::new(256, 7);
+    w.populate(1, 1, 1500);
+    let mut met = 0;
+    for _ in 0..8000 {
+        w.step();
+        met = met.max(w.talks.len());
+        for (a, t) in &w.talks {
+            assert_eq!(w.talks[&t.0].0, *a);
+            assert!(t.2 + 2 >= w.tick || t.2 - t.1 <= 300);
+        }
+    }
+    assert!(met >= 4, "{met}");
+    assert!(w.describe(10, 0).starts_with('['));
+}

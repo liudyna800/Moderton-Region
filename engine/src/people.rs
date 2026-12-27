@@ -217,6 +217,7 @@ impl World {
     // ---- update --------------------------------------------------------------------------
 
     pub fn update_people(&mut self) {
+        self.meet();
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
         due.sort_unstable();
         due.dedup();
@@ -349,6 +350,7 @@ impl World {
 
     fn advance(&mut self, i: usize) {
         if self.advance_vehicle(i) { return; }
+        if self.talking(i) { return; }
         let look = self.look(i);
         let goal = self.people[i].goal;
         let Some(door) = self.b(goal).map(|b| b.door) else {
@@ -453,6 +455,77 @@ impl World {
         (x + (a - 0.5) * 8.0, z + (b - 0.5) * 8.0)
     }
 
+    /// Ends the conversation of this person, for both sides.
+    pub fn part(&mut self, i: usize) {
+        if self.talks.is_empty() {
+            return;
+        }
+        let me = self.ph(i);
+        if let Some((other, ..)) = self.talks.remove(&me) {
+            self.talks.remove(&other);
+        }
+    }
+    /// Stands face to face until the talk is over.
+    fn talking(&mut self, i: usize) -> bool {
+        if self.talks.is_empty() {
+            return false;
+        }
+        let Some(&(other, _, until)) = self.talks.get(&self.ph(i)) else { return false };
+        let at = self.p(other).filter(|p| p.state != State::Corpse && p.state != State::Hurt).map(|p| (p.x, p.z));
+        let Some(at) = at.filter(|_| until > self.tick) else {
+            self.part(i);
+            return false;
+        };
+        let c = &mut self.people[i];
+        c.heading = (at.0 - c.x).atan2(at.1 - c.z);
+        true
+    }
+    /// Lets two people stop for a talk; the player may start one with anybody who is on foot.
+    pub fn greet(&mut self, a: Handle, b: Handle, ticks: u32) -> bool {
+        let free = |w: &World, h: Handle| w.p(h).is_some_and(|p| matches!(p.state, State::Moving | State::Possessed) && p.ride == Ride::Foot && p.act != Act::Shelter);
+        if a == b || !free(self, a) || !free(self, b) {
+            return false;
+        }
+        self.part(slot(a));
+        self.part(slot(b));
+        let until = self.tick + ticks;
+        self.talks.insert(a, (b, self.tick, until));
+        self.talks.insert(b, (a, self.tick, until));
+        true
+    }
+    /// Those who come across each other on foot sometimes stop, friends and people in parks more often.
+    fn meet(&mut self) {
+        if self.tick % 20 != 0 {
+            return;
+        }
+        let mut seen: std::collections::BTreeMap<usize, usize> = Default::default();
+        for m in 0..self.movers.len() {
+            let i = self.movers[m] as usize;
+            let c = &self.people[i];
+            if !c.alive || c.state != State::Moving || c.ride != Ride::Foot || c.act == Act::Shelter || c.goal == 0 || self.active_car(self.ph(i)).is_some() || self.talks.contains_key(&self.ph(i)) {
+                continue;
+            }
+            let Some(cell) = self.map.at(c.x, c.z) else { continue };
+            // Nobody chats in the middle of the carriageway.
+            let (mx, mz) = self.map.center(cell);
+            if self.map.road[cell] && (c.x - mx).abs().max((c.z - mz).abs()) < 3.8 {
+                continue;
+            }
+            let Some(j) = seen.insert(cell, i) else { continue };
+            let p = &self.people[j];
+            let gap = (p.x - c.x).hypot(p.z - c.z);
+            if !(0.7..3.2).contains(&gap) || self.age(c) < 4.0 || self.age(p) < 4.0 || self.talks.contains_key(&self.ph(j)) {
+                continue;
+            }
+            let close = c.family == p.family || c.home == p.home || c.job == p.job && c.job != 0;
+            let odds = if c.place == c.goal { 0.35 } else if close { 0.2 } else { 0.05 };
+            if self.rng.chance(odds) {
+                let ticks = 140 + self.rng.below(140) as u32;
+                self.greet(self.ph(i), self.ph(j), ticks);
+            }
+        }
+    }
+
     /// Time spent in a park or square: from spot to spot, with stops, until it is time to go on.
     fn stroll(&mut self, i: usize, park: Handle) {
         if self.people[i].place != park {
@@ -473,13 +546,37 @@ impl World {
         let c = &mut self.people[i];
         let part = (self.tick.wrapping_add(c.seed)) / 260;
         let h = hash(c.seed ^ part.wrapping_mul(7919));
-        let to = (x0 + 1.5 + (h & 1023) as f32 / 1023.0 * (w - 3.0), z0 + 1.5 + (h >> 10 & 1023) as f32 / 1023.0 * (d - 3.0));
+        let mut to = (x0 + 1.5 + (h & 1023) as f32 / 1023.0 * (w - 3.0), z0 + 1.5 + (h >> 10 & 1023) as f32 / 1023.0 * (d - 3.0));
+        // Around the fountain or pond in the middle, not through it.
+        let (mx, mz) = (x0 + w * 0.5, z0 + d * 0.5);
+        {
+            let p = &mut to;
+            let (ox, oz) = (p.0 - mx, p.1 - mz);
+            let r = ox.hypot(oz);
+            if r < 3.4 {
+                let k = 3.4 / r.max(0.1);
+                *p = (mx + ox * k, mz + oz * k);
+            }
+        }
         let (dx, dz) = (to.0 - c.x, to.1 - c.z);
         let far = dx.hypot(dz);
         if far > 0.3 {
-            c.heading = dx.atan2(dz);
-            c.x += dx / far * speed.min(far);
-            c.z += dz / far * speed.min(far);
+            let (mut nx, mut nz) = (c.x + dx / far * speed.min(far), c.z + dz / far * speed.min(far));
+            let (ox, oz) = (nx - mx, nz - mz);
+            let r = ox.hypot(oz);
+            if r < 3.2 {
+                let side = if ox * dz - oz * dx > 0.0 { 1.0 } else { -1.0 };
+                (nx, nz) = (c.x - oz / r.max(0.1) * speed * side, c.z + ox / r.max(0.1) * speed * side);
+                let (ox, oz) = (nx - mx, nz - mz);
+                let k = 3.2 / ox.hypot(oz).max(0.1);
+                if k > 1.0 {
+                    let (tx, tz) = (mx + ox * k - c.x, mz + oz * k - c.z);
+                    let l = tx.hypot(tz).max(0.01);
+                    (nx, nz) = (c.x + tx / l * speed.min(l), c.z + tz / l * speed.min(l));
+                }
+            }
+            c.heading = (nx - c.x).atan2(nz - c.z);
+            (c.x, c.z) = (nx, nz);
         }
     }
 
@@ -581,6 +678,7 @@ impl World {
 
     /// Sends a person to a building along the streets.
     pub fn go(&mut self, i: usize, to: Handle, act: Act) {
+        self.part(i);
         let Some((access, door)) = self.b(to).map(|b| (b.access as usize, b.door)) else { return };
         let (inside, place) = (self.people[i].state == State::Inside, self.people[i].place);
         if inside && place == to {

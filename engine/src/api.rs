@@ -252,6 +252,14 @@ impl World {
             }
             23 if self.frontier => self.pioneers(i(1), i(2), u(3).clamp(4, 100)).map_or(-1.0, |k| k as f64),
             23 => -1.0,
+            // Conversation between two people; without the second one it ends.
+            25 if u(2) == 0 => {
+                if self.p(u(1)).is_some() {
+                    self.part(slot(u(1)));
+                }
+                1.0
+            }
+            25 => flag(self.greet(u(1), u(2), u(3).min(2000))),
             24 => self.starting_site().map_or(-1.0, |i| i as f64),
             // Nearest person outdoors, for picking with the pointer.
             21 => {

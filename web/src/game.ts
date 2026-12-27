@@ -1,3 +1,5 @@
+import { hash } from './math';
+import { answer, ASK, dialogue, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
@@ -18,6 +20,7 @@ const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башн�
 let motorKinds = [27, 28, 29];
 const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях' };
 const AIMS: Record<string, string> = { home: 'найти жильё', play: 'играть с друзьями', school: 'закончить школу', rest: 'спокойная старость', job: 'найти работу', car: 'купить машину', love: 'найти любовь', child: 'завести ребёнка', money: 'накопить денег', skill: 'стать мастером', friends: 'чаще видеть друзей' };
+const PARKS = ['Парк с фонтаном', 'Детская площадка', 'Спортплощадка', 'Парк с прудом', 'Цветочный сквер'];
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
 
 interface Tool { name: string; hint: string; drag?: boolean; use: (h: Hit) => Promise<unknown> | void }
@@ -161,7 +164,7 @@ async function citizen(id: number): Promise<void> {
   const named = async (list: number[]): Promise<string> => (await Promise.all(list.filter(Boolean).map((h) => engine.describe(Subject.Citizen, h)))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [family, friends] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends)]);
   card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', (await engine.describe(Subject.Citizen, p.host))?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
-    [{ label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
+    [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
 }
 async function house(id: number): Promise<void> {
   const b = await engine.describe(Subject.Building, id);
@@ -183,7 +186,8 @@ async function house(id: number): Promise<void> {
   if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);
   if (b.style === 29) rows.unshift(['Занято и забронировано', `${b.parking} из 14`]);
   if (b.style === 27 || b.style === 28) rows.unshift(['Машин в наличии', num(b.cars)]);
-  card(BUILDINGS[b.style >= 27 ? b.style : b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
+  const parkName = b.style === 21 ? PARKS[hash(engine.renderer.buildings.get(id & 0xfffff)?.seed ?? 0) % 5] : null;
+  card(parkName ?? BUILDINGS[b.style >= 27 ? b.style : b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
 }
 async function vehicle(id: number): Promise<void> {
   const v = await engine.describe(Subject.Vehicle, id);
@@ -316,6 +320,58 @@ async function news(e: GameEvent): Promise<void> {
   else if (e.kind === EventKind.CityFounded) say(`Основан город ${await name(Subject.City, e.a)}`);
   else if (e.kind === EventKind.Meltdown) say('Авария на АЭС: реактор расплавился');
 }
+// ---- conversations --------------------------------------------------------------------------------
+
+const bubbles = document.createElement('div');
+bubbles.id = 'bubbles'; document.body.append(bubbles);
+const known = new Map<number, Promise<any>>();
+const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id))); } return p; };
+const scripts = new Map<string, { lines: Line[]; from: number }>();
+let listening = false;
+async function listen(): Promise<void> {
+  const c = engine.camera, walk = c.mode === 'person' || c.mode === 'free';
+  if (listening || !(walk || c.mode === 'iso' && c.zoom < 110)) { if (!listening) bubbles.replaceChildren(); return; }
+  listening = true;
+  try {
+    const now = performance.now() / 1000, [ex, ez] = walk ? [c.eye[0], c.eye[2]] : [c.x, c.z], shown: HTMLElement[] = [];
+    const list = ((await engine.describe(Subject.Talks)) as [number, number, number, number, number, number, number, string][])
+      .map(([a, b, start, ax, az, bx, bz, place]) => ({ a, b, start, place, at: [[ax, engine.renderer.surface(ax, az), az], [bx, engine.renderer.surface(bx, bz), bz]] }));
+    const inside = engine.renderer.occupants;
+    if (walk) for (const [a, b, start] of inside.chats(now)) { const p = inside.people.get(a)!, q = inside.people.get(b)!; if (Math.abs(p.y + 1.6 - c.eye[1]) < 1.6) list.push({ a, b, start, place: '', at: [[p.x, p.y, p.z], [q.x, q.y, q.z]] }); }
+    const near = list.map((t) => ({ ...t, d: Math.hypot(t.at[0][0] - ex, t.at[0][2] - ez) })).filter((t) => t.d < (walk ? 26 : 45) && t.a !== talkingTo && t.b !== talkingTo).sort((p, q) => p.d - q.d).slice(0, 4);
+    for (const t of near) {
+      const key = `${t.a}:${t.b}:${t.start}`;
+      let s = scripts.get(key);
+      if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([who(t.a), who(t.b)]); scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
+      const k = Math.floor((now - s.from) / 3.6), line = s.lines[k];
+      if (!line) continue;
+      const [x, y, z] = t.at[line.who], p = engine.screen(x, y + 2.05, z);
+      if (!p) continue;
+      const el = document.createElement('p'); el.textContent = line.text; el.style.left = `${p[0]}px`; el.style.top = `${p[1]}px`; shown.push(el);
+    }
+    bubbles.replaceChildren(...shown);
+  } finally { listening = false; }
+}
+setInterval(() => void listen(), 250);
+
+let talkingTo = 0;
+async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promise<void> {
+  const p = await engine.describe(Subject.Citizen, id);
+  if (!p || p.state === 'Corpse') return say('С ним уже не поговорить');
+  if (p.act === 'Sleep') return say(`${p.name} спит, не стоит будить`);
+  if (p.act === 'Shelter') return say(`${p.name} прячется, сейчас не до разговоров`);
+  const me = engine.controlling ? engine.followed_ : 0;
+  if (me && me !== id) void engine.command(25, me, id, 1200);
+  talkingTo = id;
+  const names = async (l: number[]): Promise<string> => (await Promise.all(l.filter(Boolean).map(who))).filter(Boolean).map((q: any) => q.name).join(', ');
+  const [job, family, friends] = await Promise.all([p.job ? engine.describe(Subject.Building, p.job) : null, names([p.spouse, p.mother, p.father]), names(p.friends)]);
+  const reply = answer(topic, p, { job: job ? BUILDINGS[job.style >= 27 ? job.style : job.kind] ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
+  const rows: Row[] = [...said, ['Ты', ASK.find((a) => a[0] === topic)![1]], [p.name.split(' ')[0], reply]].slice(-8) as Row[];
+  const done = (): void => { talkingTo = 0; if (me) void engine.command(25, me, 0); };
+  card(p.name, rows, topic === 'bye' ? [{ label: 'О жителе', run: () => citizen(id) }] : ASK.map(([t, label]) => ({ label, run: () => talk(id, t, rows) })));
+  if (topic === 'bye') done(); else $('#close').addEventListener('click', done, { once: true });
+}
+
 engine.onEvent = (e) => void news(e);
 engine.onLost = () => { engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
 let knocked = 0;
@@ -325,7 +381,14 @@ engine.controls.onTap = async (u, v) => {
   const h = engine.pick(u, v);
   if (!h) return;
   if (TOOLS[tool]) return void TOOLS[tool].use(h);
-  if (engine.controlling) return;
+  if (engine.controlling) {
+    const c = engine.camera.eye, inside = engine.renderer.occupants;
+    let id = await engine.citizenNear(h.x, h.z, 2.5), best = 4;
+    if (id === engine.followed_ || Math.hypot(h.x - c[0], h.z - c[2]) > 7) id = 0;
+    if (!id) for (const [k, p] of inside.people) { const d = Math.hypot(p.x - c[0] - engine.camera.dir[0] * 1.5, p.z - c[2] - engine.camera.dir[2] * 1.5); if (Math.abs(p.y + 1.6 - c[1]) < 1.2 && d < best && k !== engine.followed_) { best = d; id = k; } }
+    if (id) void talk(id);
+    return;
+  }
   const unit=trips().find(t=>Math.hypot(t.x-h.x,t.z-h.z)<4);
   if(unit) return followTrip(unit.id);
   const car = engine.renderer.vehicleAt(h.x, h.z);

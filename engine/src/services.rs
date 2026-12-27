@@ -106,6 +106,14 @@ pub struct Hand {
     job: u8,
 }
 
+/// Who answers for a building.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Owner {
+    City,
+    Company(usize),
+    Residents,
+}
+
 /// How long the recovery of a building takes, by the severity of the damage.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Plan {
@@ -452,7 +460,9 @@ impl World {
             p.left = (0..n).map(|j| self.jobs(i, j).iter().enumerate().map(|(k, &v)| if k == 1 || k == 2 { 0 } else { v }).sum::<u32>()).sum::<u32>();
             let torn = self.scars.get(&(i as u32)).map_or(0, |s| s.iter().filter(|&&v| v > 3).count()) as f32 / n as f32;
             severity = ((1.0 - self.buildings[i].integrity()) * 1.4 + torn * 0.6).clamp(0.0, 1.0);
-            p.days = if torn == 0.0 && severity < 0.01 { 6.0 } else { 30.0 + 90.0 * severity };
+            // At most three years of twelve days for the houses of today, longer for giants.
+            let size = (n as f32 / 400.0).sqrt().max(1.0);
+            p.days = if torn == 0.0 && severity < 0.01 { 2.0 } else { (2.5 + 9.5 * severity) * size };
             p.total = p.left.max(1);
         }
         let first = (1.0 + 4.0 * severity).max(1.0 + heap as f32 / 30.0).min(5.0);
@@ -471,20 +481,103 @@ impl World {
         w.left as f32 >= w.total as f32 * (1.0 - gone)
     }
 
-    /// Poor cities rebuild slower: 0.8 with a full purse, up to 2.5 with an empty one.
+    /// Goods and wages for one job. Boards cost next to nothing, a new frame is the dearest.
+    fn job_price(state: u8) -> (f32, f64) {
+        match state {
+            4 => (0.02, 0.2),
+            2 | 5 => (0.0, 6.0),
+            3 => (0.0, 2.0),
+            6 => (2.0, 150.0),
+            7 => (0.3, 25.0),
+            10 => (0.5, 60.0),
+            _ => (0.4, 35.0),
+        }
+    }
+    /// What the rest of the repair costs.
+    pub fn repair_cost(&self, i: usize) -> f64 {
+        let g = self.buildings[i].grid();
+        let price = self.cities.get(self.buildings[i].city.wrapping_sub(1) as usize).map_or(1.0, |c| c.price[MATERIALS]) as f64;
+        (0..g.nx * g.nz * g.floors).flat_map(|j| self.jobs(i, j).into_iter().enumerate()).filter(|&(_, n)| n > 0).map(|(k, n)| {
+            let (goods, wages) = Self::job_price(k as u8 + 2);
+            n as f64 * (goods as f64 * price + wages)
+        }).sum()
+    }
+    /// Who pays for the building and how much they have.
+    pub fn owner(&self, i: usize) -> (Owner, f64) {
+        let b = &self.buildings[i];
+        if let Some(c) = (b.company as usize).checked_sub(1).and_then(|k| self.companies.get(k)).filter(|c| c.alive) {
+            return (Owner::Company(b.company as usize - 1), c.cash.max(0.0));
+        }
+        let h = self.bh(i);
+        if self.def(b).housing > 0 {
+            let (mut n, mut sum) = (0, 0.0);
+            for p in self.people.iter().filter(|p| p.alive && p.home == h && p.state != State::Corpse) {
+                n += 1;
+                sum += p.money.max(0.0);
+            }
+            if n > 0 {
+                return (Owner::Residents, sum);
+            }
+        }
+        (Owner::City, self.cities.get(b.city.wrapping_sub(1) as usize).map_or(0.0, |c| c.cash.max(0.0)))
+    }
+    /// The owner decides about the costly part: 1 at once, 2 bit by bit, 3 put off, with the days left to wait.
+    /// Rubble, boards, order and wiring are never put off. Whoever cannot pay in time is helped by the city.
+    pub fn decision(&self, i: usize) -> (u8, f32) {
+        let Some(p) = self.services.plans.get(&self.bh(i)) else { return (1, 0.0) };
+        let (owner, funds) = self.owner(i);
+        let cost = self.repair_cost(i);
+        let mood = (self.bh(i).wrapping_mul(2_654_435_761) ^ p.since.wrapping_mul(40_503)).rotate_left(11) % 100;
+        let wait = p.first + p.days * (0.15 + mood as f32 * 0.002) - (self.tick - p.since) as f32 / self.cfg.day_ticks as f32;
+        if owner != Owner::City && p.left >= p.total && wait > 0.0 && (funds < cost * 0.25 || mood < 20) {
+            (3, wait)
+        } else {
+            (if funds >= cost { 1 } else { 2 }, 0.0)
+        }
+    }
+    /// How much slower the owner's purse makes the work.
+    pub fn pace(&self, i: usize) -> f32 {
+        let (owner, funds) = self.owner(i);
+        match owner {
+            Owner::City => self.cities.get(self.buildings[i].city.wrapping_sub(1) as usize).map_or(1.0, |_| self.strain(self.buildings[i].city as usize - 1)),
+            _ => (2.0 - 1.2 * funds / self.repair_cost(i).max(1.0)).clamp(0.8, 2.0) as f32,
+        }
+    }
+    /// Takes the money from the owner; the city covers what is missing.
+    fn owner_pays(&mut self, i: usize, amount: f64) {
+        let (owner, funds) = self.owner(i);
+        let paid = if owner == Owner::City { 0.0 } else { amount.min(funds) };
+        match owner {
+            Owner::Company(k) => {
+                self.companies[k].cash -= paid;
+                self.companies[k].spent += paid;
+            }
+            Owner::Residents if paid > 0.0 => {
+                let (h, share) = (self.bh(i), paid / funds);
+                for p in self.people.iter_mut().filter(|p| p.alive && p.home == h && p.state != State::Corpse && p.money > 0.0) {
+                    p.money -= p.money * share;
+                }
+            }
+            _ => {}
+        }
+        if amount > paid {
+            self.city_pays(self.buildings[i].city, amount - paid);
+        }
+    }
+
+    /// Poor cities rebuild slower: 0.8 with a full purse, up to 2 with an empty one.
     pub fn strain(&self, k: usize) -> f32 {
         let c = &self.cities[k];
         let purse = c.cash as f32 / (c.stats.people.max(50) as f32 * 60.0);
-        (2.5 - 1.7 * purse).clamp(0.8, 2.5)
+        (2.0 - 1.2 * purse).clamp(0.8, 2.0)
     }
     /// Days until the building is whole again.
     pub fn repair_days(&self, i: usize) -> f32 {
         let state = self.repair_state(i);
         let Some(p) = self.services.plans.get(&self.bh(i)).filter(|_| state != 0) else { return 0.0 };
-        let k = self.buildings[i].city.wrapping_sub(1) as usize;
         let gone = (self.tick - p.since) as f32 / self.cfg.day_ticks as f32;
         let first = if matches!(state, 1 | 4) { (p.first - gone).max(0.5) } else { 0.0 };
-        first + p.days * p.left as f32 / p.total.max(1) as f32 * if k < self.cities.len() { self.strain(k) } else { 1.0 }
+        first.max(self.decision(i).1) + p.days * p.left as f32 / p.total.max(1) as f32 * self.pace(i)
     }
 
     /// Jobs for the next shift and the pause after it.
@@ -498,7 +591,7 @@ impl World {
             let days = (p.first - (self.tick - p.since) as f32 / day).max(0.4);
             return ((open / (days * 2.0)).ceil().clamp(6.0, 24.0) as u32, (day * 0.3) as u32);
         }
-        let days = p.days * self.strain(self.buildings[i].city as usize - 1);
+        let days = p.days * self.pace(i);
         let quota = (p.total as f32 / days).ceil().max(4.0);
         // Furniture is quickly put in order, and a bulb is hung in minutes.
         let state = self.repair_state(i);
@@ -599,25 +692,15 @@ impl World {
         if self.b(h).is_none() || k >= self.cities.len() {
             return false;
         }
-        // Boards cost next to nothing, a new frame is the dearest.
-        let (goods, wages) = match state {
-            4 => (0.02, 0.2),
-            2 | 5 => (0.0, 6.0),
-            3 if self.buildings[i].fault == u32::MAX => (1.0, 60.0),
-            3 => (0.0, 2.0),
-            6 => (2.0, 150.0),
-            7 => (0.3, 25.0),
-            10 => (0.5, 60.0),
-            _ => (0.4, 35.0),
-        };
+        let (goods, wages) = if state == 3 && self.buildings[i].fault == u32::MAX { (1.0, 60.0) } else { Self::job_price(state) };
         if goods > 0.0 && self.cities[k].stock[MATERIALS] < goods && state != 4 {
             return false;
         }
-        if goods > 0.0 {
-            self.pay_construction(k, goods);
-        }
-        self.city_pays(k as u16 + 1, wages);
-        self.cities[k].market += wages;
+        let goods = goods.min(self.cities[k].stock[MATERIALS]);
+        let bill = wages + (goods * self.cities[k].price[MATERIALS]) as f64;
+        self.owner_pays(i, bill);
+        self.cities[k].stock[MATERIALS] -= goods;
+        self.cities[k].market += bill;
         match state {
             2 => self.mark(h, j, TIDY | SWEPT),
             3 if self.buildings[i].fault == u32::MAX => self.buildings[i].fault = 0,
@@ -719,6 +802,7 @@ impl World {
         let day = (7.0..18.0).contains(&self.hour());
         let mut calls: Vec<(Duty, u16, Handle, u32, (f32, f32))> = vec![];
         let mut bases: BTreeMap<(u16, u8), Vec<Handle>> = BTreeMap::new();
+        let mut later = vec![];
         for (i, b) in self.buildings.iter().enumerate() {
             if !b.alive || b.city == 0 {
                 continue;
@@ -743,12 +827,22 @@ impl World {
                     let here = self.services.fleet.iter().any(|t| t.duty == Repair && t.target == h && matches!(t.phase, Out | Work));
                     // Builders come for a shift and leave until the next one is due.
                     if day && !here && self.services.plans.get(&h).is_none_or(|p| self.tick >= p.due) {
-                        calls.push((Repair, b.city, h, b.access, b.door));
+                        if self.repair_state(i) >= 5 && self.decision(i).0 == 3 {
+                            later.push(h);
+                        } else {
+                            calls.push((Repair, b.city, h, b.access, b.door));
+                        }
                     }
                     if here && self.needs_crane(i) {
                         calls.push((Crane, b.city, h, b.access, b.door));
                     }
                 }
+            }
+        }
+        // The owner thinks it over again in a few hours.
+        for h in later {
+            if let Some(p) = self.services.plans.get_mut(&h) {
+                p.due = self.tick + self.cfg.day_ticks / 8;
             }
         }
         for (&h, w) in &self.services.waste {

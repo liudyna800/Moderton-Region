@@ -320,15 +320,24 @@ impl World {
                     let r = b.reactor.as_ref().map_or("null".to_string(), |r| {
                         format!(r#"{{"temp":{:.1},"coolant":{:.2},"scram":{},"melted":{}}}"#, r.temp, r.coolant, r.scram, r.melted)
                     });
+                    let i = crate::types::slot(id);
+                    let (who, funds) = self.owner(i);
+                    let owner = match who {
+                        crate::services::Owner::City => (0, String::new()),
+                        crate::services::Owner::Company(k) => (1, names::company(self.companies[k].seed)),
+                        crate::services::Owner::Residents => (2, String::new()),
+                    };
+                    let (choice, wait) = self.decision(i);
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
+                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"reactor":{r}}}"#,
                         self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
                         self.services.cleared(id),
                         b.fault==u32::MAX,
                         self.repair_state(crate::types::slot(id)),
                         self.repair_days(crate::types::slot(id)),
-                        if b.city > 0 { self.strain(b.city as usize - 1) } else { 1.0 },
+                        self.pace(crate::types::slot(id)),
+                        owner.1, owner.0, funds, self.repair_cost(crate::types::slot(id)), choice, wait,
                         self.services.fleet.iter().any(|t| t.target == id && t.phase == crate::services::Phase::Work),
                         b.kind,
                         self.def(b).role,

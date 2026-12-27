@@ -569,13 +569,15 @@ type At = (x: number, y: number, z: number) => number;
 function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number, z0: number, sx: number, sz: number, top: number, color: number): void {
   const nx = b.w * 2, nz = b.d * 2, t = 0.22, h = 0.55;
   const has = (x: number, z: number): boolean => (at(x, floors - 1, z) & 1) === 1;
+  // A hole in the roof keeps its torn edge: only the outline of the house has a parapet.
+  const edge = (x: number, z: number): boolean => !(at(x, floors - 1, z) & 129);
   for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) {
     if (!has(x, z) || Interior.of(b)?.slab(z*nx+x,floors)===2) continue;
     const a = x0 + x * sx, c = a + sx, p = z0 + z * sz, q = p + sz;
-    if (!has(x, z - 1)) m.box(a, top, p, c, top + h, p + t, color, Mat.Concrete);
-    if (!has(x, z + 1)) m.box(a, top, q - t, c, top + h, q, color, Mat.Concrete);
-    if (!has(x - 1, z)) m.box(a, top, p, a + t, top + h, q, color, Mat.Concrete);
-    if (!has(x + 1, z)) m.box(c - t, top, p, c, top + h, q, color, Mat.Concrete);
+    if (edge(x, z - 1)) m.box(a, top, p, c, top + h, p + t, color, Mat.Concrete);
+    if (edge(x, z + 1)) m.box(a, top, q - t, c, top + h, q, color, Mat.Concrete);
+    if (edge(x - 1, z)) m.box(a, top, p, a + t, top + h, q, color, Mat.Concrete);
+    if (edge(x + 1, z)) m.box(c - t, top, p, c, top + h, q, color, Mat.Concrete);
   }
 }
 

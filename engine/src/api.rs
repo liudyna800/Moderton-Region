@@ -85,6 +85,9 @@ pub extern "C" fn take_buildings(limit: usize) -> usize {
 #[no_mangle]
 pub extern "C" fn describe(what: u32, id: u32) -> usize {
     with(|w, _, out| {
+        if what == 1 && w.p(id).is_some() {
+            w.flat(slot(id));
+        }
         *out = w.describe(what, id).into_bytes();
         out.len()
     })

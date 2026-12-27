@@ -77,6 +77,8 @@ pub enum Act {
     /// On site, boarding up or glazing windows.
     Repair,
     Build,
+    /// At a friend's place.
+    Visit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

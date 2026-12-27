@@ -130,10 +130,15 @@ impl World {
         let mut guests = 0;
         if let Some(b) = self.buildings.get(looked.wrapping_sub(1) as usize).filter(|b| b.occupants > 0) {
             let place = handle(looked as usize - 1, b.gen);
-            for (i, c) in self.people.iter().enumerate() {
+            for i in 0..self.people.len() {
+                let c = &self.people[i];
                 if c.alive && c.state == State::Inside && c.place == place && guests < 380 {
-                    let child = ((self.age(c) < 14.0) as u32) << 30;
-                    out.extend([handle(i, c.gen), if c.goal != 0 { 11 } else { c.act as u32 }, (c.seed & 0xfff) << 12 | child | (!c.male as u32) << 31]);
+                    // Families keep to their own flat, guests to the flat of the friend.
+                    let own = if c.home == place { Some(i) } else { self.hosts.get(&self.ph(i)).filter(|_| c.act == Act::Visit).map(|&h| slot(h)) };
+                    let flat = own.map_or(0, |k| self.flat(k) as u32 % 4095 + 1);
+                    let c = &self.people[i];
+                    let child = ((self.age(c) < 14.0) as u32) << 30 | flat;
+                    out.extend([handle(i, c.gen), if c.goal != 0 { 12 } else { c.act as u32 }, (c.seed & 0xfff) << 12 | child | (!c.male as u32) << 31]);
                     guests += 1;
                 }
             }
@@ -175,10 +180,17 @@ impl World {
     /// One byte per building slot: power, fire and how many people are in.
     pub fn building_flags(&self, out: &mut Vec<u8>) {
         out.clear();
-        out.extend(self.buildings.iter().map(|b| {
+        // Those who sleep have switched the light off.
+        let mut awake = vec![0u32; self.buildings.len()];
+        for c in self.people.iter().filter(|c| c.alive && c.state == State::Inside && c.act != Act::Sleep) {
+            if let Some(n) = awake.get_mut(slot(c.place)) {
+                *n += 1;
+            }
+        }
+        out.extend(self.buildings.iter().zip(awake).map(|(b, awake)| {
             let full = self.def(b).housing.max(self.def(b).jobs).max(1) as u32;
-            let people = (b.occupants as u32 * 15).div_ceil(full).min(15) as u8;
-            (b.powered as u8) | ((b.fire > 0.0) as u8) << 1 | ((b.fault > self.tick) as u8) << 2 | people << 4
+            let people = (awake * 15).div_ceil(full).min(15) as u8;
+            (b.powered as u8) | ((b.fire > 0.0) as u8) << 1 | ((b.fault > self.tick) as u8) << 2 | (self.locked(b) as u8) << 3 | people << 4
         }));
     }
 
@@ -314,7 +326,7 @@ impl World {
             1 => match self.p(id) {
                 Some(c) => write!(
                     s,
-                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{}}}"#,
+                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{},"flat":{},"aim":"{}","shift":{},"friends":{:?},"host":{}}}"#,
                     self.person_name(id),
                     c.male,
                     self.age(c),
@@ -340,7 +352,12 @@ impl World {
                     c.children,
                     c.has_car,
                     self.traffic.owned.get(&id).map_or(0, |&k| k + 1),
-                    self.active_car(id).map_or(0, |k| k + 1)
+                    self.active_car(id).map_or(0, |k| k + 1),
+                    self.flats.get(&self.head(slot(id))).filter(|f| f.0 == c.home).map_or(0, |f| f.1 + 1),
+                    self.aim(slot(id)),
+                    c.shift,
+                    self.friends(slot(id)),
+                    self.hosts.get(&id).copied().unwrap_or(0)
                 ),
                 None => write!(s, "null"),
             },
@@ -359,7 +376,7 @@ impl World {
                     let (choice, wait) = self.decision(i);
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"style":{},"parking":{},"cars":{},"reactor":{r}}}"#,
+                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"style":{},"parking":{},"cars":{},"locked":{},"nights":{},"reactor":{r}}}"#,
                         self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
                         self.services.cleared(id),
                         b.fault==u32::MAX,
@@ -383,7 +400,9 @@ impl World {
                         b.on_duty,
                         self.def(b).style,
                         if self.def(b).style == crate::traffic::PARKING { self.parking_count(id) } else { 0 },
-                        if matches!(self.def(b).style, crate::traffic::FACTORY | crate::traffic::DEALER) { self.business_cars(id) } else { 0 }
+                        if matches!(self.def(b).style, crate::traffic::FACTORY | crate::traffic::DEALER) { self.business_cars(id) } else { 0 },
+                        self.locked(b),
+                        self.runs_nights(b)
                     )
                 }
                 None => write!(s, "null"),

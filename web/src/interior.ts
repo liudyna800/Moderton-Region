@@ -30,7 +30,9 @@ interface Piece { x0: number; y0: number; z0: number; x1: number; y1: number; z1
 interface Pane { cell: number; side: number; type: number }
 /** Torn partition of a side, or the floor with side -1. */
 interface Tear { cell: number; side: number; color: number }
-export interface Floor { room: Int16Array; rooms: Room[]; doors: Uint8Array; solids: Solid[]; pieces: Piece[]; panes: Pane[]; tears: Tear[]; spots: Spot[] }
+/** Door leaf on its hinge; `unit` is the flat behind it, 0 for an ordinary room. */
+export interface Leaf { cell: number; side: number; floor: number; x: number; z: number; half: number; height: number; depth: number; front: boolean; unit: number; open: number }
+export interface Floor { room: Int16Array; rooms: Room[]; doors: Uint8Array; solids: Solid[]; pieces: Piece[]; panes: Pane[]; tears: Tear[]; spots: Spot[]; leaves: Leaf[] }
 
 const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
 const C = {
@@ -376,7 +378,7 @@ export class Interior {
     const known = this.outlines[y];
     if (known) return known;
     const { b, layer } = this;
-    const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], tears: [], spots: [] };
+    const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], tears: [], spots: [], leaves: [] };
     const layout = LAYOUTS[b.style] ?? LAYOUTS[b.kind] ?? FALLBACK;
     const program = y ? layout.upper : layout.ground;
     const add = (kind: RoomKind, unit: number, cells: number[]): void => {
@@ -547,11 +549,11 @@ export class Interior {
         const trim = e === 4 ? C.dark : C.wood;
         for (const k of [-1, 1]) { this.put(f, c, y, s, k * (d - 0.03), k * (d + 0.02), e === 4 ? 0.02 : 0, t, 0, h, trim); this.put(f, c, y, s, k * (d - 0.03), k * (d + 0.06), t - 0.02, t + 0.015, 0, h, trim); }
         this.put(f, c, y, s, -d, d, e === 4 ? 0.02 : 0, t, h - 0.03, h + 0.02, trim); this.put(f, c, y, s, -d - 0.06, d + 0.06, t - 0.02, t + 0.015, h - 0.031, h + 0.06, trim);
-        // The leaf stands open along the wall; one side of the opening owns it.
+        // One side of the opening owns the leaf; `writeLeaves` draws it as far open as it is.
         if (e === 4 || s < 2) {
-          const leaf = 2 * d - 0.08;
-          this.put(f, c, y, s, d + 0.01, d + 0.05, t + 0.02, t + 0.02 + leaf, 0.025, h - 0.04, e === 4 ? C.dark : C.pine);
-          for (const k of [0, 0.06]) this.put(f, c, y, s, d - 0.01 + k, d + 0.01 + k, t + leaf - 0.12, t + leaf - 0.04, 0.98, 1.01, C.steel);
+          const [cx, cz] = this.centre(c), [dx, dz] = DIR[s], n = this.next(c, s), a = f.rooms[f.room[c]].unit, q = e === 4 ? -1 : f.rooms[f.room[n]]?.unit ?? -1;
+          const unit = this.homes() && a !== q ? Math.max(a, q, 0) : 0;
+          f.leaves.push({ cell: c, side: s, floor: y, x: cx + dx * (dx ? this.sx : this.sz) / 2, z: cz + dz * (dx ? this.sx : this.sz) / 2, half: d, height: h, depth: t, front: e === 4, unit, open: 0 });
         }
       }
     }
@@ -857,6 +859,63 @@ export class Interior {
     if (!f.spots.some((s) => s.cell === c)) spot('stand', walls[0] ?? 0, 0.2, 1.3, 0, false);
   }
 
+  // ---- people and rooms ------------------------------------------------------------------------------
+
+  private homes(): boolean { return !!(LAYOUTS[this.b.style] ?? LAYOUTS[this.b.kind])?.homes; }
+  private units: [number, number][] | null = null;
+  /** Flats of the house, floor by floor; a small house is a single one. */
+  flats(): [number, number][] {
+    if (!this.units) {
+      this.units = [];
+      if (this.homes()) for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) for (const u of new Set(this.outline(y).rooms.map((r) => r.unit))) if (u > 0 && u < 900) this.units.push([y, u]);
+    }
+    return this.units;
+  }
+  room(c: number, y: number): { id: number; kind: RoomKind; unit: number; cells: number[] } | null {
+    if (c < 0 || y < 0 || y >= this.b.floors) return null;
+    const f = this.outline(y), id = f.room[c];
+    return id < 0 ? null : { id, ...f.rooms[id] };
+  }
+  /** Walls all round, no broken window, rubbish cleared away: people can work here. */
+  private fits = new Map<number, boolean[]>();
+  fit(c: number, y: number): boolean {
+    let good = this.fits.get(y);
+    if (!good) this.fits.set(y, (good = this.furnishable(this.outline(y), y)));
+    const r = this.room(c, y);
+    return !!r && good[r.id] && r.cells.every((k) => this.mess(k, y) < 2);
+  }
+  leaves(from: number, to: number): Leaf[] {
+    const out: Leaf[] = [];
+    for (let y = Math.max(0, from); y <= Math.min(this.b.floors - 1, to); y++) out.push(...this.floor(y).leaves);
+    return out;
+  }
+  /** What a shut door leaves no way through. */
+  static bar(l: Leaf): Solid {
+    const along = l.side % 2 ? 0.08 : l.half, across = l.side % 2 ? l.half : 0.08;
+    return { x0: l.x - along, x1: l.x + along, z0: l.z - across, z1: l.z + across };
+  }
+  writeLeaves(m: MeshWriter, leaves: Leaf[]): void {
+    m.slot = this.b.slot;
+    for (const l of leaves) {
+      const [dx, dz] = DIR[l.side], w = 2 * l.half - 0.08, a = l.open * 1.62, s = Math.sin(a), c = Math.cos(a), base = this.b.y + l.floor * FLOOR;
+      // From the hinge: along the leaf and across it, turning into the room.
+      const ux = -dz, uz = dx, hx = l.x - dx * l.depth * 0.5 + ux * (l.half - 0.04), hz = l.z - dz * l.depth * 0.5 + uz * (l.half - 0.04);
+      const ax = -ux * c - dx * s, az = -uz * c - dz * s, bx = -dx * c + ux * s, bz = -dz * c + uz * s;
+      m.move = [ax, 0, bx, hx, 0, 1, 0, base, az, 0, bz, hz];
+      const color = l.front ? C.dark : l.unit ? C.wood : C.pine, beyond = this.next(l.cell, l.side);
+      for (const k of [-1, 1]) {
+        // Each face takes the light of the room it looks into.
+        ({ lamp: m.lamp, flags: m.flags } = this.lighting(k > 0 || beyond < 0 || !this.present(beyond, l.floor) ? l.cell : beyond, l.floor));
+        const box = (x0: number, y0: number, x1: number, y1: number, d0: number, d1: number, tint: number): void => m.box(x0, y0, Math.min(k * d0, k * d1), x1, y1, Math.max(k * d0, k * d1), tint, In.Plain);
+        box(0, 0.02, w, l.height - 0.03, 0, 0.022, color);
+        box(0.12, 0.2, w - 0.12, 0.92, 0.022, 0.03, color); box(0.12, 1.12, w - 0.12, l.height - 0.18, 0.022, 0.03, color);
+        box(w - 0.14, 1.0, w - 0.03, 1.025, 0.045, 0.065, C.steel);
+        if (l.unit || l.front) box(w - 0.07, 1.1, w - 0.035, 1.15, 0.022, 0.034, C.gold);
+      }
+    }
+    m.move = null; m.lamp = null; m.flags = 0;
+  }
+
   // ---- moving about ---------------------------------------------------------------------------------
 
   /** Height of the floor or the stairs under a point close to `y`, or null. */
@@ -885,12 +944,13 @@ export class Interior {
   }
 
   /** Where a person moving to (x, z) from height `y` ends up standing; null when something is in the way. */
-  static step(near: Interior[], x: number, z: number, y: number, ground: Ground): number | null {
+  static step(near: Interior[], x: number, z: number, y: number, ground: Ground, barred: Solid[] = []): number | null {
     let floor: number | null = null, over = false;
     for (const i of near) {
       const c = i.cellAt(x, z), rel = y - i.b.y;
       const level = clamp(Math.floor((rel + 0.35) / FLOOR), 0, i.b.floors - 1);
       for (const s of i.floor(level).solids) if (x > s.x0 - RADIUS && x < s.x1 + RADIUS && z > s.z0 - RADIUS && z < s.z1 + RADIUS) return null;
+      for (const s of barred) if (x > s.x0 - RADIUS && x < s.x1 + RADIUS && z > s.z0 - RADIUS && z < s.z1 + RADIUS) return null;
       if (c < 0 || !i.planned(c, 0)) continue;
       // Rubble where the ground floor used to be.
       if (rel < 1 && !i.present(c, 0)) continue;

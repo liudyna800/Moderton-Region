@@ -16,7 +16,8 @@ const safe = (s: string): string => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeA
 
 const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов', 'Автозавод', 'Автосалон', 'Парковка'];
 let motorKinds = [27, 28, 29];
-const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит' };
+const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях' };
+const AIMS: Record<string, string> = { home: 'найти жильё', play: 'играть с друзьями', school: 'закончить школу', rest: 'спокойная старость', job: 'найти работу', car: 'купить машину', love: 'найти любовь', child: 'завести ребёнка', money: 'накопить денег', skill: 'стать мастером', friends: 'чаще видеть друзей' };
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
 
 interface Tool { name: string; hint: string; drag?: boolean; use: (h: Hit) => Promise<unknown> | void }
@@ -157,13 +158,16 @@ async function citizen(id: number): Promise<void> {
   const p = await engine.describe(Subject.Citizen, id);
   if (!p) return say('Этого жителя больше нет');
   const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
-  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
+  const named = async (list: number[]): Promise<string> => (await Promise.all(list.filter(Boolean).map((h) => engine.describe(Subject.Citizen, h)))).filter(Boolean).map((q: any) => q.name).join(', ');
+  const [family, friends] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends)]);
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', (await engine.describe(Subject.Citizen, p.host))?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
     [{ label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
 }
 async function house(id: number): Promise<void> {
   const b = await engine.describe(Subject.Building, id);
   if (!b) return;
   const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Работает', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет'], ['Целостность', percent(b.integrity)]];
+  if (b.workers && b.style > 2) rows.push(['Работает ночью', b.nights ? 'да, посменно' : b.locked ? 'нет, закрыто на ключ' : 'нет']);
   if(b.condemned) rows.unshift(['Состояние','Опасный, под снос']);
   if(b.rubble) rows.unshift(['Завалы', num(b.rubble) + ' (кузов вмещает 10)']);
   else if(b.cleared) rows.unshift(['Завалы','Убраны']);
@@ -314,6 +318,8 @@ async function news(e: GameEvent): Promise<void> {
 }
 engine.onEvent = (e) => void news(e);
 engine.onLost = () => { engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
+let knocked = 0;
+engine.onLocked = () => { if (performance.now() - knocked > 4000) { knocked = performance.now(); say('Дверь закрыта на ключ'); } };
 engine.onReleased = () => say('Управление прервано: житель ранен или его забрали');
 engine.controls.onTap = async (u, v) => {
   const h = engine.pick(u, v);

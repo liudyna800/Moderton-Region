@@ -181,7 +181,7 @@ uniform mat4 u_vp;out vec3 v_p;out vec3 v_n;out vec3 v_c;out vec2 v_uv;flat out 
 void main(){v_p=a_p;v_n=a_n.xyz;v_c=a_c.rgb;v_uv=a_uv;int tag=int(a_c.a*255.+.5);v_mat=tag&31;v_turn=(tag>>5)|int(a_slot>>31)<<3;v_dmg=int(a_n.w*127.+.5);v_slot=a_slot&65535u;v_info=(a_slot>>16)&32767u;gl_Position=u_vp*vec4(a_p,1.);}`;
 export const BUILDING_FS = `
 in vec3 v_p;in vec3 v_n;in vec3 v_c;in vec2 v_uv;flat in int v_mat;flat in int v_dmg;flat in uint v_slot;flat in uint v_info;flat in int v_turn;out vec4 o;
-uniform highp usampler2D u_flags;uniform ivec4 u_open,u_from;
+uniform highp usampler2D u_flags;uniform ivec4 u_open,u_from;uniform highp uint u_lit[24];uniform vec4 u_plan[4],u_base[4];
 ${NOISE}${LIGHT}
 float crack(vec2 f,vec2 lo,vec2 hi,vec2 id,float seed){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.-(vec2(h21(id+seed),h21(id+seed+4.))-.5);float a=atan(s.y,s.x)*1.6+ns(s*3.+seed*40.)*.7,l=length(s);
  float ray=abs(fract(a+seed)-.5)*l,ring=abs(fract(l*2.4+floor(a+seed)*.37)-.5),w=max(fwidth(l)*1.2,.02);
@@ -240,9 +240,15 @@ void main(){
   vec3 l=mix(u_groundCol,u_skyCol,.55)*(.42+.12*n.x+.08*n.z);
   float day=1.-u_night;
   if((v_dmg&8)!=0)l+=(u_skyCol*.55+u_sunCol*.16)*(.7+.3*n.y);
-  if(power&&(v_dmg&72)!=8)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
+  // A lamp burns where people are; where nobody has looked it follows how busy the house is.
+  vec2 at=v_p.xz+v_uv;bool on=power&&busy>0.;int known=-1;
+  for(int k=0;k<4;k++)if(u_open[k]==int(v_slot)&&u_base[k].z>.5)known=k;
+  if(known>=0){vec2 g=floor((at-u_plan[known].xy)*u_plan[known].zw);int c=int(g.y)*int(u_base[known].y)+int(g.x),y=int(floor((v_p.y-u_base[known].x+.05)/3.))-u_from[known];
+   on=power&&y>=0&&y<3&&c>=0&&c<64&&(u_lit[known*6+y*2+(c>>5)]>>uint(c&31)&1u)!=0u;}
+  else if(on)on=h21(floor(at*.7)+floor((v_p.y+.05)/3.)*17.+float(v_slot))<busy*.8+.15;
+  if(on&&(v_dmg&72)!=8)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
   for(int k=0;k<6;k++){vec3 w=u_flash[k].xyz-v_p;float r=u_flash[k].w;if(r>0.)l+=vec3(1.,.55,.22)*r*r*.5/(dot(w,w)+r*2.);}
-  vec3 c=alb*l;if(power&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(power&&v_mat==17)c=alb*1.7;
+  vec3 c=alb*l;if(on&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(on&&v_mat==17)c=alb*1.7;
   if((v_dmg&48)!=0){
    float ash=ns(q*3.)*.7+ns(q*16.)*.3;
    c=mix(c,vec3(.029,.022,.018)*(.28+ash)*l,(v_dmg&32)!=0?.96:.68+.27*ash);
@@ -272,12 +278,12 @@ void main(){
   if(win>.5&&dist<110.&&v_mat!=7){vec2 g=f+ray.xy/ray.z*.13/size;reveal=any(lessThan(g,lo))||any(greaterThan(g,hi));if(!reveal)f=g;}
   // Room behind the glass, traced as a box and painted like the real one.
   uint floor_=v_info&3u;vec3 paint=v_info>0u?pow(PAINT[int((v_info>>2)&7u)],vec3(2.2)):vec3(.5,.47,.42);
-  bool warm=live&&u_night>.05&&(fract(seed*7.3)<busy*.75+(v_mat==8?.5:.04)||seed<smoothstep(55.,18.,dist));
+  bool lamps=live&&busy>0.&&fract(seed*7.3)<busy*.8+.1,warm=lamps&&u_night>.05;
   vec3 room=paint*.5,beyond=vec3(0);float through=0.;
   if(win>0.&&dist<220.){
    vec2 p0=f*size;float tb=wide/ray.z,tu=(ray.x>0.?wide-p0.x:p0.x)/max(abs(ray.x),1e-4),tv=(ray.y>0.?2.88-p0.y:p0.y)/max(abs(ray.y),1e-4);
    float t=max(min(tb,min(tu,tv)),0.);vec3 hit=vec3(p0+ray.xy*t,ray.z*t);
-   if(t==tv){if(ray.y>0.){room=vec3(.75);if(max(abs(hit.x-wide*.5),abs(hit.z-wide*.5))<.3)room=live?vec3(3.):vec3(.8);}
+   if(t==tv){if(ray.y>0.){room=vec3(.75);if(max(abs(hit.x-wide*.5),abs(hit.z-wide*.5))<.3)room=lamps?vec3(3.):vec3(.8);}
     else room=floor_==0u?vec3(.42,.25,.12)*(.8+.3*h21(vec2(floor(hit.x/.16),7.))):floor_==1u?vec3(.6,.5,.35):vec3(.32,.31,.29);}
    else{room=paint;float u=t==tb?hit.x-wide*.5:hit.z-wide*.5,hh=hit.y;uint k=(v_info>>12)&7u;float o=(seed-.5)*1.2;
     if(k==1u&&abs(u-o)<1.&&hh<.85)room=hh<.45?vec3(.12,.07,.04):CLOTH[1+int(seed*5.9)]*CLOTH[1+int(seed*5.9)]*1.3;
@@ -304,7 +310,7 @@ void main(){
   int cloth=int((v_info>>5)&7u);bool drape=cloth>0&&min(f.x-lo.x,hi.x-f.x)*wide<.24;
   if(drape){through=0.;room=pow(CLOTH[min(cloth,6)],vec3(2.2))*(.7+.45*abs(sin(f.x*wide*45.)));}
   bool on=warm;vec3 lamp=mix(vec3(1.,.72,.4),vec3(1.,.86,.66),seed);
-  glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(live&&u_night<.05?vec3(.32,.27,.2):vec3(0)))+(on?room*lamp*u_night*1.15:vec3(0));
+  glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(lamps&&u_night<.05?vec3(.32,.27,.2):vec3(0)))+(on?room*lamp*u_night*1.15:vec3(0));
   glass=mix(glass,beyond,through);
   float fr=.04+.96*pow(1.-max(-dot(v,n),0.),5.);
   vec3 r=reflect(v,n);

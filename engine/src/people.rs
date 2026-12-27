@@ -166,6 +166,15 @@ impl World {
         let outdoors = self.people[i].state != State::Inside;
         self.inherit_car(i);
         self.report_death(i);
+        self.hosts.remove(&me);
+        if let Some(flat) = self.flats.remove(&me) {
+            // The family stays where it lives.
+            let c = &self.people[i];
+            if self.p(c.spouse).is_some_and(|p| p.home == c.home) {
+                let heir = self.people[i].spouse;
+                self.flats.insert(heir, flat);
+            }
+        }
         self.leave(i);
         self.quit_job(i);
         self.leave_home(i);
@@ -649,7 +658,7 @@ impl World {
 
     /// Steps out of the front door on the errand chosen upstairs.
     fn depart(&mut self, i: usize) {
-        const ACTS: [Act; 11] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build];
+        const ACTS: [Act; 12] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build, Act::Visit];
         let (to, act) = (self.people[i].goal, ACTS[self.people[i].leg as usize % ACTS.len()]);
         if self.b(to).is_some() {
             self.go(i, to, act);
@@ -679,7 +688,7 @@ impl World {
             Act::Home => self.rng.range(0.5, 1.5),
             Act::Eat => 0.6,
             Act::Shop => 0.4,
-            Act::Leisure => self.rng.range(1.0, 2.5),
+            Act::Leisure | Act::Visit => self.rng.range(1.0, 2.5),
             Act::Heal => 4.0,
             Act::Shelter => 0.5,
             Act::Build => 2.0,
@@ -742,6 +751,13 @@ impl World {
                 self.people[i].joy = (self.people[i].joy + 0.25).min(1.0);
                 self.buy(i, place, SERVICE, 1.0, 1.0);
             }
+            Act::Visit => {
+                self.people[i].joy = (self.people[i].joy + 0.3).min(1.0);
+                let me = self.ph(i);
+                if let Some(h) = self.hosts.remove(&me).and_then(|h| self.p_mut(h)) {
+                    h.joy = (h.joy + 0.1).min(1.0);
+                }
+            }
             Act::Study => self.people[i].skill = (self.people[i].skill + 0.002).min(2.0),
             Act::Heal => {
                 let lit = self.b(place).is_some_and(|b| b.powered);
@@ -782,11 +798,114 @@ impl World {
         for k in 0..n {
             let i = c.buildings[(start + k) % n] as usize;
             let b = &self.buildings[i];
-            if self.defs[b.kind as usize].role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 {
+            if self.defs[b.kind as usize].role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 && self.open_now(b) {
                 return self.bh(i);
             }
         }
         0
+    }
+
+    /// Works that never stop: stations and services, and every third big plant.
+    pub fn runs_nights(&self, b: &Building) -> bool {
+        let d = self.def(b);
+        d.round_the_clock || matches!(d.style, 6 | 8 | 20) && b.seed % 3 == 0
+    }
+    pub fn open_now(&self, b: &Building) -> bool {
+        let hour = self.hour();
+        self.runs_nights(b)
+            || match self.def(b).role {
+                Role::Shop => (7.0..22.0).contains(&hour),
+                Role::Meal => (7.0..23.0).contains(&hour),
+                Role::School => (7.0..17.0).contains(&hour),
+                Role::Producer | Role::Government => (6.5..19.0).contains(&hour),
+                _ => true,
+            }
+    }
+    /// The last one to leave turns the key.
+    pub fn locked(&self, b: &Building) -> bool {
+        b.progress >= 1.0 && b.occupants == 0 && self.def(b).housing == 0 && b.floors > 0 && !self.open_now(b)
+    }
+
+    /// Who keeps the household this person belongs to.
+    pub fn head(&self, i: usize) -> Handle {
+        let mut i = i;
+        for _ in 0..3 {
+            let c = &self.people[i];
+            if self.age(c) >= 25.0 {
+                break;
+            }
+            let Some(p) = [c.mother, c.father].into_iter().find(|&h| self.p(h).is_some_and(|p| p.home == c.home)) else { break };
+            i = slot(p);
+        }
+        let (c, me) = (&self.people[i], self.ph(i));
+        if self.p(c.spouse).is_some_and(|p| p.home == c.home) { me.min(c.spouse) } else { me }
+    }
+
+    /// The flat of a family. A new household takes an empty one; when there is none it moves in with friends.
+    pub fn flat(&mut self, i: usize) -> u16 {
+        let (home, head) = (self.people[i].home, self.head(i));
+        let Some(b) = self.b(home) else { return 0 };
+        if let Some(&(h, k)) = self.flats.get(&head) {
+            if h == home {
+                return k;
+            }
+        }
+        let c = &self.people[i];
+        let kin = [self.ph(i), c.spouse, c.mother, c.father].into_iter().find_map(|h| self.flats.get(&h).filter(|f| f.0 == home && h != 0));
+        if let Some(&flat) = kin {
+            self.flats.insert(head, flat);
+            return flat.1;
+        }
+        let n = if self.def(b).style == 0 { 1 } else { b.floors as u16 * b.w as u16 * b.d as u16 };
+        let gone: Vec<Handle> = self.flats.iter().filter(|(&h, v)| v.0 == home && self.p(h).is_none_or(|p| p.home != home)).map(|(&h, _)| h).collect();
+        for h in gone {
+            self.flats.remove(&h);
+        }
+        let taken: std::collections::BTreeSet<u16> = self.flats.values().filter(|v| v.0 == home).map(|v| v.1).collect();
+        let first = (hash(head) % n.max(1) as u32) as u16;
+        let k = (0..n).map(|k| (first + k) % n).find(|k| !taken.contains(k)).unwrap_or(first);
+        self.flats.insert(head, (home, k));
+        k
+    }
+
+    /// Everybody has a few friends of about the same age for life.
+    pub fn friends(&self, i: usize) -> Vec<Handle> {
+        let (c, n) = (&self.people[i], self.people.len());
+        let age = self.age(c);
+        let key = c.seed;
+        (0..24u32)
+            .map(|k| (hash(key ^ k.wrapping_mul(0x9e37)) as usize) % n)
+            .filter(|&j| j != i)
+            .filter(|&j| {
+                let p = &self.people[j];
+                p.alive && p.state != State::Corpse && p.city == c.city && p.home != c.home && (self.age(p) - age).abs() < 11.0
+            })
+            .take(4)
+            .map(|j| self.ph(j))
+            .collect()
+    }
+
+    /// What this person wants from life right now; what has been reached makes room for the next thing.
+    pub fn aim(&self, i: usize) -> &'static str {
+        let c = &self.people[i];
+        let age = self.age(c);
+        if c.home == 0 { return "home"; }
+        if age < 6.0 { return "play"; }
+        if age < 18.0 { return "school"; }
+        if age >= 65.0 { return "rest"; }
+        if c.job == 0 { return "job"; }
+        for k in 0..5 {
+            match (c.seed / 7 + k) % 5 {
+                0 if !c.has_car => return "car",
+                1 if c.spouse == 0 => return "love",
+                1 if c.children == 0 && age < 42.0 => return "child",
+                2 if c.money < 3000.0 => return "money",
+                3 if c.skill < 1.7 => return "skill",
+                4 => return "friends",
+                _ => {}
+            }
+        }
+        "money"
     }
 
     pub fn on_shift(&self, i: usize) -> bool {
@@ -860,6 +979,14 @@ impl World {
         if self.on_shift(i) {
             return self.go(i, job, Act::Work);
         }
+        // Small children go wherever their parents go for a walk.
+        if (2.0..13.0).contains(&age) {
+            let kin = [self.people[i].mother, self.people[i].father];
+            let walk = kin.iter().filter_map(|&h| self.p(h)).find(|p| p.act == Act::Leisure && p.home == home && p.goal != 0).map(|p| p.goal);
+            if let Some(to) = walk.filter(|&to| self.b(to).is_some_and(|b| self.def(b).role == Role::Park)) {
+                return self.go(i, to, Act::Leisure);
+            }
+        }
         if (6.0..18.0).contains(&age) && (7.0..13.0).contains(&hour) {
             let to = self.pick(city, Role::School);
             if to != 0 {
@@ -876,7 +1003,17 @@ impl World {
             }
         }
         if joy < 0.75 && age >= 5.0 && (9.0..22.0).contains(&hour) {
-            let role = if money > 150.0 && self.rng.chance(0.5) { Role::Meal } else { Role::Park };
+            let aim = self.aim(i);
+            let social = match aim { "friends" | "play" | "school" | "rest" => 0.5, _ => 0.25 };
+            if (10.0..21.0).contains(&hour) && age >= 8.0 && self.rng.chance(social) {
+                let awake = |h: &Handle| self.p(*h).is_some_and(|p| p.home != 0 && p.state == State::Inside && p.place == p.home && p.goal == 0 && p.act == Act::Home);
+                if let Some(h) = self.friends(i).into_iter().find(awake) {
+                    let (me, to) = (self.ph(i), self.p(h).map_or(0, |p| p.home));
+                    self.hosts.insert(me, h);
+                    return self.go(i, to, Act::Visit);
+                }
+            }
+            let role = if money > 150.0 && aim != "money" && self.rng.chance(0.5) { Role::Meal } else { Role::Park };
             let to = self.pick(city, role);
             if to != 0 {
                 return self.go(i, to, Act::Leisure);
@@ -946,7 +1083,7 @@ impl World {
             if b.progress < 1.0 || b.workers >= def.jobs || (!def.public && b.company == 0) {
                 continue;
             }
-            let shift = if def.round_the_clock {
+            let shift = if self.runs_nights(b) {
                 [6, 14, 22][b.workers as usize % 3]
             } else if matches!(def.role, Role::Shop | Role::Meal) {
                 [7, 14][b.workers as usize % 2]
@@ -1017,7 +1154,7 @@ impl World {
         if age >= 65.0 && self.people[i].job != 0 && self.people[i].rank == Rank::None {
             self.quit_job(i);
         }
-        if (18.0..50.0).contains(&age) && self.people[i].spouse == 0 && self.rng.chance(1.2 / year) {
+        if (18.0..50.0).contains(&age) && self.people[i].spouse == 0 && self.rng.chance(if self.aim(i) == "love" { 2.0 } else { 1.0 } / year) {
             self.find_spouse(i, age);
         }
         let c = &self.people[i];

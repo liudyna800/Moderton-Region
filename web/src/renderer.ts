@@ -1,9 +1,10 @@
+import { bake, type Baked, type Order } from './bake';
 import { Fleet, serviceModels } from './fleet';
 import { Interior } from './interior';
 import { Occupants } from './occupants';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, writeStreets } from './street';
-import { fireVents, smokeSources, writeBuilding, writeWreck, type Building } from './buildings';
+import { fireVents, smokeSources, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
 import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, type Vec3 } from './math';
@@ -24,7 +25,7 @@ const SHADOW = 2048;
 interface Model { vao: WebGLVertexArrayObject; count: number }
 interface Chunk {
   x: number; z: number; lo: number; hi: number;
-  vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number; shell: number;
+  vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
   street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number } | null;
   dirty: boolean; slots: Set<number>; propsDirty: boolean;
   props: { model: Model; count: number; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
@@ -189,7 +190,9 @@ export class Renderer {
     this.per = Math.ceil(size / CHUNK);
     this.heights = new Float32Array((size + 1) * (size + 1));
     this.cells = new Uint32Array(size * size);
+    for (const b of this.buildings.values()) this.freeWreck(b);
     this.buildings.clear();
+    this.waiting.clear(); this.baking.clear();
     this.occupants.clear();
     for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
     this.rooms.clear();
@@ -201,7 +204,7 @@ export class Renderer {
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
     this.chunks = [];
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
-      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, shell: 0, dirty: false, slots: new Set(), propsDirty: true, props: [], street: null });
+      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [], street: null });
     }
   }
 
@@ -318,7 +321,7 @@ export class Renderer {
     for (let k = 0; k < d[0]; k++) {
       const slot = d[at];
       const old = this.buildings.get(slot);
-      if (old) { const c = this.chunkOf(old); c.slots.delete(slot); c.dirty = true; this.buildings.delete(slot); this.smokers.delete(slot); }
+      if (old) { this.waiting.delete(old); const c = this.chunkOf(old); c.slots.delete(slot); c.dirty = true; this.buildings.delete(slot); this.smokers.delete(slot); }
       const alive = d[at + 1] === 1;
       if (alive) {
         const total = d[at + 6] * 2 * d[at + 7] * 2 * d[at + 8];
@@ -339,15 +342,27 @@ export class Renderer {
         }
         at += 17 + Math.ceil(total / 4) * (extra >>> 16 ? 4 : 3);
         if (old) this.releaseSlabs(old,b);
-        if (b.scars.some((s) => s > 1)) { b.hurt = true; b.coarse = old?.coarse; }
+        b.hurt = b.scars.some((s) => s > 1);
+        b.shellDue = true; b.roomsDue = b.hurt;
+        if (old?.handle === b.handle) {
+          b.mesh = old.mesh; b.open = old.open; b.detail = old.detail; b.asked = old.asked;
+          if (b.hurt) { b.wreck = old.wreck; old.wreck = undefined; }
+        }
+        this.waiting.add(b);
+        if (old) this.freeWreck(old);
         this.buildings.set(slot, b);
         const c = this.chunkOf(b);
         c.slots.add(slot);
         c.dirty = true;
         const smoke = smokeSources(b);
         if (smoke.length) this.smokers.set(slot, smoke);
-      } else at += 17;
+      } else { if (old) this.freeWreck(old); at += 17; }
     }
+  }
+  private freeWreck(b: Building): void {
+    if (!b.wreck) return;
+    this.gl.deleteBuffer(b.wreck.vbo); this.gl.deleteVertexArray(b.wreck.vao);
+    b.wreck = undefined;
   }
   private chunkOf(b: Building): Chunk { return this.chunks[Math.floor(b.z / CHUNK) * this.per + Math.floor(b.x / CHUNK)]; }
 
@@ -481,12 +496,12 @@ export class Renderer {
     near.forEach(([, b], k) => { this.open[k] = b.slot; this.from[k] = clamp(Math.floor((cam.eye[1] - b.y) / 3), 0, b.floors - 1) - 1; });
     for (const [slot, r] of this.rooms) if (!this.open.includes(slot)) {
       const b = this.buildings.get(slot);
-      if (b?.open) { b.open = false; this.chunkOf(b).dirty = true; }
+      if (b?.open) { b.open = false; b.shellDue = true; this.waiting.add(b); }
       gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao);
       this.rooms.delete(slot);
     }
     for (const [, b] of near) {
-      if (!b.open) { b.open = true; this.chunkOf(b).dirty = true; }
+      if (!b.open) { b.open = true; b.shellDue = true; this.waiting.add(b); }
       const from = clamp(Math.floor((cam.eye[1] - b.y) / 3), 0, b.floors - 1) - 1;
       let r = this.rooms.get(b.slot);
       if (r && r.b === b && r.from === from) continue;
@@ -537,14 +552,75 @@ export class Renderer {
     return vao;
   }
 
+  /** Buildings whose picture is out of date, and orders the worker has not answered yet. */
+  private readonly waiting = new Set<Building>();
+  private readonly baking = new Map<number, Building>();
+  private orders = 0;
+  private worker: Worker | null = null;
+  private broken = false;
+
+  private bakery(): Worker | null {
+    if (this.worker || this.broken) return this.worker;
+    const fail = (): void => {
+      // Without a worker everything is built right here, a little at a time.
+      this.worker?.terminate(); this.worker = null; this.broken = true;
+      for (const b of this.baking.values()) if (this.buildings.get(b.slot) === b) { b.shellDue = true; b.roomsDue = b.hurt; this.waiting.add(b); }
+      this.baking.clear();
+    };
+    try {
+      this.worker = new Worker(new URL('./mesh.worker.ts', import.meta.url), { type: 'module' });
+      this.worker.onmessage = ({ data }: MessageEvent<Baked>) => { this.baked(data); this.order(); };
+      this.worker.onerror = fail;
+    } catch { fail(); }
+    return this.worker;
+  }
+
+  /** A finished picture is shown even if the building has changed since: the next one is already ordered. */
+  private baked(r: Baked): void {
+    const asked = this.baking.get(r.id), b = asked && this.buildings.get(asked.slot), gl = this.gl;
+    this.baking.delete(r.id);
+    if (!b || b.handle !== asked.handle) return;
+    if (r.near && r.far) { b.mesh = { near: r.near, far: r.far }; this.chunkOf(b).dirty = true; }
+    if (r.wreck && b.hurt) {
+      if (!b.wreck) { const vbo = gl.createBuffer()!; b.wreck = { vbo, vao: this.buildingVao(vbo), count: 0 }; }
+      gl.bindBuffer(gl.ARRAY_BUFFER, b.wreck.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, r.wreck, gl.DYNAMIC_DRAW);
+      b.wreck.count = r.wreck.length / MeshWriter.STRIDE;
+    }
+  }
+
+  private eye: Vec3 = [0, 0, 0];
+  private away(b: Building): number { return Math.hypot((b.x + b.w / 2) * CELL - this.eye[0], b.y - this.eye[1], (b.z + b.d / 2) * CELL - this.eye[2]); }
+  /** Sends the nearest buildings to the worker. */
+  private order(): void {
+    const start = performance.now();
+    const worker = this.bakery();
+    while (this.waiting.size && this.baking.size < (worker ? 4 : 1)) {
+      let b: Building | undefined, least = Infinity;
+      for (const o of this.waiting) {
+        const d = this.away(o);
+        if (d < least && !(this.clock - (o.asked ?? -9) < 0.5)) { least = d; b = o; }
+      }
+      if (!b) break;
+      b.asked = this.clock;
+      this.waiting.delete(b);
+      const { mesh, wreck, ...plain } = b, order: Order = { id: ++this.orders, b: plain, shell: !!b.shellDue || !mesh, rooms: !!b.roomsDue && !!b.hurt };
+      b.shellDue = b.roomsDue = false;
+      this.baking.set(order.id, b);
+      if (worker) worker.postMessage(order);
+      else { this.baked(bake(order)); if (performance.now() - start > 5) break; }
+    }
+  }
+
   private rebuild(cam: Camera): void {
     const gl = this.gl, start = performance.now();
+    this.eye = cam.eye;
     for (const b of this.buildings.values()) if (b.hurt) {
-      // Small things go only where they are a pixel or two high, so nothing is seen to vanish.
-      const d = Math.hypot((b.x + b.w / 2) * CELL - cam.eye[0], b.y - cam.eye[1], (b.z + b.d / 2) * CELL - cam.eye[2]);
-      const light = d > (b.coarse === false ? 320 : 280);
-      if (b.coarse !== light) { b.wreck = undefined; b.coarse = light; this.chunkOf(b).dirty = true; }
+      // Things go only where they are a pixel or two high, so nothing is seen to vanish.
+      const d = this.away(b), now = b.detail ?? -1, level = [110, 280, 520].filter((v, k) => d > v * (now <= k ? 1.12 : 1)).length;
+      if (now !== level) { b.detail = level; b.roomsDue = true; this.waiting.add(b); }
     }
+    this.order();
     const order = this.chunks.filter((c) => c.dirty);
     if (!order.length) return;
     const cx = cam.x / CELL / CHUNK - 0.5, cz = cam.z / CELL / CHUNK - 0.5;
@@ -552,25 +628,10 @@ export class Renderer {
     for (const c of order) {
       const m = this.writer;
       m.reset();
-      const list = [...c.slots].map((s) => this.buildings.get(s)!);
-      for (const b of list) if (!b.mesh || b.mesh.open !== !!b.open) {
-        const from = m.count;
-        writeBuilding(m, b, false);
-        const near = m.since(from), at = m.count;
-        writeBuilding(m, b, true);
-        b.mesh = { open: !!b.open, near, far: m.since(at) };
-      }
-      for (const b of list) if (b.hurt && !b.wreck) {
-        const at = m.count;
-        writeWreck(m, b, !!b.coarse);
-        b.wreck = m.since(at);
-      }
-      m.reset();
-      for (const b of list) m.append(b.mesh!.near);
-      c.shell = m.count;
-      for (const b of list) if (b.wreck) m.append(b.wreck);
+      const list = [...c.slots].map((s) => this.buildings.get(s)!.mesh).filter((v) => v !== undefined);
+      for (const v of list) m.append(v.near);
       c.count = m.count;
-      for (const b of list) m.append(b.mesh!.far);
+      for (const v of list) m.append(v.far);
       c.farAt = c.count; c.farCount = m.count - c.count;
       if (!c.vao) {
         c.vbo = gl.createBuffer()!; c.vao = this.buildingVao(c.vbo);
@@ -578,7 +639,7 @@ export class Renderer {
       gl.bindBuffer(gl.ARRAY_BUFFER, c.vbo);
       gl.bufferData(gl.ARRAY_BUFFER, m.data(), gl.DYNAMIC_DRAW);
       c.dirty = false;
-      if (performance.now() - start > 5) break;
+      if (performance.now() - start > 3) break;
     }
   }
 
@@ -820,9 +881,17 @@ export class Renderer {
         gl.bindVertexArray(c.vao);
         const far = dist > (p === this.programs.buildingShadow ? 260 : profile.detail);
         // Furniture inside a broken building casts no shadow of its own.
-        const count = far ? c.farCount : p === this.programs.buildingShadow ? c.shell : c.count;
+        const count = far ? c.farCount : c.count;
         gl.drawArrays(gl.TRIANGLES, far ? c.farAt : 0, count);
         this.hud.draws++; this.hud.triangles += count / 3;
+        if (far || p === this.programs.buildingShadow) continue;
+        for (const slot of c.slots) {
+          const w = this.buildings.get(slot)?.wreck;
+          if (!w?.count) continue;
+          gl.bindVertexArray(w.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, w.count);
+          this.hud.draws++; this.hud.triangles += w.count / 3;
+        }
       }
     };
     const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {

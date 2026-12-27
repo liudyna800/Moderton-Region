@@ -77,6 +77,8 @@ const LEAVE: u8 = 22;
 const OUTSIDE: u16 = u16::MAX;
 /// Everything a crew of builders gets done in a shift is spread over this many ticks.
 const SHIFT: u32 = 3000;
+/// Ticks in a jam before a vehicle may crawl past the others.
+const SQUEEZE: u16 = 200;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Waste {
@@ -854,9 +856,13 @@ impl World {
                 }
             }
         }
+        // One vehicle takes everybody who lies in the same place.
+        let mut places: BTreeSet<(Duty, u32)> = self.services.fleet.iter().filter(|t| matches!(t.duty, Morgue | Funeral)).map(|t| (t.duty, t.road)).collect();
         for (&h, b) in &self.services.bodies {
             let duty = if b.violent && bases.contains_key(&(b.city, HOSPITAL)) { Morgue } else { Funeral };
-            calls.push((duty, b.city, h, b.road, b.at));
+            if places.insert((duty, b.road)) {
+                calls.push((duty, b.city, h, b.road, b.at));
+            }
         }
         let mut staff: BTreeMap<Handle, Vec<Handle>> = BTreeMap::new();
         for (i, c) in self.people.iter().enumerate() {
@@ -885,8 +891,10 @@ impl World {
         }
         calls.sort_by_key(|c| c.0);
         let mut running: BTreeMap<(Duty, Handle), usize> = BTreeMap::new();
+        let mut streets: BTreeMap<(Duty, u16), usize> = BTreeMap::new();
         for t in &self.services.fleet {
             *running.entry((t.duty, t.target)).or_default() += 1;
+            *streets.entry((t.duty, self.b(t.base).map_or(0, |b| b.city))).or_default() += 1;
         }
         let mut sent = 0;
         // One vehicle at a time through every gate.
@@ -935,6 +943,19 @@ impl World {
                 })
             });
             let Some(base) = base else { continue };
+            // More vehicles than this only jam the streets.
+            let limit = match duty {
+                Fire | Haul | Repair => 5,
+                Medic | Supply => 4,
+                Loader => 3,
+                Funeral => 1,
+                _ => 2,
+            } * kinds.iter().filter_map(|&k| bases.get(&(city, k))).map(Vec::len).max().unwrap_or(1);
+            let out = streets.entry((duty, city)).or_default();
+            if *out >= limit {
+                continue;
+            }
+            *out += 1;
             *now += 1;
             gates.insert(base);
             let team = staff.get_mut(&base).expect("staffed");
@@ -1186,6 +1207,8 @@ impl World {
         // What lies ahead: bends, the end of the way and other vehicles.
         let near: Vec<Car> = self.services.cars.iter().filter(|c| c.id != t.id && (c.x - t.x).abs() < reach + 8.0 && (c.z - t.z).abs() < reach + 8.0).copied().collect();
         let tight = t.wait > 60;
+        // Locked in from all sides: crawls past instead of standing for hours.
+        let squeeze = t.wait >= SQUEEZE;
         let mut top = most;
         let (mut at, mut s, mut last) = ((t.x, t.z), 0.0f32, None::<f32>);
         let mut free = f32::MAX;
@@ -1240,7 +1263,10 @@ impl World {
             top = top.min((2.0 * BRAKE * s).sqrt().max(0.06));
         }
         // The final body clearance still applies when a long queue starts moving again.
-        if free < f32::MAX && t.wait < 400 {
+        if squeeze {
+            top = top.min(0.4);
+            free = free.min(1e6);
+        } else if free < f32::MAX {
             top = top.min((2.0 * BRAKE * free).sqrt());
             if free < 0.05 {
                 top = 0.0;
@@ -1288,7 +1314,12 @@ impl World {
         let body = |x: f32, z: f32, yaw: f32, half: f32| [-1.0, -0.33, 0.33, 1.0].map(|k| (x + yaw.sin() * k * (half - 1.1), z + yaw.cos() * k * (half - 1.1)));
         let gap = |a: [(f32, f32); 4], c: &Car| a.iter().flat_map(|p| [-1.0, -0.33, 0.33, 1.0].map(|k| (c.x + c.sin * k * (c.half - 1.1) - p.0).hypot(c.z + c.cos * k * (c.half - 1.1) - p.1))).fold(f32::MAX, f32::min);
         let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
-        if near.iter().any(|c| {
+        if squeeze {
+            t.wait = SQUEEZE;
+            if (t.x - old.0).hypot(t.z - old.1) > 0.01 && near.iter().all(|c| gap(now, c) >= 2.0) {
+                t.wait = 0;
+            }
+        } else if near.iter().any(|c| {
             let next = gap(now, c);
             next < 1.9 && next + 0.001 < gap(was, c)
         }) {
@@ -1998,6 +2029,11 @@ impl World {
         true
     }
 
+    /// Up to four of those who lay where the vehicle stopped.
+    fn aboard(&self, t: &Trip) -> Vec<Handle> {
+        let rest = self.services.bodies.iter().filter(|(&h, b)| h != t.target && b.road == t.road && b.violent == (t.duty == Morgue)).map(|(&h, _)| h);
+        self.services.bodies.contains_key(&t.target).then_some(t.target).into_iter().chain(rest).take(4).collect()
+    }
     fn finish_trip(&mut self, t: &mut Trip) -> bool {
         let base = slot(t.base);
         let kind = self.buildings[base].kind;
@@ -2025,15 +2061,20 @@ impl World {
             Morgue if t.load > 0 => {
                 // From the hospital the undertakers take over.
                 let (road, door, now) = (self.buildings[base].access, self.buildings[base].door, self.tick);
-                if let Some(b) = self.services.bodies.get_mut(&t.target) {
-                    (b.road, b.at, b.violent, b.tick) = (road, door, false, now);
+                for h in self.aboard(t) {
+                    if let Some(b) = self.services.bodies.get_mut(&h) {
+                        (b.road, b.at, b.violent, b.tick) = (road, door, false, now);
+                    }
                 }
             }
             Funeral if t.load > 0 => {
-                self.services.bodies.remove(&t.target);
-                self.services.buried += 1;
+                let all = self.aboard(t);
+                for h in &all {
+                    self.services.bodies.remove(h);
+                }
+                self.services.buried += all.len() as u32;
                 let g = self.goal_of(t);
-                *self.services.filled.entry(g).or_default() += 1;
+                *self.services.filled.entry(g).or_default() += all.len() as u32;
                 self.services.stale.insert(slot(g) as u32);
                 // Empty hearse returns home.
                 t.load = 0;

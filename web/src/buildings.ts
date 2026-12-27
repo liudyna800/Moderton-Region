@@ -23,14 +23,19 @@ export interface Building {
   glass: Uint8Array;
   /** Torn walls and disorder, a byte per module: bits 0-1 mess, 2-5 outer walls N, E, S, W, 6 partitions, 7 floor. */
   scars: Uint8Array;
-  /** Vertices of the last build, valid while `open` stays the same: near and far. */
-  mesh?: { open: boolean; near: Uint8Array; far: Uint8Array };
+  /** Vertices of the last build: near and far. */
+  mesh?: { near: Uint8Array; far: Uint8Array };
   /** Rooms seen through the damage, ready to be drawn. */
-  wreck?: Uint8Array;
+  wreck?: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number };
+  /** What has to be built again; the old picture stays until then. */
+  shellDue?: boolean;
+  roomsDue?: boolean;
+  /** When the last picture was ordered: a site that changes all the time must not hold up the others. */
+  asked?: number;
   /** Has rooms to show through the damage. */
   hurt?: boolean;
-  /** Far enough away to leave the small things out. */
-  coarse?: boolean;
+  /** How much is left out because it is too far away to be seen: 0 nothing, 3 all but the big things. */
+  detail?: number;
   /** The front door stands open because the camera is close and the rooms are drawn. */
   open?: boolean;
 }
@@ -60,10 +65,12 @@ export function wallColor(style: number, seed: number): number {
 }
 
 /** Writes the rooms that can be seen through the damage. */
-export function writeWreck(m: MeshWriter, b: Building, light: boolean): void {
-  m.light = light;
+export function writeWreck(m: MeshWriter, b: Building, detail: number): void {
+  m.light = detail > 1;
+  m.small = [0, 0.15, 0.6, 1.2][detail];
   Interior.of(b)?.write(m, 0, b.floors - 1, true);
   m.light = false;
+  m.small = 0;
 }
 
 /** Writes one building. `far` keeps only the silhouette for distant chunks. */

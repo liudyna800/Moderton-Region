@@ -244,6 +244,13 @@ export class Fleet {
   private round = 0;
   private readonly walks = new Map<number, { from: number; to: number; slot: number; line: Vec3[]; sums: number[]; seen: number }>();
   constructor(private readonly buildings: Map<number, Building>) {}
+  private readonly plans = new Map<number, { handle: number; rooms: Interior | null; at: number }>();
+  /** Rooms stay where they are during a repair, so the plan is looked up anew only every few seconds. */
+  private plan(b: Building, clock: number): Interior | null {
+    let p = this.plans.get(b.slot);
+    if (!p || p.handle !== b.handle || clock - p.at > 15 || clock < p.at) this.plans.set(b.slot, (p = { handle: b.handle, rooms: Interior.of(b), at: clock }));
+    return p.rooms;
+  }
   private house(slot: number): Building | undefined { return this.buildings.get(slot); }
 
   apply(next: Float32Array): void {
@@ -380,7 +387,7 @@ export class Fleet {
 
   /** Somebody at work inside a house: through the door, along the corridors and up the stairs to the bay. */
   private indoors(d: Float32Array, i: number, id: number, alpha: number, clock: number): void {
-    const b = this.house(d[i + 4]), rooms = b && Interior.of(b);
+    const b = this.house(d[i + 4]), rooms = b && this.plan(b, clock);
     if (!b || !rooms) return;
     const from = d[i + 5], to = d[i + 6], go = d[i + 7], mode = d[i + 8] % 4, duty = Math.floor(d[i + 8] / 4), carry = d[i + 9], look = d[i + 10];
     let walk = this.walks.get(id);

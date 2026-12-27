@@ -907,7 +907,7 @@ export class Interior {
     const start = from.floor * this.layer + from.cell, goal = to.floor * this.layer + to.cell;
     const back = new Map<number, number>([[start, -1]]), queue = [start];
     for (let k = 0; k < queue.length && !back.has(goal); k++) {
-      const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.floor(y);
+      const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.outline(y);
       const visit = (n: number): void => { if (!this.holed(n%this.layer, Math.floor(n/this.layer)) && !back.has(n)) { back.set(n, at); queue.push(n); } };
       for (let s = 0; s < 4; s++) {
         const n = this.next(c, s), e = this.edge(f, c, y, s);
@@ -1007,6 +1007,7 @@ export class Interior {
     for (let k = 0; k < many; k++) {
       if (r(1000 + k) < this.swept(c, y)) continue;
       const big = k < open.length * 9, w = big ? 0.1 + r(k * 9) * 0.32 : 0.05 + r(k * 9) * 0.16, h = big ? w * 0.6 : 0.012;
+      if (w * 2 < m.small) continue;
       let x = room.x0 + r(k * 9 + 1) * (room.x1 - room.x0), z = room.z0 + r(k * 9 + 2) * (room.z1 - room.z0);
       if (big) { const [dx, dz] = DIR[open[k % open.length]], near = r(k * 9 + 3) ** 2 * 1.6; if (dx) x = dx > 0 ? room.x1 - near : room.x0 + near; else z = dz > 0 ? room.z1 - near : room.z0 + near; }
       m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, this.land(c, y, x, z) + 0.025, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
@@ -1096,7 +1097,7 @@ export class Interior {
         items.set(p.item, q ? [Math.min(q[0], p.x0), Math.max(q[1], p.x1), Math.min(q[2], p.z0), Math.max(q[3], p.z1)] : [p.x0, p.x1, p.z0, p.z1]);
       }
       for (const p of f.pieces) {
-        if (!seen[p.cell] || m.light && Math.max(p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0) < 0.6) continue;
+        if (!seen[p.cell] || m.small && Math.max(p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0) < m.small) continue;
         ({ lamp: m.lamp, flags: m.flags } = this.lighting(p.cell, y));
         if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
@@ -1112,7 +1113,7 @@ export class Interior {
           m.move=m.move ? [...m.move] : [1,0,0,0,0,1,0,0,0,0,1,0];
           m.move[7]+=shift;
         }
-        if (p.mat === In.Soft && !m.light) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
+        if (p.mat === In.Soft && !m.small) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
         else if (!p.item && !m.move && (m.flags & 8) !== 0) {
           // Hide white plaster end caps behind the torn outer skin.
           const [cx, cz] = this.centre(p.cell);

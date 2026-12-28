@@ -406,6 +406,12 @@ void main(){
   float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&!down;
   float run=anim==2?1.:0.,sp=(run>0.?11.:7.4)*(child?1.2:1.)*(.94+.12*r1(seed,7u));
   float stand=u_clock*.7+float(seed)*1.7,talk=anim==13?1.:0.;
+  // Stationary home tasks are driven by the real simulation activity, not
+  // a second character model. Door opening shares the reaching pose.
+  int task=indoors?int(ctry):-1;
+  bool hands=indoors&&anim==14,cleaning=indoors&&anim==15,eating=indoors&&anim==7&&task==3,reading=indoors&&anim==7&&task==17;
+  float gesture=sin(u_clock*(task==13||task==16?7.:4.)+float(seed)*.17);
+  float reach=hands?(task==13?-.92-.35*gesture:task==14?-1.3-.15*gesture:-1.0-.25*gesture):cleaning?-.8-.42*gesture:eating?-1.3-.35*gesture:reading?-1.05:0.;
   // Pieces of clothing that only some people wear.
   bool civil=!army&&!duty;
   if(slot==11&&(!fem||!civil||r1(seed,11u)<.3)||slot==12&&(!fem||!civil||anim==7||down||r1(seed,12u)<.62)||slot==13&&(!civil||r1(seed,13u)<.5)||slot==14&&(!civil||r1(seed,14u)<(child?.45:.84)||anim==7||down)||slot==16&&(!civil||r1(seed,15u)<.86)){gl_Position=vec4(2,2,2,1);return;}
@@ -419,12 +425,12 @@ void main(){
    if(anim==7&&(limb==8||limb==9))rx(p,n,.5,0.,1.5);
    if(anim==7&&limb>=6&&limb<=9)rx(p,n,.9,0.,-1.5);
    if(limb>=6&&limb<=9){rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);}
-   if(limb==4||limb==5)rx(p,n,1.14,0.,anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.95-.5*sin(stand*4.1+float(limb)*2.2):-.22-run*1.25-(walk?max(0.,(limb==4?-s:s))*.3:0.));
-   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,army||anim==11?-.55:anim==9?-.4:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.22*sin(stand*3.3+float(limb)*1.9):walk?k*-amp*(.62+run*.35):.03*sin(stand+float(limb)*2.6));}
+   if(limb==4||limb==5)rx(p,n,1.14,0.,(hands||cleaning||eating||reading)?reach:anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.95-.5*sin(stand*4.1+float(limb)*2.2):-.22-run*1.25-(walk?max(0.,(limb==4?-s:s))*.3:0.));
+   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,(hands||cleaning||eating||reading)?-.35-.16*gesture*(limb%2==0?1.:-1.):army||anim==11?-.55:anim==9?-.4:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.22*sin(stand*3.3+float(limb)*1.9):walk?k*-amp*(.62+run*.35):.03*sin(stand+float(limb)*2.6));}
    // Shoulders turn against the hips, the head looks around.
    if(anim!=7&&!down){float tw=walk?s*(limb==0&&p.y<1.03?-.07:.1)*(1.+run):talk*.08*sin(stand*1.7);if(limb>5)tw=0.;if(limb==1)tw=walk?sin(stand)*.12:.42*sin(stand*.6)*smoothstep(-.2,.6,sin(stand*.37));float a=cos(tw),b=sin(tw);p.xz=vec2(p.x*a+p.z*b,p.z*a-p.x*b);n.xz=vec2(n.x*a+n.z*b,n.z*a-n.x*b);}
    if(limb==1&&talk>0.)rx(p,n,1.5,0.,.09*sin(stand*5.));
-   if(anim==10&&limb<6)rx(p,n,.9,0.,.38);
+   if((anim==10||cleaning)&&limb<6)rx(p,n,.9,0.,cleaning?.22+.14*gesture:.38);
   }else if(limb==6||limb==7)rx(p,n,.9,0.,(limb==6?s:-s)*-amp);
   p.y+=walk?abs(cos(ph))*(.026+run*.03)-.01:p.y>1.?sin(u_clock*1.6+float(seed))*.004:0.;if(walk)p.x+=s*-.014*p.y;else if(anim==0&&limb<6)p.x+=sin(stand*.5)*.014*p.y;
   if(run>0.)rx(p,n,.9,0.,limb<6||limb>9?.2:0.);

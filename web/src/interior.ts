@@ -22,7 +22,7 @@ export type RoomKind =
   | 'class' | 'canteen' | 'shop' | 'dining' | 'storage' | 'machines' | 'control' | 'cell' | 'bunks' | 'armory' | 'garage' | 'council' | 'barn';
 
 /** What an occupant does at a spot. */
-export type Use = 'sleep' | 'sit' | 'work' | 'study' | 'eat' | 'stand' | 'browse';
+export type Use = 'sleep' | 'sit' | 'work' | 'study' | 'eat' | 'stand' | 'browse' | 'cook' | 'wash' | 'bathe' | 'clean' | 'dishes' | 'read' | 'relax' | 'laundry' | 'plants';
 export interface Spot { use: Use; x: number; y: number; z: number; heading: number; seated: boolean; floor: number; cell: number }
 export interface Solid { x0: number; z0: number; x1: number; z1: number }
 interface Room { kind: RoomKind; unit: number; cells: number[] }
@@ -49,7 +49,7 @@ type Program = [RoomKind, number][];
 interface Layout { ground: Program; upper: Program; homes?: boolean }
 const OFFICES: Program = [['office', 2], ['meeting', 1], ['office', 2], ['kitchen', 1], ['office', 2], ['bath', 1]];
 const LAYOUTS: Record<number, Layout> = {
-  0: { ground: [['hall', 1], ['living', 1], ['kitchen', 1], ['living', 1]], upper: [['hall', 1], ['bedroom', 1], ['bath', 1], ['bedroom', 1]] },
+  0: { ground: [['hall', 1], ['living', 1], ['kitchen', 1], ['bath', 1]], upper: [['hall', 1], ['bedroom', 1], ['bath', 1], ['bedroom', 1]] },
   1: { ground: [], upper: [], homes: true },
   2: { ground: [], upper: [], homes: true },
   3: { ground: [['shop', 1], ['shop', 1], ['shop', 1], ['storage', 1]], upper: [['storage', 1]] },
@@ -380,7 +380,7 @@ export class Interior {
     const { b, layer } = this;
     const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], tears: [], spots: [], leaves: [] };
     const layout = LAYOUTS[b.style] ?? LAYOUTS[b.kind] ?? FALLBACK;
-    const program = y ? layout.upper : layout.ground;
+    const program:Program = this.b.style===0&&this.b.floors===1?[['living',1],['bedroom',1],['kitchen',1],['bath',1]]:y ? layout.upper : layout.ground;
     const add = (kind: RoomKind, unit: number, cells: number[]): void => {
       cells = cells.filter((c) => this.planned(c, y) && f.room[c] < 0);
       if (!cells.length) return;
@@ -653,7 +653,7 @@ export class Interior {
 
     const plant = (): void => {
       const far = Math.min(this.sx, this.sz) / 2 - OUTER - 0.32;
-      place(walls, (s, u) => { put(s, u - 0.15, u + 0.15, 0.08, 0.38, 0, 0.32, C.pot, true); put(s, u - 0.02, u + 0.02, 0.21, 0.25, 0.32, 0.6, C.dark); soft(s, u - 0.24, u + 0.24, 0, 0.47, 0.55, 1.0, C.green); soft(s, u - 0.16, u + 0.16, 0.07, 0.39, 0.95, 1.3, C.green); }, [far, -far]);
+      place(walls, (s, u) => { put(s, u - 0.15, u + 0.15, 0.08, 0.38, 0, 0.32, C.pot, true); put(s, u - 0.02, u + 0.02, 0.21, 0.25, 0.32, 0.6, C.dark); soft(s, u - 0.24, u + 0.24, 0, 0.47, 0.55, 1.0, C.green); soft(s, u - 0.16, u + 0.16, 0.07, 0.39, 0.95, 1.3, C.green); spot('plants',s,u,0.83,2,false); }, [far, -far]);
     };
     const picture = (): boolean => place(inner, (s, u) => { put(s, u - 0.42, u + 0.42, 0, 0.03, 1.4, 2, C.dark); put(s, u - 0.37, u + 0.37, 0.03, 0.035, 1.45, 1.95, PAPER[(seed + 3) % 6]); put(s, u - 0.25, u + 0.1, 0.035, 0.038, 1.5, 1.75, FABRIC[seed % 6]); put(s, u - 0.05, u + 0.28, 0.038, 0.041, 1.6, 1.88, FABRIC[(seed + 1) % 6]); });
     const bed = (s: number, u: number, cloth: number, frame = C.wood, high = 0): void => {
@@ -678,7 +678,7 @@ export class Interior {
       put(s, u - 0.7, u + 0.7, 0, 0.6, 0.71, 0.75, C.pine, true); put(s, u - 0.68, u - 0.32, 0.03, 0.56, 0.04, 0.71, C.white); for (const h of [0.26, 0.48]) put(s, u - 0.66, u - 0.34, 0.56, 0.565, h, h + 0.19, C.beige); put(s, u + 0.64, u + 0.68, 0.03, 0.56, 0, 0.71, C.white);
       for (let k = 0; k < screens; k++) monitor(s, u + (k - (screens - 1) / 2) * 0.54, 0.14, 0.75);
       put(s, u - 0.2, u + 0.2, 0.34, 0.46, 0.75, 0.765, C.black);
-      chair(s, u + 0.08, 0.86, 2, use, C.blue);
+      chair(s, u + 0.08, 0.86, 2, use, C.blue);if(this.b.style<=2)spot('read',s,u+.08,.86,2,true);
     };
     const shelf = (s: number, u: number, colors: number[], half = 0.9): void => {
       for (const p of [-half, half - 0.04]) put(s, u + p, u + p + 0.04, 0, 0.4, 0, 1.92, C.steel);
@@ -702,6 +702,7 @@ export class Interior {
       for (const k of [-1, 0]) soft(s, u + k * (half - 0.17), u + (k + 1) * (half - 0.17), 0.05, 0.27, 0.4, 0.84, cloth);
       for (const k of [-half, half - 0.17]) soft(s, u + k, u + k + 0.17, 0.04, 0.84, 0.22, 0.6, cloth);
       spot('sit', s, u - 0.38, 0.5, 0, true); spot('sit', s, u + 0.38, 0.5, 0, true);
+      if(this.b.style<=2){spot('read',s,u-.38,.5,0,true);spot('relax',s,u+.38,.5,0,true);}
     };
     /** A table in each free corner, clear of the walkways between doors. */
     const tables = (use: Use, color: number, count: number): void => {
@@ -737,6 +738,9 @@ export class Interior {
     const flag = (s: number, u: number): void => { put(s, u - 0.015, u + 0.015, 0.12, 0.15, 0, 2.2, C.gold); put(s, u - 0.1, u + 0.1, 0.04, 0.24, 0, 0.03, C.gold); put(s, u + 0.015, u + 0.4, 0.125, 0.14, 1.8, 2.15, C.blue); put(s, u + 0.015, u + 0.4, 0.125, 0.14, 1.45, 1.8, C.yellow); };
     const board = (s: number, u: number, color: number): void => { put(s, u - 1.05, u + 1.05, 0, 0.03, 0.95, 2.05, C.wood); put(s, u - 1, u + 1, 0.03, 0.035, 1, 2, color); put(s, u - 1, u + 1, 0.035, 0.09, 0.95, 0.98, C.wood); spot('work', s, u + 0.5, 0.6, 0, false); };
     const waiting = (s: number, u: number): void => { for (const k of [-0.48, 0, 0.48]) chair(s, u + k, 0.26, 0, 'sit', C.blue); };
+    const washer=():void=>{place(walls,(s,u)=>{
+      put(s,u-.28,u+.28,0,.46,.03,.77,C.white,true);put(s,u-.22,u+.22,.46,.48,.12,.57,C.steel);put(s,u-.16,u+.16,.48,.49,.19,.51,C.black);put(s,u-.21,u+.21,.46,.48,.61,.7,C.white);spot('laundry',s,u,.83,2,false);
+    },[.65,-.65,0]);};
     const cloth = FABRIC[seed % 6];
 
     switch (kind) {
@@ -761,10 +765,11 @@ export class Interior {
           for (const p of [0.42, 0.7]) for (const q of [0.18, 0.43]) put(s, u + p - 0.08, u + p + 0.08, q - 0.08, q + 0.08, 0.91, 0.914, C.iron);
           put(s, u - 0.55, u - 0.1, 0.12, 0.48, 0.9, 0.904, C.steel); put(s, u - 0.34, u - 0.31, 0.05, 0.08, 0.9, 1.12, C.steel); put(s, u - 0.34, u - 0.31, 0.05, 0.22, 1.1, 1.12, C.steel);
           if (edges[s] === 1) for (let k = 0; k < 3; k++) { put(s, u - e + k * 0.567, u - e + 0.557 + k * 0.567, 0, 0.3, 1.5, 2.12, C.white); put(s, u - e + 0.45 + k * 0.567, u - e + 0.47 + k * 0.567, 0.3, 0.32, 1.54, 1.68, C.steel); }
-          spot('work', s, u + 0.5, 0.88, 2, false);
+          spot('work', s, u + 0.5, 0.96, 2, false); spot('cook',s,u+0.54,0.96,2,false); spot('dishes',s,u-0.33,0.96,2,false); spot('wash',s,u-0.33,0.96,2,false);
         };
         place(walls, run);
         place(inner.concat(outer), (s, u) => { put(s, u - 0.29, u + 0.29, 0, 0.56, 0.03, edges[s] === 1 ? 1.85 : 0.85, C.white, true); put(s, u - 0.28, u + 0.28, 0.56, 0.585, 0.05, edges[s] === 1 ? 1.83 : 0.83, C.sheet); put(s, u + 0.2, u + 0.22, 0.585, 0.61, 0.5, 0.8, C.steel); }, [1.05, -1.05, 0.8, -0.8, 0]);
+        if (this.b.style===0||this.b.style===1||this.b.style===2) washer();
         if (this.b.kind !== 4) tables('eat', C.pine, 4); else place(walls, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.6, 0.84, 0.88, C.steel, true); put(s, u - 0.68, u + 0.68, 0.03, 0.57, 0.25, 0.28, C.steel); for (const p of [-0.68, 0.64]) for (const q of [0.03, 0.53]) put(s, u + p, u + p + 0.04, q, q + 0.04, 0, 0.84, C.steel); spot('work', s, u, 0.9, 2, false); });
         break;
       }
@@ -775,9 +780,19 @@ export class Interior {
         rug(FABRIC[(seed + 2) % 6], 0.5, 0.5); picture();
         break;
       case 'bath':
-        place(walls, (s, u) => { put(s, u - 0.8, u + 0.8, 0, 0.68, 0, 0.12, C.white, true); put(s, u - 0.8, u + 0.8, 0, 0.07, 0.12, 0.54, C.white); put(s, u - 0.8, u + 0.8, 0.61, 0.68, 0.12, 0.54, C.white); put(s, u - 0.8, u - 0.73, 0.07, 0.61, 0.12, 0.54, C.white); put(s, u + 0.73, u + 0.8, 0.07, 0.61, 0.12, 0.54, C.white); put(s, u + 0.66, u + 0.72, 0.32, 0.36, 0.54, 0.72, C.steel); });
+        place(walls,(s,u)=>{
+          // Walk-in shower: low tray, two side rails, open approach in front.
+          put(s,u-.43,u+.43,0,.85,.02,.07,C.white);
+          const high=edges[s]===3?1.23:1.96;
+          for(const p of [-.43,.40]){put(s,u+p,u+p+.03,0,.83,.07,.14,C.white);put(s,u+p,u+p+.03,.02,.05,.14,high,C.steel);put(s,u+p,u+p+.03,.79,.82,.14,high,C.steel);}
+          put(s,u-.43,u+.43,.02,.05,high-.04,high,C.steel);
+          put(s,u-.02,u+.02,.04,.08,.9,high+.04,C.steel);put(s,u-.02,u+.02,.06,.28,high+.02,high+.06,C.steel);
+          put(s,u-.105,u+.105,.19,.37,high-.01,high+.02,C.steel);put(s,u-.09,u+.09,.08,.11,.94,1.02,C.steel);
+          spot('bathe',s,u,.42,2,false,.05);
+        },[0,.55,-.55,.8,-.8]);
         place(walls, (s, u) => { soft(s, u - 0.2, u + 0.2, 0, 0.18, 0.4, 0.8, C.white); put(s, u - 0.12, u + 0.12, 0.15, 0.45, 0, 0.3, C.white, true); soft(s, u - 0.19, u + 0.19, 0.16, 0.6, 0.3, 0.42, C.white); }, [0, 0.5, -0.5, 0.9, -0.9]);
-        place(inner, (s, u) => { put(s, u - 0.28, u + 0.28, 0, 0.42, 0.74, 0.86, C.white, true); put(s, u - 0.2, u + 0.2, 0.08, 0.36, 0.86, 0.864, C.steel); put(s, u - 0.05, u + 0.05, 0.05, 0.2, 0, 0.74, C.white); put(s, u - 0.015, u + 0.015, 0.03, 0.14, 0.86, 1, C.steel); put(s, u - 0.26, u + 0.26, 0, 0.015, 1.2, 1.85, C.sheet); spot('stand', s, u, 0.72, 2, false); }, [0, 0.5, -0.5, 0.9, -0.9]);
+        place(walls, (s, u) => { put(s, u - 0.28, u + 0.28, 0, 0.42, 0.74, 0.86, C.white, true); put(s, u - 0.2, u + 0.2, 0.08, 0.36, 0.86, 0.864, C.steel); put(s, u - 0.05, u + 0.05, 0.05, 0.2, 0, 0.74, C.white); put(s, u - 0.015, u + 0.015, 0.03, 0.14, 0.86, 1, C.steel); if(edges[s]===1) put(s, u - 0.26, u + 0.26, 0, 0.015, 1.2, 1.85, C.sheet); spot('wash', s, u, 0.8, 2, false); }, [0, 0.5, -0.5, 0.9, -0.9]);
+        if (this.b.style<=2) washer();
         break;
       case 'office':
         if (!walls.length) tables('work', C.pine, 4);
@@ -857,6 +872,11 @@ export class Interior {
         break;
     }
     if (!f.spots.some((s) => s.cell === c)) spot('stand', walls[0] ?? 0, 0.2, 1.3, 0, false);
+    if(this.b.style<=2 && c!==this.stairs){
+      // Stand on clear circulation space for housekeeping; existing chairs serve
+      // reading / relaxing rather than forcing another decorative object into the room.
+      f.spots.push({use:'clean',x:cx,z:cz,y:base,heading:seed%628*.01,seated:false,floor:y,cell:c});
+    }
   }
 
   // ---- people and rooms ------------------------------------------------------------------------------

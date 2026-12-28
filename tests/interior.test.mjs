@@ -263,17 +263,49 @@ test('actual resident walks from front door up the stairs and back out during ev
   const record=(phase,start,end,from)=>{const u=Uint32Array.of(123,2,0,b.slot+1,phase,start,end,0,2);new Float32Array(u.buffer)[7]=from;return u;};
   g.sync(b,record(1,0,100,0),0);
   const p=g.people.get(123), [x,z]=i.front();
-  assert.ok(Math.hypot(p.x-x,p.z-z)<0.0001);assert.equal(p.y,b.y);
+  const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][b.side];
+  assert.ok(Math.hypot(p.x-x-dx*.7,p.z-z-dz*.7)<0.0001);assert.equal(p.y,b.y);
   let rose=false, last=[p.x,p.y,p.z];
   for(let n=1;n<=100;n++){g.update(0,n);const q=[p.x,p.y,p.z];assert.ok(Math.hypot(...q.map((v,k)=>v-last[k]))<2);rose||=p.y>b.y+0.5;last=q;}
   assert.ok(rose);assert.ok(p.y>=b.y+3);
   g.sync(b,record(3,100,200,1),100);assert.deepEqual([p.x,p.y,p.z],last);
   for(let n=101;n<=200;n++){g.update(0,n);const q=[p.x,p.y,p.z];assert.ok(Math.hypot(...q.map((v,k)=>v-last[k]))<2);last=q;}
-  assert.ok(Math.hypot(p.x-x,p.z-z)<0.0001);assert.ok(Math.abs(p.y-b.y)<0.0001);
+  assert.ok(Math.hypot(p.x-x-dx*.7,p.z-z-dz*.7)<0.0001);assert.ok(Math.abs(p.y-b.y)<0.0001);
 });
 
 test('the indoor renderer does not truncate a building roster with over 400 actual residents', async()=>{
  const {Occupants}=await bundle('occupants.ts'); const b=buildings.find(q=>q.floors>=4&&Interior.of(q)?.top>=2),g=new Occupants();
  const records=new Uint32Array(421*9);for(let n=0;n<421;n++){records.set([n+1,0,0,b.slot+1,0,0,0,0,0],n*9);}
  g.sync(b,records,0);assert.equal(g.people.size,421);assert.equal(g.count,421);assert.equal(new Set(Array.from({length:g.count},(_,i)=>g.words[i*7+4])).size,421);
+});
+
+test('domestic tasks use real kitchen, sink, shower and cleaning positions; doors open before an NPC crosses', async()=>{
+ const {Occupants}=await bundle('occupants.ts');
+ const homes=buildings.filter(b=>b.style<=2&&b.floors>0), found=new Set();
+ let opened=0,held=0;
+ for(const b of homes){
+  const i=Interior.of(b);if(!i)continue;
+  for(const s of i.spots())if(['cook','wash','bathe','clean','dishes','laundry','plants'].includes(s.use)){
+   found.add(s.use);
+   assert.ok(i.route({cell:i.entry,floor:0},s).length,'fixture reachable: '+s.use);
+  }
+  const target=i.spots().find(s=>s.use==='cook');if(!target)continue;
+  const g=new Occupants(), data=Uint32Array.of(981,12,0,b.slot+1,1,0,400,0,target.floor);
+  g.sync(b,data,0);const p=g.people.get(981);
+  const leaves=g.doors,front=leaves.find(l=>l.front);
+  assert.ok(front);
+  for(let t=0;t<=400;t++){
+   g.update(.1,t);g.swing(leaves,.1,null,new Set(),b.y);
+   const gap=Math.hypot(p.x-front.x,p.z-front.z);
+   if(gap<.12){assert.ok(front.open>.95,'front door fully open before crossing');opened++;}
+   if(gap>.12&&gap<.7&&p.pose===14)held++;
+  }
+  // A resident cannot teleport from the kitchen to a new home activity.
+  const before=[p.x,p.y,p.z];
+  const changed=Uint32Array.of(981,15,0,b.slot+1,0,0,0,0,target.floor);
+  g.sync(b,changed,401);assert.deepEqual([p.x,p.y,p.z],before);
+  for(let t=402;t<=700;t++){const prev=[p.x,p.y,p.z];g.update(.1,t);assert.ok(Math.hypot(p.x-prev[0],p.y-prev[1],p.z-prev[2])<1.0);}
+ }
+ assert.deepEqual([...found].sort(),['bathe','clean','cook','dishes','laundry','plants','wash']);
+ assert.ok(opened>0&&held>0);
 });

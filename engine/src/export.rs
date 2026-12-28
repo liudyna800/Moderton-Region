@@ -346,7 +346,7 @@ impl World {
             1 => match self.p(id) {
                 Some(c) => write!(
                     s,
-                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{},"flat":{},"aim":"{}","shift":{},"friends":{:?},"host":{}}}"#,
+                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"hygiene":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{},"flat":{},"aim":"{}","shift":{},"friends":{:?},"host":{}}}"#,
                     self.person_name(id),
                     c.male,
                     self.age(c),
@@ -363,6 +363,7 @@ impl World {
                     c.health,
                     c.hunger,
                     c.energy,
+                    self.hygiene(slot(id)),
                     c.joy,
                     c.skill,
                     c.meals,

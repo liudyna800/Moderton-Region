@@ -159,3 +159,12 @@ export function answer(topic: Topic, p: Speaker, facts: { job: string; family: s
     default: return tail;
   }
 }
+
+/** Ambient dialogue is audible only at human scale, not at map scale. */
+export type HearCamera={mode:string;zoom:number;eye:[number,number,number];x:number;z:number};
+export const canHear=(c:HearCamera):boolean=>c.mode==='person'||c.mode==='free'||c.mode==='iso'&&c.zoom<=22;
+export function hearingDistance(c:HearCamera,at:number[][]):number{
+ if(!canHear(c))return Infinity;
+ const walk=c.mode==='person'||c.mode==='free',[x,y,z]=c.eye;
+ return Math.max(...at.map(p=>walk?(Math.abs(p[1]+1.6-y)>2.3?Infinity:Math.hypot(p[0]-x,p[1]+1.6-y,p[2]-z)):Math.hypot(p[0]-c.x,p[2]-c.z)));
+}

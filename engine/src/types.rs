@@ -79,6 +79,17 @@ pub enum Act {
     Build,
     /// At a friend's place.
     Visit,
+    // Keep legacy discriminants stable: append new civilian activities.
+    Cook,
+    Wash,
+    Bathe,
+    Clean,
+    Dishes,
+    Read,
+    Relax,
+    Laundry,
+    Plants,
+    Walk,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

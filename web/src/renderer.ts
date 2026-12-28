@@ -571,6 +571,7 @@ export class Renderer {
       const leaves = i.leaves(from, from + 2);
       (this.occupantGroups.get(b.slot)??this.noOccupants).swing(leaves, this.lapse, cam.mode === 'person' ? cam.eye : null, this.shut, b.y);
       i.writeLeaves(m, leaves);
+      this.occupantGroups.get(b.slot)?.writeTaskProps(m,from,from+2,cam.eye,this.clock);
     }
     if (!m.count) return;
     this.programs.building.use();

@@ -1,6 +1,6 @@
 import { hash } from './math';
 import { intParam } from './lifecycle';
-import { answer, ASK, dialogue, type Line, type Topic } from './talk';
+import { answer, ASK, dialogue, canHear, hearingDistance, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
@@ -19,7 +19,7 @@ const safe = (s: unknown): string => String(s ?? '—').replace(/[&<>"]/g, (c) =
 
 const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов', 'Автозавод', 'Автосалон', 'Парковка'];
 let motorKinds = [27, 28, 29];
-const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях' };
+const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях', Cook:'готовит еду', Wash:'умывается', Bathe:'моется', Clean:'убирает дома', Dishes:'моет посуду', Read:'читает', Relax:'отдыхает дома', Laundry:'стирает бельё', Plants:'ухаживает за растениями', Walk:'гуляет пешком' };
 const AIMS: Record<string, string> = { home: 'найти жильё', play: 'играть с друзьями', school: 'закончить школу', rest: 'спокойная старость', job: 'найти работу', car: 'купить машину', love: 'найти любовь', child: 'завести ребёнка', money: 'накопить денег', skill: 'стать мастером', friends: 'чаще видеть друзей' };
 const PARKS = ['Парк с фонтаном', 'Детская площадка', 'Спортплощадка', 'Парк с прудом', 'Цветочный сквер'];
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
@@ -169,7 +169,7 @@ async function citizen(id: number): Promise<void> {
   const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
   const named = async (list: number[]): Promise<string> => (await Promise.all(list.filter(Boolean).map((h) => engine.describe(Subject.Citizen, h)))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [family, friends] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends)]);
-  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Настроение', percent(p.joy)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', (await engine.describe(Subject.Citizen, p.host))?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Энергия',percent(p.energy)], ['Сытость',percent(Math.max(0,1-p.hunger))], ['Гигиена',percent(p.hygiene??1)], ['Настроение', percent(p.joy)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', (await engine.describe(Subject.Citizen, p.host))?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
     [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
 }
 async function house(id: number): Promise<void> {
@@ -362,33 +362,35 @@ const known = new Map<number, Promise<any>>();
 const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id).catch((e) => { known.delete(id); throw e; }))); } return p; };
 const scripts = new Map<string, { lines: Line[]; from: number }>();
 let listening = false, bubbleEpoch = 0;
-const canSpeak = (p: any): boolean => !!p && p.health > 0 && !['Corpse','Hurt','Transit'].includes(p.state) && !['Sleep','Shelter'].includes(p.act);
+const canSpeak = (p: any): boolean => !!p && p.health > 0 && !['Corpse','Hurt','Transit'].includes(p.state) && !['Sleep','Shelter','Bathe','Wash','Cook','Clean','Laundry','Dishes'].includes(p.act);
 function invalidateBubbles(): void { bubbleEpoch++; bubbles.replaceChildren(); }
 
 async function listen(): Promise<void> {
   const c = engine.camera, walk = c.mode === 'person' || c.mode === 'free';
   if (!engine.active || busy || document.hidden || !$('#menu').hidden) { bubbles.replaceChildren(); return; }
-  if (listening || !(walk || c.mode === 'iso' && c.zoom < 110)) { if (!listening) bubbles.replaceChildren(); return; }
+  if (!canHear(c)) { if(bubbles.childElementCount||listening)invalidateBubbles(); return; }
+  if (listening) return;
   listening = true;
   const epoch = bubbleEpoch;
   try {
-    const now = performance.now() / 1000, [ex, ez] = walk ? [c.eye[0], c.eye[2]] : [c.x, c.z], shown: HTMLElement[] = [];
+    const now = performance.now() / 1000, shown: HTMLElement[] = [];
     const list = ((await engine.describe(Subject.Talks)) as [number, number, number, number, number, number, number, string][])
       .map(([a, b, start, ax, az, bx, bz, place]) => ({ a, b, start, place, at: [[ax, engine.renderer.surface(ax, az), az], [bx, engine.renderer.surface(bx, bz), bz]] }));
     const inside = engine.renderer.occupants;
     if (walk) for (const [a, b, start] of inside.chats(now)) { const p = inside.people.get(a)!, q = inside.people.get(b)!; if (Math.abs(p.y + 1.6 - c.eye[1]) < 1.6) list.push({ a, b, start, place: '', at: [[p.x, p.y, p.z], [q.x, q.y, q.z]] }); }
-    const near = list.map((t) => ({ ...t, d: Math.hypot(t.at[0][0] - ex, t.at[0][2] - ez) })).filter((t) => t.a !== t.b && t.a > 0 && t.b > 0 && t.d < (walk ? 26 : 45) && t.a !== talkingTo && t.b !== talkingTo).sort((p, q) => p.d - q.d).slice(0, 4);
+    const near = list.map((t) => ({ ...t, d: hearingDistance(c,t.at) })).filter((t) => t.a !== t.b && t.a > 0 && t.b > 0 && t.d <= 7 && t.a !== talkingTo && t.b !== talkingTo).sort((p, q) => p.d - q.d).slice(0, 4);
     for (const t of near) {
       const key = `${t.a}:${t.b}:${t.start}`;
       let s = scripts.get(key);
       if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([engine.describe(Subject.Citizen,t.a), engine.describe(Subject.Citizen,t.b)]); if (!canSpeak(p) || !canSpeak(q)) continue; scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
       const k = Math.floor((now - s.from) / 3.6), line = s.lines[k];
       if (!line) continue;
+      if(hearingDistance(engine.camera,t.at)>7)continue;
       const [x, y, z] = t.at[line.who], p = engine.screen(x, y + 2.05, z);
       if (!p) continue;
       const el = document.createElement('p'); el.textContent = line.text; el.style.left = `${p[0]}px`; el.style.top = `${p[1]}px`; shown.push(el);
     }
-    if (epoch === bubbleEpoch && !busy && $('#menu').hidden && engine.active) bubbles.replaceChildren(...shown);
+    if (epoch === bubbleEpoch && !busy && $('#menu').hidden && engine.active && canHear(engine.camera)) bubbles.replaceChildren(...shown);
   } catch { bubbles.replaceChildren(); } finally { listening = false; }
 }
 setInterval(() => void listen(), 250);

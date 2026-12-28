@@ -24,6 +24,22 @@ impl IndoorJourney {
     }
 }
 
+/// Small per-resident diary; updated only on decisions/completion, not every tick.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Routine {
+    pub day: i32,
+    pub done: u16,
+    pub prepared: bool,
+    pub dishes: bool,
+    pub washed_at: u32,
+    pub bathed_at: u32,
+}
+impl Default for Routine {
+    fn default()->Self {Self{day:-1,done:0,prepared:false,dishes:false,washed_at:0,bathed_at:0}}
+}
+const AM_WASH:u16=1; const PM_WASH:u16=2; const BATH:u16=4; const CLEAN:u16=8;
+const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=128; const WALKED:u16=256;
+
 struct Look {
     offset: f32,
     speed: f32,
@@ -101,6 +117,8 @@ impl World {
                 self.people.len() - 1
             }
         };
+        self.routines.resize(self.people.len(),Routine::default());
+        self.routines[i]=Routine::default();
         self.movers.push(i as u32);
         Some(i)
     }
@@ -125,7 +143,7 @@ impl World {
             }
         }
         let wake = self.tick + ticks.max(1);
-        let step = self.b(b).map_or(door, |b| self.doorstep(b));
+        let step = self.b(b).map_or(door, |b| self.door_approach(b));
         let c = &mut self.people[i];
         (c.x, c.z) = step;
         c.goal = 0;
@@ -284,7 +302,7 @@ impl World {
     }
     fn exit_to_street(&mut self,i:usize,evac:bool) {
         let place=self.people[i].place;
-        let point=self.b(place).map(|b|self.doorstep(b));
+        let point=self.b(place).map(|b|self.door_approach(b));
         self.leave(i);
         let c=&mut self.people[i];
         if let Some((x,z))=point {(c.x,c.z)=(x,z);}
@@ -471,7 +489,7 @@ impl World {
             let (mut tx, mut tz) = if on_road {
                 if self.people[i].ride == Ride::Foot { self.footstep(i, leg) } else { self.waypoint(i, leg, look.offset) }
             } else if last {
-                self.b(goal).map_or(door, |b| self.doorstep(b))
+                self.b(goal).map_or(door, |b| self.door_approach(b))
             } else {
                 door
             };
@@ -659,6 +677,7 @@ impl World {
             c.path.clear();
         }
         if self.tick >= self.people[i].wake {
+            if self.people[i].act==Act::Walk {self.diary(i).done|=WALKED;}
             let c = &mut self.people[i];
             c.joy = (c.joy + 0.25).min(1.0);
             (c.place, c.goal, c.wake, c.leg) = (0, 0, 0, 0);
@@ -667,20 +686,13 @@ impl World {
         let Some((x0, z0, w, d)) = self.b(park).map(|b| (b.x as f32 * CELL, b.z as f32 * CELL, b.w as f32 * CELL, b.d as f32 * CELL)) else { return };
         let speed = self.look(i).speed * 0.7;
         let c = &mut self.people[i];
-        let part = (self.tick.wrapping_add(c.seed)) / 260;
-        let h = hash(c.seed ^ part.wrapping_mul(7919));
-        let mut to = (x0 + 1.5 + (h & 1023) as f32 / 1023.0 * (w - 3.0), z0 + 1.5 + (h >> 10 & 1023) as f32 / 1023.0 * (d - 3.0));
-        // Around the fountain or pond in the middle, not through it.
-        let (mx, mz) = (x0 + w * 0.5, z0 + d * 0.5);
-        {
-            let p = &mut to;
-            let (ox, oz) = (p.0 - mx, p.1 - mz);
-            let r = ox.hypot(oz);
-            if r < 3.4 {
-                let k = 3.4 / r.max(0.1);
-                *p = (mx + ox * k, mz + oz * k);
-            }
-        }
+        // Follow the park's ring walk, with slow stops rather than picking random
+        // points through benches, playground equipment and the central pond.
+        let (mx,mz)=(x0+w*0.5,z0+d*0.5);
+        let phase=(self.tick.wrapping_add(c.seed%160))/160;
+        let a=((phase as f32*0.65)+(c.seed%628) as f32*0.01).rem_euclid(std::f32::consts::TAU);
+        let radius=4.8+(c.seed%7) as f32*0.08;
+        let to=(mx+a.cos()*radius,mz+a.sin()*radius);
         let (dx, dz) = (to.0 - c.x, to.1 - c.z);
         let far = dx.hypot(dz);
         if far > 0.3 {
@@ -790,6 +802,13 @@ impl World {
         (at[0] + dx as f32 * g.sx * 0.5, at[2] + dz as f32 * g.sz * 0.5)
     }
 
+    /// Approach point outside the leaf's plane, shared with the renderer.
+    pub fn door_approach(&self,b:&Building)->(f32,f32){
+        let (x,z)=self.doorstep(b);
+        if b.floors==0{return (x,z);}
+        let (dx,dz)=DIRS[b.side as usize];(x+dx as f32*0.7,z+dz as f32*0.7)
+    }
+
     fn wander(&mut self, i: usize) {
         let r = &mut self.rng;
         let (dx, dz) = (r.range(-1.0, 1.0), r.range(-1.0, 1.0));
@@ -805,14 +824,35 @@ impl World {
     pub fn go(&mut self, i: usize, to: Handle, act: Act) {
         if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {return;}
         self.part(i);
-        let Some((access, door)) = self.b(to).map(|b| (b.access as usize, b.door)) else { return };
+        let Some(access) = self.b(to).map(|b| b.access as usize) else { return };
         let (inside, place) = (self.people[i].state == State::Inside, self.people[i].place);
         if inside && place == to {
-            self.leave(i);
-            let ticks = self.duration(i, act);
-            self.enter(i, to, door, act, ticks);
+            // If an errand is cancelled mid-descent, reverse the same route,
+            // preserving the citizen's fractional position rather than jumping.
+            let me=self.ph(i);
+            if let Some(j)=self.indoor_journeys.get(&me).copied().filter(|j|j.phase==2){
+                let from=j.progress(self.tick);let end=self.tick+((self.indoor_time(place,j.floor) as f32*(1.0-from)).ceil() as u32).max(4);
+                self.indoor_journeys.insert(me,IndoorJourney{phase:1,start:self.tick,end,from,floor:j.floor});
+            }
+            // Changing a task at home must not remove/reinsert the resident at the entrance.
+            let old=self.people[i].act;
+            if old != act {
+                if let Some(b)=self.b_mut(place) {
+                    if old==Act::Work {b.on_duty=b.on_duty.saturating_sub(1);}
+                    if act==Act::Work {b.on_duty+=1;}
+                }
+            }
+            let mut ticks=self.duration(i,act);
+            if matches!(act,Act::Cook|Act::Wash|Act::Bathe|Act::Clean|Act::Dishes|Act::Read|Act::Relax|Act::Laundry|Act::Plants) {
+                ticks+=self.b(place).map_or(25,|b|24+(b.w as u32+b.d as u32)*8);
+            }
+            let end=self.indoor_journeys.get(&self.ph(i)).filter(|j|j.phase==1).map_or(self.tick,|j|j.end.max(self.tick));
+            let c=&mut self.people[i]; c.act=act;c.goal=0;c.leg=0;c.since=self.tick;
+            self.schedule(i,end.saturating_add(ticks.max(1)));
             return;
         }
+        // Repeated decisions cannot bypass an in-progress exit.
+        if inside && self.people[i].goal==to && self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==2&&j.end>self.tick){return;}
         // The citizen is still in the building during the descent; only the door crossing changes occupancy.
         if inside && self.b(place).is_some_and(|b|b.floors>0) && self.people[i].goal != to {
             self.start_exit(i,to,act,false,0);
@@ -839,7 +879,7 @@ impl World {
             let (a, b) = (self.map.xz(a), self.map.xz(access));
             (a.0 - b.0).abs() + (a.1 - b.1).abs() < 26
         });
-        let lawns = near && (matches!(act, Act::Leisure | Act::Shelter) || self.people[i].seed % 3 == 0);
+        let lawns = near && (matches!(act, Act::Leisure | Act::Walk | Act::Shelter) || self.people[i].seed % 3 == 0);
         let path = start
             .filter(|_| lawns)
             .and_then(|a| self.map.detour(a, access, 3, 2))
@@ -874,7 +914,7 @@ impl World {
         c.leg = 0;
         c.waited = 0;
         c.ride = Ride::Foot;
-        if act != Act::Shelter {
+        if !matches!(act,Act::Shelter|Act::Walk) {
             self.start_drive(i, place, to, cells);
         }
         if !was_moving {
@@ -884,7 +924,7 @@ impl World {
 
     /// Steps out of the front door on the errand chosen upstairs.
     fn depart(&mut self, i: usize) {
-        const ACTS: [Act; 12] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build, Act::Visit];
+        const ACTS: [Act; 22] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build, Act::Visit,Act::Cook,Act::Wash,Act::Bathe,Act::Clean,Act::Dishes,Act::Read,Act::Relax,Act::Laundry,Act::Plants,Act::Walk];
         let (to, act) = (self.people[i].goal, ACTS[self.people[i].leg as usize % ACTS.len()]);
         if self.b(to).is_some() {
             self.go(i, to, act);
@@ -926,6 +966,16 @@ impl World {
             Act::Shelter => 0.5,
             Act::Build => 2.0,
             Act::Repair => 1.0,
+            Act::Cook => 0.28,
+            Act::Wash => 0.12,
+            Act::Bathe => 0.35,
+            Act::Clean => 0.45,
+            Act::Dishes => 0.16,
+            Act::Read => 0.55,
+            Act::Relax => 0.75,
+            Act::Laundry => 0.3,
+            Act::Plants => 0.15,
+            Act::Walk => 1.2 + (c.seed % 9) as f32 * 0.09,
         };
         (hours * h) as u32
     }
@@ -937,7 +987,7 @@ impl World {
             self.map.at(c.x, c.z).map_or(0, |k| self.map.radiation[k]) as f32 / 255.0
         };
         let c = &mut self.people[i];
-        let dt = (self.tick - c.since) as f32 / hour;
+        let dt = (self.tick.saturating_sub(c.since)) as f32 / hour;
         c.since = self.tick;
         let asleep = c.act == Act::Sleep && c.state == State::Inside;
         c.energy = (c.energy + dt * if asleep { 0.125 } else { -0.045 }).clamp(0.0, 1.0);
@@ -949,6 +999,19 @@ impl World {
         }
     }
 
+    /// Hygiene is restored by actual completed washing, then decays with time.
+    pub fn hygiene(&self,i:usize)->f32 {
+        let r=self.routines.get(i).copied().unwrap_or_default();
+        let hours=self.tick.saturating_sub(r.washed_at.max(r.bathed_at).max(START_TICK)) as f32/self.hour_ticks() as f32;
+        (1.0-hours/24.0).clamp(0.0,1.0)
+    }
+    fn diary(&mut self,i:usize)->&mut Routine {
+        let day=self.day();
+        if self.routines.len()<self.people.len(){self.routines.resize(self.people.len(),Routine::default());}
+        let r=&mut self.routines[i];
+        if r.day!=day {r.day=day;r.done=0;r.prepared=false;}
+        r
+    }
     fn finish_activity(&mut self, i: usize) {
         self.update_needs(i);
         let (act, place, me_city) = (self.people[i].act, self.people[i].place, self.people[i].city);
@@ -969,8 +1032,20 @@ impl World {
                     let n = (c.hunger / 0.5).ceil().min(c.meals as f32);
                     c.meals -= n as u8;
                     c.hunger = (c.hunger - n * 0.5).max(0.0);
+                    if n>0.0 && place==c.home { let r=self.diary(i);r.prepared=false;r.dishes=true; }
                 }
             }
+            Act::Cook => {self.diary(i).prepared=true;}
+            Act::Wash => {let flag=if self.hour()<14.0 {AM_WASH}else{PM_WASH};let now=self.tick;let r=self.diary(i);r.done|=flag;r.washed_at=now;}
+            Act::Bathe => {let now=self.tick;let r=self.diary(i);r.done|=BATH;r.bathed_at=now;self.people[i].joy=(self.people[i].joy+0.05).min(1.0);}
+            Act::Clean => {self.diary(i).done|=CLEAN;self.people[i].joy=(self.people[i].joy+0.035).min(1.0);}
+            Act::Dishes => {self.diary(i).dishes=false;}
+            Act::Read => {self.diary(i).done|=READ;let c=&mut self.people[i];c.skill=(c.skill+0.001).min(2.0);c.joy=(c.joy+0.045).min(1.0);}
+            Act::Relax => {self.diary(i).done|=RELAX;self.people[i].joy=(self.people[i].joy+0.1).min(1.0);}
+            Act::Laundry => {self.diary(i).done|=LAUNDRY;}
+            Act::Plants => {self.diary(i).done|=PLANTS;}
+            Act::Walk => {self.diary(i).done|=WALKED;}
+
             Act::Shop if self.b(place).is_some_and(|b| self.def(b).style == crate::traffic::DEALER) => self.buy_vehicle(i, place),
             Act::Shop => {
                 let c = &self.people[i];
@@ -1202,7 +1277,10 @@ impl World {
         }
         if hunger > 0.5 {
             if meals > 0 && home != 0 && (hunger < 1.0 || self.people[i].place == home) {
-                return self.go(i, home, Act::Eat);
+                let prepared=self.diary(i).prepared;
+                // Cooking is a real timed task, then the resident sits down and eats.
+                let act=if !prepared && age>=12.0 && hunger<1.15 && energy>0.18 && !self.on_shift(i) {Act::Cook}else{Act::Eat};
+                return self.go(i, home, act);
             }
             let to = self.pick(i, if money > 60.0 { Role::Meal } else { Role::Shop });
             if to != 0 && age >= 12.0 && money > 5.0 {
@@ -1227,9 +1305,9 @@ impl World {
         // Small children go wherever their parents go for a walk.
         if (2.0..13.0).contains(&age) {
             let kin = [self.people[i].mother, self.people[i].father];
-            let walk = kin.iter().filter_map(|&h| self.p(h)).find(|p| p.act == Act::Leisure && p.home == home && p.goal != 0).map(|p| p.goal);
+            let walk = kin.iter().filter_map(|&h| self.p(h)).find(|p| matches!(p.act,Act::Leisure|Act::Walk) && p.home == home && p.goal != 0).map(|p| p.goal);
             if let Some(to) = walk.filter(|&to| self.b(to).is_some_and(|b| self.def(b).role == Role::Park)) {
-                return self.go(i, to, Act::Leisure);
+                return self.go(i, to, Act::Walk);
             }
         }
         if (6.0..18.0).contains(&age) && (7.0..13.0).contains(&hour) {
@@ -1247,11 +1325,34 @@ impl World {
                 return self.go(i, to, Act::Shop);
             }
         }
+        let r=*self.diary(i);
+        // Only consider routines when basic needs and obligations allow it. Each task
+        // is completed once per day (washing twice); no per-frame deliberation.
+        if home!=0 && self.people[i].state==State::Inside && self.people[i].place==home && age>=4.0 && energy>0.25 && hunger<0.85 && (6.0..23.0).contains(&hour) {
+            let before=hour<14.0;
+            let wash=if before {AM_WASH}else{PM_WASH};
+            let head=self.head(i)==self.ph(i);
+            let seed=self.people[i].seed;
+            let task=if r.done&wash==0 || self.hygiene(i)<0.3 {Some(Act::Wash)}
+                else if age>=10.0 && r.dishes {Some(Act::Dishes)}
+                else if hour>=18.0 && r.done&BATH==0 {Some(Act::Bathe)}
+                else if head && age>=12.0 && r.done&CLEAN==0 && (8.0..20.0).contains(&hour) {Some(Act::Clean)}
+                else if age>=14.0 && head && seed%3==self.day() as u32%3 && r.done&LAUNDRY==0 {Some(Act::Laundry)}
+                else if age>=8.0 && seed%3==0 && r.done&PLANTS==0 {Some(Act::Plants)}
+                else if age>=6.0 && r.done&READ==0 && (seed%3!=0 || joy<0.65) && hour>=14.0 {Some(Act::Read)}
+                else if r.done&RELAX==0 && hour>=17.0 {Some(Act::Relax)}
+                else {None};
+            if let Some(act)=task {return self.go(i,home,act);}
+        }
+        if !self.frontier && r.done&WALKED==0 && joy<0.86 && age>=10.0 && energy>0.4 && hunger<0.75 && (10.0..20.0).contains(&hour) {
+            let to=self.pick(i,Role::Park);
+            if to!=0 {return self.go(i,to,Act::Walk);}
+        }
         if joy < 0.75 && age >= 5.0 && (9.0..22.0).contains(&hour) {
             let aim = self.aim(i);
             let social = match aim { "friends" | "play" | "school" | "rest" => 0.5, _ => 0.25 };
             if (10.0..21.0).contains(&hour) && age >= 8.0 && self.rng.chance(social) {
-                let awake = |h: &Handle| self.p(*h).is_some_and(|p| p.home != 0 && p.state == State::Inside && p.place == p.home && p.goal == 0 && p.act == Act::Home);
+                let awake = |h: &Handle| self.p(*h).is_some_and(|p| p.home != 0 && p.state == State::Inside && p.place == p.home && p.goal == 0 && matches!(p.act,Act::Home|Act::Read|Act::Relax));
                 if let Some(h) = self.friends(i).into_iter().find(awake) {
                     let (me, to) = (self.ph(i), self.p(h).map_or(0, |p| p.home));
                     self.hosts.insert(me, h);
@@ -1261,7 +1362,7 @@ impl World {
             let role = if money > 150.0 && aim != "money" && self.rng.chance(0.5) { Role::Meal } else { Role::Park };
             let to = self.pick(i, role);
             if to != 0 {
-                return self.go(i, to, Act::Leisure);
+                return self.go(i, to, if role==Role::Park {Act::Walk}else{Act::Leisure});
             }
         }
         if home != 0 {

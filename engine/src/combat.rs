@@ -87,10 +87,10 @@ impl World {
                     let inside = c.state == State::Inside;
                     let holds = c.seed % 3 == 0;
                     let tank = c.seed % 7 == 0 && self.cities[k].stock[ARMS] >= 4.0;
+                    if !self.cancel_drive(i) { continue; }
                     if tank {
                         self.cities[k].stock[ARMS] -= 4.0;
                     }
-                    self.cancel_drive(i);
                     self.leave(i);
                     let c = &mut self.people[i];
                     c.state = State::Army;

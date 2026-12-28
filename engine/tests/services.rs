@@ -177,7 +177,7 @@ fn service_vehicles_steer_smoothly_and_do_not_overlap() {
     let mut old: std::collections::BTreeMap<u32, (f32, f32, f32, Phase, u32)> = Default::default();
     for _ in 0..60_000 {
         w.step();
-        let f: Vec<_> = w.services.fleet.iter().filter(|t| t.duty != Duty::Loader && t.phase != Phase::Unload).collect();
+        let f: Vec<_> = w.services.fleet.iter().filter(|t| t.phase != Phase::Unload).collect();
         let at = |x: f32, z: f32, yaw: f32, half: f32| [-1.0, -0.33, 0.33, 1.0].map(|k| (x + yaw.sin() * k * (half - 1.1), z + yaw.cos() * k * (half - 1.1)));
         let touch = |a: [(f32, f32); 4], b: [(f32, f32); 4]| a.iter().any(|p| b.iter().any(|q| (p.0 - q.0).hypot(p.1 - q.1) < 1.9));
         let mut next = std::collections::BTreeMap::new();

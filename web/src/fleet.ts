@@ -146,8 +146,18 @@ function craneTruck(): ModelWriter {
   cab(m, 4.1, 1.2, 2.55);
   box(m, 2, -1.2, 0.9, -4.1, 1.2, 1.2, 2.2);
   box(m, 16, -0.2, 2.55, 3.0, 0.2, 2.7, 3.2);
-  for (const z of [-3.9, 0.4]) { pair(m, 9, 1.2, 0.95, z, 1.75, 1.08, z + 0.22); pair(m, 9, 1.6, 0.1, z + 0.04, 1.72, 1.0, z + 0.16); pair(m, 5, 1.48, 0, z - 0.08, 1.84, 0.1, z + 0.28); }
+  // Retracted cross-beams stay inside the chassis on the way to a site.
+  for (const z of [-3.9, 0.4]) pair(m, 9, 0.85, 0.95, z, 1.2, 1.08, z + 0.22);
   lights(m, 1.18, 4.12, -4.1, 0.95);
+  return m;
+}
+/** Supports only when working, inside the reserved vehicle strip. */
+function craneFeet(): ModelWriter {
+  const m = new ModelWriter();
+  for (const z of [-3.9, 0.4]) {
+    pair(m, 9, 1.06, 0.1, z + 0.04, 1.2, 1.0, z + 0.16);
+    pair(m, 5, 0.97, 0, z - 0.08, 1.23, 0.1, z + 0.28);
+  }
   return m;
 }
 /** Tipping body, hinged at the origin above the back axle. */
@@ -209,11 +219,37 @@ function pallet(): ModelWriter {
 }
 
 const VEHICLE = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse', 'cranetruck'];
+/** Rendered bodies must fit the civilian service collision dimensions
+ * (engine/src/services.rs, half; 1.55m pedestrian clearance minus .32m body radius).
+ * Trim only models that exceed their bounds, and transform lighting normals
+ * once during creation rather than rescale every rendered frame. */
+export const SERVICE_WIDTH = 1.23;
+export const SERVICE_LENGTH = [4.2, 2.7, 2.7, 2.7, 2.2, 4.2, 1.9, 4.2, 2.7, 2.7, 4.2] as const;
+function fitBody(m: ModelWriter, length: number): ModelWriter {
+  let width = 0, depth = 0;
+  for (let i = 0; i < m.data.length; i += 8) {
+    width = Math.max(width, Math.abs(m.data[i]));
+    depth = Math.max(depth, Math.abs(m.data[i + 2]));
+  }
+  const sx = Math.min(1, SERVICE_WIDTH / (width || 1)), sz = Math.min(1, length / (depth || 1));
+  if (sx === 1 && sz === 1) return m;
+  for (let i = 0; i < m.data.length; i += 8) {
+    m.data[i] *= sx; m.data[i + 2] *= sz;
+    const x = m.data[i + 3] / sx, y = m.data[i + 4], z = m.data[i + 5] / sz, n = Math.hypot(x, y, z) || 1;
+    m.data[i + 3] = x / n; m.data[i + 4] = y / n; m.data[i + 5] = z / n;
+  }
+  return m;
+}
 export function serviceModels(): Record<string, ModelWriter> {
-  return {
+  const models = {
     engine: fireEngine(), ambulance: van('ambulance'), crewvan: van('crew'), patrol: saloon(false), hearse: saloon(true),
-    cranetruck: craneTruck(), lorry: lorry(false), flatbed: lorry(true), tub: tub(), skid: skid(), bucket: bucket(), excavator: excavator(), beam: beam(), pallet: pallet(),
+    cranetruck: craneTruck(), craneFeet: craneFeet(), lorry: lorry(false), flatbed: lorry(true), tub: tub(), skid: skid(), bucket: bucket(), excavator: excavator(), beam: beam(), pallet: pallet(),
   };
+  for (const [kind, half] of new Map(VEHICLE.map((name, duty) => [name, SERVICE_LENGTH[duty]]))) {
+    fitBody(models[kind as keyof typeof models], half);
+  }
+  fitBody(models.tub, Infinity); // Tipper is hinged off-centre; only its width is at issue.
+  return models;
 }
 
 export const isTrip = (kind: number): boolean => kind < 100;
@@ -325,7 +361,7 @@ export class Fleet {
     } else if (duty === Duty.Loader) {
       const lift = phase !== Phase.Work ? -0.12 : load ? -0.75 : 0.16, dump = load && timer < 14 ? 0 : 0;
       const [a, b] = local(0, -0.75);
-      this.put('bucket', a, y + 1.0, b, yaw, 1, 1, 1, paint, lift + dump);
+      this.put('bucket', a, y + 1.0, b, yaw, 1, 1, 0.9, paint, lift + dump);
       if (load) { const [p, q] = local(0, 1.0); for (let k = 0; k < 5; k++) this.put('chunk', p + (rand(k) - 0.5) * 0.9, y + 2.25 + (k % 2) * 0.15, q + (rand(k + 9) - 0.5) * 0.4, yaw + k, 0.5, 0.35, 0.45, STONE[k % 3]); }
     } else if (duty === Duty.Supply || duty === Duty.Repair) {
       if (duty === Duty.Supply) for (let k = 0; k < load; k++) { const [a, b] = local((k % 2) * 1.1 - 0.55, -2.6 + Math.floor((k % 6) / 2) * 1.35); this.put('pallet', a, y + 1.1 + Math.floor(k / 6) * 0.82, b, yaw, 1, 1, 1, WOOD); }
@@ -340,7 +376,8 @@ export class Fleet {
       const work = phase === Phase.Work, high = work ? 4 + load * 3 : 0, turnTo = work ? Math.atan2(d[i + 9] - x, d[i + 10] - z) : yaw;
       const [px, pz] = local(0, -1.6), swing = work ? turnTo + Math.sin(clock * 0.18) * 0.35 : yaw, s = Math.sin(swing), c = Math.cos(swing);
       this.put('beam', px - s * 1.4, y + 1.75, pz - c * 1.4, swing, 1.7, 1.1, 2.6, paint);
-      const reach = work ? 5.2 : 6.6, top = work ? high + 3.2 : 0.55, tip: Vec3 = [px + s * reach, y + 2.0 + top, pz + c * reach];
+      if (work) this.put('craneFeet', x, y, z, yaw, 1, 1, 1, paint);
+      const reach = work ? 5.2 : 5.55, top = work ? high + 3.2 : 0.55, tip: Vec3 = [px + s * reach, y + 2.0 + top, pz + c * reach];
       const mid: Vec3 = [lerp(px, tip[0], 0.55), lerp(y + 2.2, tip[1], 0.55), lerp(pz, tip[2], 0.55)];
       this.bar([px, y + 2.2, pz], mid, 0.5, 0.55, paint); this.bar(mid, tip, 0.34, 0.38, paint);
       if (work) {
@@ -353,7 +390,11 @@ export class Fleet {
       // Boom, stick and hammer swing while the crew takes the house down.
       const work = phase === Phase.Work && timer > 200, t = work ? Math.sin(clock * 0.7) : 0, reach = phase === Phase.Work ? 1 : 0;
       const at = (f: number, h: number): Vec3 => { const [a, b] = local(0.3, f); return [a, y + h, b]; };
-      const p = at(0.8, 1.5), q = at(2.6 + reach * 0.6, 3.6 + reach * 1.2 + t * 0.5), e = at(4.2 + reach * 1.0 + t * 0.35, 1.9 + reach * 1.5 + t * 0.9);
+      // Fold both articulated sections for transport, instead of projecting
+      // the hammer two metres ahead of the collision body at every turn.
+      const p = at(0.8, 1.5),
+        q = reach ? at(3.2, 4.8 + t * 0.5) : at(1.45, 3.5),
+        e = reach ? at(5.2 + t * 0.35, 3.4 + t * 0.9) : at(1.72, 1.75);
       this.bar(p, q, 0.34, 0.42, paint); this.bar(q, e, 0.26, 0.32, paint);
       this.bar(e, [e[0], e[1] - 0.9, e[2]], 0.7, 0.45, [0.2, 0.2, 0.21]);
     }

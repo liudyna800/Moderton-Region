@@ -148,6 +148,7 @@ impl World {
     /// Settles somebody straight into a building (used when a city is founded and for newborns).
     pub fn put_inside(&mut self, i: usize, b: Handle, act: Act, ticks: u32) {
         let Some(door) = self.b(b).map(|b| b.door) else { return };
+        if !self.cancel_drive(i) { return; }
         self.leave(i);
         self.movers.retain(|&m| m != i as u32);
         self.enter(i, b, door, act, ticks);
@@ -156,7 +157,7 @@ impl World {
     fn enter(&mut self, i: usize, b: Handle, door: (f32, f32), act: Act, ticks: u32) {
         self.indoor_journeys.remove(&self.ph(i));
         self.part(i);
-        self.cancel_drive(i);
+        if !self.cancel_drive(i) { return; }
         self.release_lane(i);
         if let Some(b) = self.b_mut(b) {
             b.occupants += 1;
@@ -752,6 +753,9 @@ impl World {
             };
             let (x, z) = (self.people[i].x, self.people[i].z);
             if self.people[i].ride==Ride::Foot && !last && (tx-x).hypot(tz-z)<8.0 && (!self.traffic.vehicles.is_empty()||!self.service_cells.is_empty()) { (tx,tz)=self.clear_walk_target(i,(tx,tz),!on_road); }
+            let detour=if self.people[i].ride==Ride::Foot {self.service_walk_detour(i,(tx,tz),!on_road)}else{None};
+            let route_target=(tx,tz);
+            if let Some(p)=detour{(tx,tz)=p;}
             let (dx, dz) = (tx - x, tz - z);
             let dist = (dx * dx + dz * dz).sqrt();
             // Intermediate sidewalk nodes are points of passage, not a
@@ -759,16 +763,16 @@ impl World {
             // walkers to clear a node from parallel lanes instead of forcing
             // them to occupy the exact same point. A zebra must still be
             // cleared onto the pavement before changing legs.
-            if self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&(dist<0.7||self.crossing_anchor_passed(i,leg,(tx,tz)))
+            if detour.is_none()&&self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&(dist<0.7||self.crossing_anchor_passed(i,leg,(tx,tz)))
                 && (!self.pedestrian_roadway((x,z))||self.pedestrian_roadway((tx,tz))) {
                 self.people[i].leg+=1;self.people[i].waited=0;continue;
             }
-            if last && self.b(goal).is_some_and(|b|b.floors>0) && dist<3.0 {
+            if last && self.b(goal).is_some_and(|b|b.floors>0) && (route_target.0-x).hypot(route_target.1-z)<3.0 {
                 if self.exit_approaching(goal){
-                    self.yield_door(i,goal,(tx,tz),left);
+                    self.yield_door(i,goal,route_target,left);
                     return;
                 }
-                if dist<1.15&&!self.door_clear(goal){return;}
+                if (route_target.0-x).hypot(route_target.1-z)<1.15&&!self.door_clear(goal){return;}
             }
             if dist > 1e-3 {
                 let take = left.min(dist);
@@ -841,7 +845,7 @@ impl World {
                 c.heading = (nx-x).atan2(nz-z);
                 left -= take;
             }
-            if left <= 1e-4 {
+            if left <= 1e-4 || detour.is_some() {
                 return;
             }
             if !last {
@@ -1193,6 +1197,7 @@ impl World {
         if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {return;}
         if !self.allowed_destination(i,to,act) { return; }
         let Some(access) = self.b(to).map(|b| b.access as usize) else { return };
+        if self.people[i].ride==Ride::Car && !self.cancel_drive(i) { return; }
         self.part(i);
         let old_inbound=self.inbound_goal(i);
         let (inside, place) = (self.people[i].state == State::Inside, self.people[i].place);
@@ -1266,6 +1271,7 @@ impl World {
             return;
         }
         let path=self.walking_path(path);
+        if !self.cancel_drive(i) { return; }
         self.leave(i);
         let cells: i32 = path
             .windows(2)
@@ -1275,7 +1281,6 @@ impl World {
             })
             .sum();
         let was_moving = !inside;
-        self.cancel_drive(i);
         self.release_lane(i);
         let c = &mut self.people[i];
         c.state = State::Moving;
@@ -1989,8 +1994,8 @@ impl World {
         }
         let i = slot(h);
         let inside = c.state == State::Inside;
+        if !self.cancel_drive(i) { return false; }
         self.part(i);
-        self.cancel_drive(i);
         self.leave(i);
         self.release_lane(i);
         let c = &mut self.people[i];

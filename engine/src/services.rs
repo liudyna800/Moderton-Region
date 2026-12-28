@@ -62,6 +62,9 @@ const BAYS: [f32; 13] = [0.0, -14.0, 14.0, -28.0, 28.0, -42.0, 42.0, -56.0, 56.0
 /// Middle of a parked vehicle and of the lane, metres from the centre of the street.
 const KERB: f32 = 4.2;
 const LANE: f32 = 1.8;
+/// On the apron a loader is shorter than a truck; keep its rear and bucket
+/// clear of the actual building envelope when pointing toward the road.
+const LOADER_APRON: f32 = 6.45;
 /// Metres per tick gained and lost by a vehicle in one tick.
 const PULL: f32 = 0.025;
 const BRAKE: f32 = 0.04;
@@ -140,8 +143,24 @@ pub struct Car {
     sin: f32,
     cos: f32,
     half: f32,
+    width: f32,
+    body_half: f32,
     /// Trip id, 0 for private cars.
     pub id: u32,
+}
+
+// Signed separating distance for two oriented ground footprints. A negative
+// value is penetration. The rounded four-point road test misses side corners,
+// especially when a small loader or ambulance turns beside a lorry.
+fn rectangle_gap(a: &Car, b: &Car) -> f32 {
+    let delta = (b.x-a.x,b.z-a.z);
+    let f=(a.sin,a.cos); let r=(a.cos,-a.sin);
+    let g=(b.sin,b.cos); let q=(b.cos,-b.sin);
+    let dot=|u:(f32,f32),v:(f32,f32)| u.0*v.0+u.1*v.1;
+    [f,r,g,q].into_iter().map(|axis| dot(delta,axis).abs()
+        - a.body_half*dot(f,axis).abs()-a.width*dot(r,axis).abs()
+        - b.body_half*dot(g,axis).abs()-b.width*dot(q,axis).abs())
+        .fold(f32::NEG_INFINITY,f32::max)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -772,7 +791,7 @@ impl World {
         if !c.alive || c.health >= 0.45 || c.state != State::Moving || !self.served(c.city, &[HOSPITAL]) {
             return;
         }
-        self.cancel_drive(i);
+        if !self.cancel_drive(i) { return; }
         self.release_lane(i);
         let wake = self.tick + 4000;
         let c = &mut self.people[i];
@@ -1116,33 +1135,84 @@ impl World {
         }
     }
 
+    /// Check the full footprint of a parking bay, not just its centre.
+    /// Buildings have a 2.5m setback; an entrance canopy can project a
+    /// further 1.2m. Do not use road junctions or make a bay over water.
+    fn incident_bay_clear(&self, t: &Trip, s: &Site, p: (f32,f32), loader: bool) -> bool {
+        let half = if loader { 2.1 } else { Self::half(t.duty).max(3.0) + 0.15 };
+        let width = if loader { 1.15 } else { 1.45 };
+        let tangent = if s.d.0.abs()>0.5 { 0b1010 } else { 0b0101 };
+        for a in [-half,0.0,half] {
+            for b in [-width,0.0,width] {
+                let q=(p.0+s.d.0*a+s.n.0*b,p.1+s.d.1*a+s.n.1*b);
+                let Some(cell)=self.map.at(q.0,q.1) else {return false;};
+                if self.map.is_water(cell)&&!self.map.road[cell] {return false;}
+                if self.map.road[cell] {
+                    let mask=self.map.road_mask(cell);
+                    // A car is parallel to the road; no parking across an
+                    // intersecting road or its pedestrian crossing.
+                    if mask&tangent==0 || mask&!tangent!=0 {return false;}
+                } else if !loader {
+                    return false;
+                }
+                if let Some(i)=self.map.building[cell].checked_sub(1) {
+                    let b=&self.buildings[i as usize];
+                    if b.alive&&b.floors>0 {
+                        let x0=b.x as f32*crate::map::CELL+2.5;
+                        let x1=(b.x as f32+b.w as f32)*crate::map::CELL-2.5;
+                        let z0=b.z as f32*crate::map::CELL+2.5;
+                        let z1=(b.z as f32+b.d as f32)*crate::map::CELL-2.5;
+                        if q.0>=x0&&q.0<=x1&&q.1>=z0&&q.1<=z1 {return false;}
+                        if (q.0-b.door.0).hypot(q.1-b.door.1)<2.7 {return false;}
+                    }
+                }
+            }
+        }
+        let Some(cell)=self.map.at(p.0,p.1) else {return false;};
+        let (x,z)=self.map.xz(cell);
+        for dz in -1..=1{for dx in -1..=1{
+            for &i in self.map.idx(x+dx,z+dz).and_then(|k|self.pedestrian_cells.get(&k)).into_iter().flatten(){
+                let c=&self.people[i as usize];
+                if c.alive&&c.ride==Ride::Foot&&matches!(c.state,State::Moving|State::Possessed|State::Duty){
+                    let (x,z)=(c.x-p.0,c.z-p.1);
+                    if (x*s.d.0+z*s.d.1).abs()<half+0.32&&(x*s.n.0+z*s.n.1).abs()<width+0.32{return false;}
+                }
+            }
+        }}
+        true
+    }
+
     /// Picks a free place at the kerb and draws the way into it.
     fn park(&mut self, t: &mut Trip, s: &Site) -> bool {
         let e = t.way.last().copied().unwrap_or((t.x, t.z));
         let run = (s.r.0 - e.0) * s.d.0 + (s.r.1 - e.1) * s.d.1;
         let fwd = if run < -6.0 { -1.0 } else { 1.0 };
         let along = |p: (f32, f32)| ((p.0 - e.0) * s.d.0 + (p.1 - e.1) * s.d.1) * fwd;
-        let mask = self.map.road_mask(t.road as usize);
         let order: &[usize] = match (t.duty, fwd > 0.0) {
             (Medic | Morgue | Funeral | Police | Crane, true) => &[2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 0],
             (Medic | Morgue | Funeral | Police | Crane, false) => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0],
-            (_, true) => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-            (_, false) => &[0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11],
+            // The entrance is the evacuation and access corridor; prefer
+            // a nearby free bay on either side, then the central bay only
+            // if it remains usable.
+            (_, true) => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0],
+            (_, false) => &[2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 0],
         };
         // Nobody blocks the gate of another crew.
         let city = self.buildings[slot(t.base)].city as usize - 1;
         let yards: Vec<(f32, f32)> = self.cities[city].buildings.iter().map(|&j| &self.buildings[j as usize])
             .filter(|b| matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) && b.door != t.aim).map(|b| b.door).collect();
         let need = if t.wait > 150 { 3.0 } else { 9.0 };
+        let loader=t.duty==Loader;
+        let place_of=|b:usize| if loader {s.at(LOADER_APRON,-5.2)} else {s.at(KERB,BAYS[b])};
         let fits = |&&b: &&usize| {
-            let p = s.at(KERB, BAYS[b]);
-            let side = s.at(LANE, BAYS[b]);
-            !yards.iter().any(|y| (y.0 - p.0).hypot(y.1 - p.1) < 9.0) && self.kerb_free(p) && along(p) >= need && (b == 0 || self.map.at(side.0, side.1).is_some_and(|c| self.map.road[c] && self.map.road_mask(c) == mask))
+            let p=place_of(b);
+            !yards.iter().any(|y| (y.0-p.0).hypot(y.1-p.1)<9.0)
+                && self.kerb_free(p) && along(p)>=need && self.incident_bay_clear(t,s,p,loader)
         };
-        let Some(&bay) = order.iter().find(fits) else { return false };
+        let Some(&bay) = (if loader { &[0usize][..] } else { order }).iter().find(fits) else { return false };
         t.bay = bay as u8;
-        let b = BAYS[bay];
-        let place = if t.duty == Loader { s.at(7.4, -5.2) } else { s.at(KERB, b) };
+        let b = if loader {-5.2} else {BAYS[bay]};
+        let place = place_of(bay);
         let mut points = vec![(t.x, t.z)];
         points.extend(t.way.iter().skip(t.next as usize));
         let lane = s.at(LANE * fwd, b - fwd * if fwd > 0.0 { 9.0 } else { 12.0 });
@@ -1151,10 +1221,10 @@ impl World {
         } else if points.len() > 1 && run.abs() > 6.0 {
             points.pop();
         }
-        if t.duty != Loader {
-            points.push(s.at(KERB, b - fwd * 2.5));
-            self.services.bays.push(place);
-        }
+        // All bodies, including the loader, reach the apron already
+        // parallel; it must not rotate across a narrow sidewalk to work.
+        points.push(s.at(if loader {LOADER_APRON}else{KERB},b-fwd*4.5));
+        self.services.bays.push(place);
         points.push(place);
         t.way = smooth(&points);
         (t.next, t.step) = (1, 1);
@@ -1202,6 +1272,48 @@ impl World {
             Demolish => 2.2,
             _ => 2.7,
         }
+    }
+
+    /// Physical chassis extents match the rendered models (not the longer
+    /// braking margin). Transport models fit inside these dimensions;
+    /// raised/loading animation stays separate from chassis collision.
+    fn service_body(t: &Trip, at:(f32,f32), yaw:f32) -> Car {
+        let (width,body_half)=match t.duty {
+            Fire => (1.24,3.85),
+            Medic | Morgue | Repair => (1.21,2.73),
+            Police => (0.97,2.35),
+            Funeral => (0.97,2.8),
+            Haul | Supply => (1.24,3.49),
+            Crane => (1.25,4.18),
+            Loader => (0.89,1.95),
+            Demolish => (1.21,2.03),
+        };
+        let (sin,cos)=yaw.sin_cos();
+        Car{x:at.0,z:at.1,sin,cos,half:Self::half(t.duty),width,body_half,id:t.id}
+    }
+
+    /// Check all of a movement or rotation, including the mid-pose.
+    /// An old intersecting save may move only if it clears the overlap.
+    fn service_body_blocked(&self,t:&Trip,from:(f32,f32),yaw:f32,to:(f32,f32),after:f32)->bool {
+        let a=Self::service_body(t,from,yaw);
+        let b=Self::service_body(t,to,after);
+        let delta=(after-yaw+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
+        let m=Self::service_body(t,((from.0+to.0)*0.5,(from.1+to.1)*0.5),yaw+delta*0.5);
+        self.services.cars.iter().filter(|c|c.id!=t.id&&(c.x-from.0).abs()<12.0&&(c.z-from.1).abs()<12.0).any(|c|{
+            let old=rectangle_gap(&a,c);
+            let end=rectangle_gap(&b,c);
+            let mid=rectangle_gap(&m,c);
+            let minimum=if old<0.0 {old} else {0.0};
+            end<minimum-0.0001||mid<minimum-0.0001
+        })
+    }
+
+    fn site_turn(&self,t:&mut Trip,wanted:f32,speed:f32)->bool {
+        let at=(t.x,t.z);
+        let old=t.yaw; let mut after=old;
+        turn(&mut after,wanted,speed);
+        if self.service_body_blocked(t,at,old,at,after)||self.service_pedestrian_ahead(at,old,at,after,Self::half(t.duty)) {return false;}
+        t.yaw=after;true
     }
 
     /// Drives along the way with inertia: slower into bends, never into anything. True at its end.
@@ -1343,7 +1455,7 @@ impl World {
         }
         // A long jam can cancel a trip, but must not disable the final body check.
         // Keep the wait counter growing when blocked so dispatch eventually replans it.
-        if near.iter().any(|c| {
+        if self.service_body_blocked(t,old,yaw,(t.x,t.z),t.yaw) || near.iter().any(|c| {
             let next = gap(now, c);
             next < 1.9 && next + 0.001 < gap(was, c)
         }) {
@@ -1358,17 +1470,20 @@ impl World {
         t.next as usize >= t.way.len()
     }
 
-    /// Slow machines on site: straight ahead or in reverse, without turning on the spot.
-    fn shift_to(t: &mut Trip, to: (f32, f32), speed: f32) -> bool {
+    /// Slow site machinery moves only when its entire body and the
+    /// pedestrians beside it have a clear swept path.
+    fn shift_to(&self,t: &mut Trip, to: (f32, f32), speed: f32) -> bool {
+        let from=(t.x,t.z);
         let (dx, dz) = (to.0 - t.x, to.1 - t.z);
         let d = dx.hypot(dz);
-        if d <= speed {
-            (t.x, t.z) = to;
-            return true;
+        if d<0.0001{return true;}
+        let scale=speed.min(d)/d;
+        let next=(t.x+dx*scale,t.z+dz*scale);
+        if self.service_body_blocked(t,from,t.yaw,next,t.yaw)||self.service_pedestrian_ahead(from,t.yaw,next,t.yaw,Self::half(t.duty)) {
+            t.wait=t.wait.saturating_add(1);return false;
         }
-        t.x += dx / d * speed;
-        t.z += dz / d * speed;
-        false
+        (t.x,t.z)=next;t.wait=0;
+        d<=speed
     }
     fn speed(duty: Duty) -> f32 {
         match duty {
@@ -1442,20 +1557,29 @@ impl World {
         })
     }
 
+    /// While the fleet is borrowed for an update, workers must use the
+    /// same live snapshot as collision checks, not the temporarily empty
+    /// World fleet. There are only a few service vehicles near a worker.
+    pub(crate) fn service_walk_snapshot(&self,from:(f32,f32))->Vec<((f32,f32),f32,f32,f32)> {
+        if !self.services.walking_fleet {return vec![];}
+        self.services.cars.iter().take_while(|c|c.id!=0)
+            .filter(|c|(c.x-from.0).abs()<10.0&&(c.z-from.1).abs()<10.0)
+            .map(|c|((c.x,c.z),c.sin,c.cos,c.half+0.32)).collect()
+    }
+
     /// Everything on wheels, service vehicles first.
     fn survey(&mut self, fleet: &[Trip]) {
         let mut cars = std::mem::take(&mut self.services.cars);
         cars.clear();
         for t in fleet.iter().filter(|t| t.phase != Unload) {
-            let (sin, cos) = t.yaw.sin_cos();
-            cars.push(Car { x: t.x, z: t.z, sin, cos, half: Self::half(t.duty), id: t.id });
+            cars.push(Self::service_body(t,(t.x,t.z),t.yaw));
         }
         if !cars.is_empty() {
             for &i in &self.movers {
                 let c = &self.people[i as usize];
                 if c.alive && c.state == State::Moving && c.ride != Ride::Foot {
                     let (sin, cos) = c.heading.sin_cos();
-                    cars.push(Car { x: c.x, z: c.z, sin, cos, half: 2.2, id: 0 });
+                    cars.push(Car { x: c.x, z: c.z, sin, cos, half: 2.2, width:0.94, body_half:2.2, id: 0 });
                 }
             }
         }
@@ -1479,14 +1603,16 @@ impl World {
     fn walk(&mut self, who: Handle, to: (f32, f32)) -> bool {
         let Some(c)=self.p(who) else{return true};let i=slot(who);let from=(c.x,c.z);
         // The service fleet is being updated while taken out of World. Private cars still have real clearance.
-        let to=if (to.0-from.0).hypot(to.1-from.1)<6.0 {self.clear_walk_target(i,to,true)}else{to};
+        let target=if (to.0-from.0).hypot(to.1-from.1)<6.0 {self.clear_walk_target(i,to,true)}else{to};
+        let detour=self.service_walk_detour(i,target,true);
+        let to=detour.unwrap_or(target);
         let(dx,dz)=(to.0-from.0,to.1-from.1);let d=dx.hypot(dz);
-        if d<0.001{return true;}
+        if d<0.001{return detour.is_none();}
         let desired=(from.0+dx/d*WALK.min(d),from.1+dz/d*WALK.min(d));
         let Some(next)=self.pedestrian_step(i,desired,true)else{return false};
         if next==from{return false;}
         let c=&mut self.people[i];c.heading=(next.0-from.0).atan2(next.1-from.1);(c.x,c.z)=next;
-        (next.0-to.0).hypot(next.1-to.1)<0.04
+        detour.is_none()&&(next.0-target.0).hypot(next.1-target.1)<0.04
     }
     fn cab_door(&self,t:&Trip,who:Handle,exit:bool)->Option<(f32,f32)>{
         let p=self.p(who)?;let i=slot(who);let(s,c)=t.yaw.sin_cos();
@@ -1521,7 +1647,7 @@ impl World {
         // Vehicles may stand facing either way.
         let fwd = if t.yaw.sin() * s.d.0 + t.yaw.cos() * s.d.1 < 0.0 { -1.0 } else { 1.0 };
         if !matches!(t.duty, Loader | Demolish) {
-            turn(&mut t.yaw, angle((s.d.0 * fwd, s.d.1 * fwd)), 0.02);
+            self.site_turn(t,angle((s.d.0 * fwd, s.d.1 * fwd)),0.02);
         }
         let rear = s.at(KERB, bay - (Self::half(t.duty) + 0.6) * fwd);
         let gate = s.at(6.2, 0.0);
@@ -1542,7 +1668,7 @@ impl World {
                     match w.step {
                         0 => {
                             let left = self.services.waste.get(&h).map_or(0, |x| x.left);
-                            if left == 0 || t.load + held >= CAPACITY {
+                            if left == 0 || t.load + held >= CAPACITY || t.timer>2400 {
                                 continue;
                             }
                             // Most of the crew clears the storeys, one loads what fell outside.
@@ -1564,6 +1690,7 @@ impl World {
                             w.carry = if w.job > 0 { RUBBLE } else { 0 };
                             held += w.job as u32;
                             w.step = if w.carry != 0 { 2 } else { 0 };
+                            w.t=0;
                         }
                         CLIMB if w.t >= w.go => (w.step, w.t) = (BUSY, 0),
                         BUSY if w.t >= 90 => {
@@ -1578,10 +1705,22 @@ impl World {
                                 (c.x, c.z) = gate;
                             }
                             w.step = if w.carry != 0 { 2 } else { 0 };
+                            w.t=0;
+                        }
+                        2 if w.t>650 => {
+                            // If both loading approaches remain blocked, the
+                            // worker puts the material back into the site's
+                            // pending cleanup, never into a sealed truck.
+                            if let Some(waste)=self.services.waste.get_mut(&h){waste.left=(waste.left+w.job as u32).min(waste.total);}
+                            held=held.saturating_sub(w.job as u32);
+                            (w.step,w.t,w.carry,w.job)=(0,0,0,0);
                         }
                         2 => {
-                            // Over the side of the truck.
-                            if self.walk(w.who, s.at(KERB + 1.75, bay + side * 1.3)) {
+                            // Use the side first. If a loader or crowd fills
+                            // that apron, walk around the rear of the truck.
+                            let target=if w.t>160 {s.at(KERB+side*0.35,bay-(Self::half(t.duty)+0.8)*fwd)}
+                                else {s.at(KERB + 1.75, bay + side * 1.3)};
+                            if self.walk(w.who, target) {
                                 self.face(w.who, s.at(KERB, bay + side * 1.3));
                                 (w.step, w.t) = (3, 0);
                             }
@@ -1596,20 +1735,22 @@ impl World {
                 }
                 let busy = held > 0 || crew.iter().any(|w| w.step >= CLIMB);
                 let left = self.services.waste.get(&h).map_or(0, |w| w.left) + self.services.scoop.get(&h).copied().unwrap_or(0);
-                !busy && (t.load >= CAPACITY || left == 0 && (t.load > 0 || t.timer > 20))
+                !busy && (t.load >= CAPACITY || t.timer>2400 || left == 0 && (t.load > 0 || t.timer > 20))
             }
             Loader => {
-                // A small loader runs between the heap and the side of the truck.
+                // The loader works end-on at the corner of a truck, not
+                // by rotating its entire chassis through the truck's side.
+                // Keep its heading parallel to the street. It can reverse
+                // along this apron between the heap and the loading point.
                 let truck = self.services.ready.get(&h).copied();
-                let (to, face) = match t.step {
-                    0 => (s.at(7.4, -5.2), (s.d.0 * -1.0, s.d.1 * -1.0)),
-                    _ => (s.at(7.4, truck.unwrap_or(-4.0) + 1.0), (-s.n.0, -s.n.1)),
-                };
+                let face=(s.d.0*fwd,s.d.1*fwd);
+                let to=if t.step==0 {s.at(LOADER_APRON,-5.2)}
+                    else {s.at(LOADER_APRON,truck.unwrap_or(-4.0)-fwd*5.8)};
                 let off = (angle(face) - t.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-                if !Self::shift_to(t, to, 0.14) {
+                if !self.shift_to(t, to, 0.14) {
                     t.timer = 0;
                 } else if off.abs() > 0.02 {
-                    turn(&mut t.yaw, angle(face), 0.06);
+                    if self.site_turn(t,angle(face),0.06){t.wait=0;}else{t.wait=t.wait.saturating_add(1);}
                     t.timer = 0;
                 } else if truck.is_some() && t.timer > 20 {
                     if t.step == 0 {
@@ -1629,7 +1770,12 @@ impl World {
                 for w in &crew {
                     self.hide(w.who, true);
                 }
-                t.load == 0 && (self.services.waste.get(&h).is_none_or(|w| w.left == 0) || t.timer > 700) || t.timer > 2500
+                if t.wait>500 {
+                    if let Some(w)=self.services.waste.get_mut(&h){w.left=(w.left+t.load).min(w.total);}
+                    t.load=0;true
+                }else{
+                    t.load == 0 && (self.services.waste.get(&h).is_none_or(|w| w.left == 0) || t.timer > 700) || t.timer > 2500
+                }
             }
             Supply => {
                 let site = self.b(h).is_some_and(|b| b.progress < 1.0);
@@ -1674,6 +1820,12 @@ impl World {
                             if self.walk(w.who, (rear.0 + s.n.0 * side * 0.6, rear.1 + s.n.1 * side * 0.6)) && w.t > 12 {
                                 (w.step, w.t, w.carry) = (1, 0, PLANKS);
                             }
+                        }
+                        1 if w.t>500 => {
+                            // Materials are not consumed until the worker
+                            // actually arrives. Retry from the existing
+                            // street position, or end the shift if it is late.
+                            (w.step,w.t,w.carry)=(0,0,0);
                         }
                         1 if self.walk(w.who, gate) => {
                             w.bay = OUTSIDE;
@@ -1832,7 +1984,7 @@ impl World {
                 if self.b(h).is_none() || self.buildings[i].fire > 0.0 || self.unstable.contains(&(i as u32)) || !self.condemned(i) {
                     true
                 } else {
-                    turn(&mut t.yaw, angle(s.n), 0.03);
+                    self.site_turn(t,angle(s.n),0.03);
                     for (k, w) in crew.iter().enumerate() {
                         if k == 0 {
                             self.hide(w.who, true);
@@ -2207,8 +2359,12 @@ impl World {
 
     pub fn update_services(&mut self) {
         let mut fleet = std::mem::take(&mut self.services.fleet);
-        let parked = |t: &&Trip| t.duty != Loader && (matches!(t.phase, Work | Board) || t.phase == Out && t.step == 1);
-        self.services.bays = fleet.iter().filter(parked).map(|t| self.site(t.road, t.aim).at(KERB, BAYS[t.bay as usize])).collect();
+        let parked = |t: &&Trip| matches!(t.phase, Work | Board) || t.phase == Out && t.step == 1;
+        self.services.bays = fleet.iter().filter(parked).map(|t| {
+            if t.phase!=Out {(t.x,t.z)}
+            else if t.duty==Loader {self.site(t.road,t.aim).at(LOADER_APRON,-5.2)}
+            else{self.site(t.road,t.aim).at(KERB,BAYS[t.bay as usize])}
+        }).collect();
         self.services.ready = fleet.iter().filter(|t| t.duty == Haul && t.phase == Work && t.load < CAPACITY && t.timer > 5).map(|t| (t.target, BAYS[t.bay as usize])).collect();
         self.services.shifts = fleet.iter().filter(|t| t.duty == Repair && matches!(t.phase, Out | Work)).map(|t| t.target).collect();
         self.services.claims = fleet.iter().filter(|t| matches!(t.duty, Repair | Haul)).flat_map(|t| t.crew.iter().filter(|w| matches!(w.step, CLIMB | BUSY)).map(|w| (t.target, w.bay))).collect();
@@ -2369,6 +2525,52 @@ pub fn open_window(glass: u8, scar: u8) -> bool {
 mod sidewalk_tests {
     use super::*;
     #[test]
+    fn working_loader_stops_for_police_and_resumes_when_clear(){
+        let mut w=World::new(64,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let cell=w.map.idx(25,27).unwrap();w.map.road[cell]=true;
+        let (x,z)=w.map.center(cell);
+        let mut loader=Trip{id:1,duty:Loader,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,
+            aim:(x,z),way:vec![],next:0,x,z:z-5.,yaw:0.,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        let police=Trip{id:2,duty:Police,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,
+            aim:(x,z),way:vec![],next:0,x,z,yaw:std::f32::consts::FRAC_PI_2,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        w.services.cars.push(World::service_body(&police,(x,z),police.yaw));
+        let destination=(x,z+5.);
+        for _ in 0..200{
+            assert!(!w.shift_to(&mut loader,destination,0.14));
+            let a=World::service_body(&loader,(loader.x,loader.z),loader.yaw);
+            assert!(rectangle_gap(&a,&w.services.cars[0])>=-0.0001);
+        }
+        assert!(loader.wait>100);
+        assert!(loader.z<z-2.9,"loader stopped before the side of the police car");
+        w.services.cars.clear();
+        assert!((0..100).any(|_|w.shift_to(&mut loader,destination,0.14)));
+        assert!((loader.z-destination.1).abs()<0.001);
+        assert_eq!(loader.wait,0);
+    }
+
+    #[test]
+    fn parked_van_turn_does_not_sweep_into_adjacent_fire_engine(){
+        let mut w=World::new(64,7);
+        let cell=w.map.idx(25,27).unwrap();let (x,z)=w.map.center(cell);
+        let mut van=Trip{id:1,duty:Medic,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,
+            aim:(x,z),way:vec![],next:0,x,z,yaw:0.,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        let fire=Trip{id:2,duty:Fire,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,
+            aim:(x,z),way:vec![],next:0,x:x+2.7,z,yaw:0.,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        w.services.cars.push(World::service_body(&fire,(fire.x,fire.z),fire.yaw));
+        let wanted=std::f32::consts::FRAC_PI_2;
+        let mut refused=false;
+        for _ in 0..100 {
+            refused|=!w.site_turn(&mut van,wanted,0.02);
+            let a=World::service_body(&van,(van.x,van.z),van.yaw);
+            assert!(rectangle_gap(&a,&w.services.cars[0])>=-0.0001);
+        }
+        assert!(refused&&van.yaw<wanted-0.2);
+        w.services.cars.clear();
+        for _ in 0..100{assert!(w.site_turn(&mut van,wanted,0.02));}
+        assert!((van.yaw-wanted).abs()<0.001);
+    }
+    #[test]
     fn crew_still_sees_van_while_service_fleet_is_borrowed(){
         let mut w=World::new(64,7);
         w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
@@ -2434,6 +2636,119 @@ mod sidewalk_tests {
         let mut arrived=false;
         for _ in 0..160{w.services.crossings.clear();if w.steer(&mut t,1.1){arrived=true;break;}}
         assert!(arrived,"ordinary truck resumes its route on green");
+    }
+    #[test]
+    fn sidewalk_crowd_bypasses_long_parked_truck_without_crossing_bodies(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let cell=w.map.idx(25,20).unwrap();let (cx,cz)=w.map.center(cell);
+        let center=(cx,cz+4.2);let yaw=std::f32::consts::FRAC_PI_2;
+        w.services.fleet.push(Trip{id:99,duty:Fire,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,
+            aim:(cx,cz+9.),way:vec![],next:0,x:center.0,z:center.1,yaw,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0});
+        let mut ids=Vec::new();
+        for k in 0..8{
+            let i=w.spawn(1,25.,true,k+1).unwrap();
+            let p=&mut w.people[i];p.state=State::Moving;p.ride=Ride::Foot;
+            p.x=cx-7.-k as f32*0.74;p.z=cz+4.2;
+            ids.push(i);
+        }
+        let mut done=vec![false;ids.len()];let mut used=false;
+        for tick in 0..600{
+            w.tick=tick;w.index_pedestrians();
+            for (k,&i) in ids.iter().enumerate(){
+                if done[k]{continue;}
+                let p=(w.people[i].x,w.people[i].z);let target=(cx+8.+k as f32*0.8,cz+4.2);
+                let d=(p.0-target.0).hypot(p.1-target.1);if d<0.2{done[k]=true;continue;}
+                let q=w.service_walk_detour(i,target,false);used|=q.is_some();let q=q.unwrap_or(target);
+                let len=(p.0-q.0).hypot(p.1-q.1);let f=0.2f32.min(len)/len.max(0.0001);
+                let next=(p.0+(q.0-p.0)*f,p.1+(q.1-p.1)*f);
+                if let Some(q)=w.pedestrian_step(i,next,false){
+                    assert!(w.pedestrian_clear(p,q));let c=&mut w.people[i];
+                    if q!=p{c.heading=(q.0-p.0).atan2(q.1-p.1);}
+                    (c.x,c.z)=q;
+                }
+            }
+            for (a,&i) in ids.iter().enumerate(){for &j in &ids[a+1..]{
+                let p=&w.people[i];let q=&w.people[j];assert!((p.x-q.x).hypot(p.z-q.z)>=0.499);
+            }}
+            if done.iter().all(|&b|b){break;}
+        }
+        assert!(used,"no geometric bypass was selected");
+        assert!(done.iter().all(|&b|b),"crowd stalled: {:?}, positions {:?}",done,ids.iter().map(|&i|(w.people[i].x-cx,w.people[i].z-cz)).collect::<Vec<_>>());
+    }
+    #[test]
+    fn incident_parking_avoids_junctions_and_pedestrians_and_reserves_actual_loader(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.draw_road(30,18,30,22);w.roads.rebuild(&w.map);
+        let base=w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let cell=w.map.idx(30,20).unwrap();let (x,z)=w.map.center(cell);
+        let site=w.site(cell as u32,(x,z+10.));
+        let mut t=Trip{id:99,duty:Medic,phase:Out,base,target:0,crew:vec![],road:cell as u32,aim:(x,z+10.),
+            way:vec![(x-30.,z+LANE),(x-18.,z+LANE)],next:1,x:x-30.,z:z+LANE,yaw:std::f32::consts::FRAC_PI_2,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        assert!(!w.incident_bay_clear(&t,&site,site.at(KERB,0.),false),"junction is not a parking bay");
+        // One candidate contains a pedestrian; the whole vehicle footprint
+        // must be empty even if the exact centre of the bay is clear.
+        let candidate=site.at(KERB,14.);
+        assert!(w.incident_bay_clear(&t,&site,candidate,false));
+        let i=w.spawn(1,25.,true,3).unwrap();
+        (w.people[i].x,w.people[i].z)=(candidate.0+2.,candidate.1);w.people[i].state=State::Moving;w.people[i].ride=Ride::Foot;
+        w.index_pedestrians();
+        assert!(!w.incident_bay_clear(&t,&site,candidate,false),"occupied end of bay is not clear");
+        assert!(w.park(&mut t,&site));
+        let end=*t.way.last().unwrap();
+        assert_ne!(end,candidate);assert_ne!(end,site.at(KERB,0.));
+        assert_eq!(end,site.at(KERB,BAYS[t.bay as usize]));
+        let cell=w.map.idx(25,20).unwrap();let (x,z)=w.map.center(cell);let site=w.site(cell as u32,(x,z+10.));
+        t.duty=Loader;t.road=cell as u32;t.aim=(x,z+10.);t.x=x-30.;t.z=z+LANE;t.way=vec![(x-30.,z+LANE),(x-18.,z+LANE)];t.next=1;t.step=0;w.services.bays.clear();
+        let real=site.at(LOADER_APRON,-5.2);
+        // The previous implementation checked a completely different bay.
+        w.services.bays.push(real);
+        assert!(!w.park(&mut t,&site));
+        w.services.bays.clear();
+        assert!(w.park(&mut t,&site));
+        assert_eq!(w.services.bays,vec![real]);assert_eq!(*t.way.last().unwrap(),real);
+    }
+    #[test]
+    fn loader_loads_without_perpendicular_turn_through_truck_or_facade(){
+        let mut w=World::new(64,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        w.draw_road(10,20,44,20);w.roads.rebuild(&w.map);
+        let cell=w.map.idx(25,20).unwrap();let (x,z)=w.map.center(cell);
+        let site=w.site(cell as u32,(x,z+10.));
+        for fwd in [-1.0f32,1.0] {
+            let (x,z)=site.at(LOADER_APRON,-5.2);
+            let yaw=angle((site.d.0*fwd,site.d.1*fwd));
+            let mut loader=Trip{id:99,duty:Loader,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,aim:(x,z),
+                way:vec![],next:0,x,z,yaw,bay:0,load:2,timer:0,step:1,rounds:0,v:0.,wait:0};
+            // The loader approaches its stopped truck along the apron,
+            // from either direction, without sweeping into the facade.
+            let truck_bay=14.;
+            let at=site.at(KERB,truck_bay);
+            let truck=Trip{id:100,duty:Haul,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,aim:(x,z),way:vec![],next:0,
+                x:at.0,z:at.1,yaw:angle(site.d),bay:2,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+            let body=World::service_body(&truck,at,truck.yaw);
+            w.services.cars=vec![body];w.services.ready.insert(0,truck_bay);
+            w.services.scoop.clear();
+            // The old perpendicular loading pose overlaps the truck.
+            let old=World::service_body(&loader,site.at(LOADER_APRON,truck_bay+1.),angle((-site.n.0,-site.n.1)));
+            assert!(rectangle_gap(&old,&body)<0.0);
+            for _ in 0..500 {
+                loader.timer+=1;
+                w.work(&mut loader,&site);
+                let pose=World::service_body(&loader,(loader.x,loader.z),loader.yaw);
+                assert!(rectangle_gap(&pose,&body)>=-0.0001);
+                let extent=LOADER_APRON+pose.width*(pose.cos*site.n.0-pose.sin*site.n.1).abs()
+                    +pose.body_half*(pose.sin*site.n.0+pose.cos*site.n.1).abs();
+                assert!(extent<8.5,"loader clipped the building wall: {extent}");
+                if loader.load==0{break;}
+            }
+            assert_eq!(loader.load,0);
+            assert_eq!(w.services.scoop.get(&0),Some(&2));
+        }
     }
     #[test]
     fn pedestrian_walks_around_a_service_van_at_the_kerb() {

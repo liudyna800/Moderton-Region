@@ -349,31 +349,63 @@ impl World {
         }
     }
 
-    pub fn cancel_drive(&mut self, i: usize) {
+    /// A living person may only leave a private car at a verified exit.
+    /// A cancelled trip stops and retries every tick if either door is blocked.
+    /// Callers must defer their state change until this person is on foot.
+    pub fn cancel_drive(&mut self, i: usize) -> bool {
+        let h = self.ph(i);
+        let Some(id) = self.traffic.drivers.get(&h).or_else(|| self.traffic.riders.get(&h)).copied() else { return true };
+        if self.traffic.riders.contains_key(&h) && self.people[i].state != State::Transit {
+            if let Some(t) = self.traffic.vehicles[id].trip.as_mut() { t.passengers.retain(|&r| r != h); }
+            self.release_unboarded(h);
+            return true;
+        }
+        if let Some(t) = self.traffic.vehicles[id].trip.take() {
+            self.abort_trip(id, t);
+        }
+        !self.boarding_vehicle(h)
+    }
+
+    /// Death cannot wait for a vacant door. Remove the deceased from the
+    /// registry without spawning a pedestrian. A surviving rider becomes
+    /// the stopped trip's caretaker, not a new moving driver.
+    fn detach_deceased(&mut self, i: usize) {
         let h = self.ph(i);
         if let Some(id) = self.traffic.riders.remove(&h) {
             if let Some(t) = self.traffic.vehicles[id].trip.as_mut() {
                 t.passengers.retain(|&r| r != h);
             }
-            if self.people[i].state==State::Transit {
-                let car=&self.traffic.vehicles[id];
-                let point=(car.x,car.z);let heading=car.heading;
-                if !self.foot_exit_clear(i,(self.people[i].x,self.people[i].z)){
-                    let exit=self.disembark_point(i,point,heading,&[]);
-                    (self.people[i].x,self.people[i].z)=exit;
-                }
-                self.people[i].state=State::Moving;
-            }
-            self.people[i].ride = Ride::Foot;
-            if self.people[i].state==State::Moving{self.register_foot_exit(i);}
         }
         if let Some(id) = self.traffic.drivers.remove(&h) {
-            self.finish_drive(id, false);
+            let Some(mut t) = self.traffic.vehicles[id].trip.take() else { return };
+            self.leave_boarding(id, &t);
+            self.release_crossing(h);
+            self.release_lane(i);
+            self.release_parking(id);
+            if let Some(k) = t.passengers.iter().position(|&r| self.p(r).is_some_and(|p| p.state == State::Transit)) {
+                let next = t.passengers.remove(k);
+                self.traffic.riders.remove(&next);
+                self.traffic.drivers.insert(next, id);
+                t.driver = next;
+                t.stage = Stage::Abort;
+                t.speed = 0.0;
+                t.wait = 0;
+                let p = &mut self.people[slot(next)];
+                p.state = State::Moving;
+                p.ride = Ride::Car;
+                // The caretaker remains in the cab until a door is clear.
+                self.traffic.vehicles[id].trip = Some(t);
+            } else {
+                for r in t.passengers.drain(..) {
+                    self.release_unboarded(r);
+                }
+                self.finish_empty_drive(id, t, false);
+            }
         }
     }
 
     pub fn inherit_car(&mut self, i: usize) {
-        self.cancel_drive(i);
+        self.detach_deceased(i);
         let h = self.ph(i);
         self.traffic.orders.remove(&h);
         let Some(id) = self.traffic.owned.remove(&h) else {
@@ -603,11 +635,13 @@ impl World {
     fn recover_car(&mut self, id: usize, reserved: Option<Bay>) -> bool {
         let car = &self.traffic.vehicles[id];
         let from = (car.x, car.z);
+        // Never recover an empty vehicle onto a pedestrian, including a
+        // driver or passenger who just left that vehicle this same tick.
+        let available=|bay:Bay| self.traffic.bays.get(&bay).is_none_or(|&owner|owner==id)
+            && self.bay_geometry(bay).is_some_and(|(at,yaw,_)|
+                self.nearby_people(usize::MAX,at,3.5).iter().all(|p| Self::car_clearance(p.p,at,yaw)>=0.0));
         let bay = reserved
-            .filter(|&bay| {
-                self.bay_road(bay).is_some()
-                    && self.traffic.bays.get(&bay).is_none_or(|&owner| owner == id)
-            })
+            .filter(|&bay| available(bay))
             .or_else(|| {
                 self.buildings
                     .iter()
@@ -622,7 +656,7 @@ impl World {
                         let lot = self.bh(i);
                         (0..14)
                             .map(|stall| Bay { lot, stall })
-                            .find(|bay| !self.traffic.bays.contains_key(bay))
+                            .find(|&bay| available(bay))
                             .map(|bay| (distance(b.door, from), bay))
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
@@ -639,6 +673,9 @@ impl World {
         car.bay = Some(bay);
         car.shown = Default::default();
         self.traffic.bays.insert(bay, id);
+        if self.pedestrian_obstacles.tick==Some(self.tick) {
+            self.pedestrian_obstacles.insert(&self.map,point.0,point.1,5.7,id as u32);
+        }
         self.traffic.rules.towed += 1;
         true
     }
@@ -660,7 +697,7 @@ impl World {
         for id in 0..self.traffic.vehicles.len() {
             let car = &self.traffic.vehicles[id];
             if car.driving() || car.trip.is_some() && car.bay.is_none() {
-                self.finish_drive(id, false);
+                if let Some(t) = self.traffic.vehicles[id].trip.take() { self.abort_trip(id, t); }
             }
             let car = &self.traffic.vehicles[id];
             if car.trip.is_none() && car.bay.is_none() {
@@ -714,55 +751,47 @@ impl World {
         self.map.step(cell, dir).map(|next| (next, dir))
     }
 
-    fn finish_drive(&mut self, id: usize, parked: bool) {
+    /// Finish only after the living occupants have left; never choose an
+    /// exit here or move the car while somebody is still aboard.
+    fn finish_empty_drive(&mut self, id: usize, t: Trip, parked: bool) {
+        debug_assert!(t.passengers.is_empty());
         let car = &mut self.traffic.vehicles[id];
-        let Some(t) = car.trip.take() else { return };
-        if parked {
+        if parked && self.traffic.bays.get(&t.bay) == Some(&id) {
             car.bay = Some(t.bay);
-        } else {
+        }
+        if car.bay != Some(t.bay) && self.traffic.bays.get(&t.bay) == Some(&id) {
             self.traffic.bays.remove(&t.bay);
         }
-        let point = (car.x, car.z);
-        let exit_heading=car.heading;
-        let needs_recovery = !parked && t.stage != Stage::Walk && car.bay.is_none();
+        let needs_recovery = car.bay.is_none();
         self.release_parking(id);
-        if needs_recovery {
-            self.recover_car(id, Some(t.bay));
-        }
-        if parked && t.delivery {
-            self.complete_delivery(id, t.goal);
-        }
-        self.traffic.drivers.remove(&t.driver);
         self.leave_boarding(id, &t);
         self.release_crossing(t.driver);
-        let i = slot(t.driver);
-        self.release_lane(i);
-        let mut exits=Vec::new();
-        // Real passengers must not be spawned on top of their driver. Use
-        // both sides and the front/rear doors with individual body spacing.
-        let exit=if t.stage!=Stage::Walk{Some(self.disembark_point(i,point,exit_heading,&exits))}else{None};
-        let c=&mut self.people[i];
-        if let Some(exit)=exit{(c.x,c.z)=exit;exits.push(exit);}
-        c.ride = Ride::Foot;
-        c.path.clear();
-        c.leg = 0;
-        if t.delivery {
-            c.goal = 0;
+        self.traffic.drivers.remove(&t.driver);
+        if let Some(_) = self.p(t.driver) { self.release_lane(slot(t.driver)); }
+        if needs_recovery { self.recover_car(id, Some(t.bay)); }
+        if parked && t.delivery { self.complete_delivery(id, t.goal); }
+    }
+
+    fn release_unboarded(&mut self, h: Handle) {
+        self.traffic.riders.remove(&h);
+        if self.p(h).is_some_and(|p| p.state == State::Moving && p.ride == Ride::Foot) {
+            let i = slot(h);
+            self.people[i].path.clear();
+            self.people[i].leg = 0;
+            self.repath(i);
         }
+    }
+
+    fn leave_cab(&mut self, i: usize, exit: Point) {
+        let p = &mut self.people[i];
+        p.state = State::Moving;
+        p.ride = Ride::Foot;
+        (p.x,p.z) = exit;
+        p.path.clear();
+        p.leg = 0;
+        p.waited = 0;
         self.repath(i);
-        if self.people[i].state==State::Moving{self.register_foot_exit(i);}
-        for h in t.passengers {
-            self.traffic.riders.remove(&h);
-            let passenger_exit=self.p(h).filter(|p|p.state==State::Transit).map(|_|self.disembark_point(slot(h),point,exit_heading,&exits));
-            if let Some(p)=self.p_mut(h){
-                if let Some(exit)=passenger_exit{
-                    p.state=State::Moving;(p.x,p.z)=exit;exits.push(exit);
-                }
-                p.ride=Ride::Foot;p.leg=0;
-                self.repath(slot(h));
-                if self.people[slot(h)].state==State::Moving{self.register_foot_exit(slot(h));}
-            }
-        }
+        self.register_foot_exit(i);
     }
 
     /// The body of the rendered civilian car, expanded by a pedestrian's shoulder radius.
@@ -819,6 +848,87 @@ impl World {
         let depth=|q:Point|(q.0-x0).min(x1-q.0).min(q.1-z0).min(z1-q.1);
         b.floors==0 || depth(p)<0.0 || self.map.at(c.x,c.z).is_some_and(|k|self.map.building[k]==lot) && depth((c.x,c.z))>=0.0 && depth(p)<depth((c.x,c.z))-0.0001
             || allow_lot && (c.state==State::Duty || self.def(b).style==PARKING || c.goal!=0 && slot(c.goal)==lot as usize-1)
+    }
+
+    /// A stopped service vehicle may occupy the entire pavement. Local
+    /// shoulder avoidance alone cannot go around its long side: it drives
+    /// a walker back toward the blocked goal after every tiny sidestep.
+    /// Choose a visible corner of the vehicle's expanded footprint instead,
+    /// recomputing only in the immediate vicinity of a stopped vehicle.
+    pub(crate) fn service_walk_detour(&self,i:usize,target:Point,allow_lot:bool)->Option<Point>{
+        if self.service_cells.is_empty(){return None;}
+        let c=&self.people[i];let from=(c.x,c.z);
+        let cell=self.map.at(from.0,from.1)?;
+        let len=distance(from,target);if len<0.1{return None;}
+        let mut best=None::<(f32,Point)>;
+        // For regular civilians the indexed live fleet is available. During
+        // a service update the fleet is borrowed: use its updated snapshot.
+        let mut bodies=self.service_walk_snapshot(from);
+        if bodies.is_empty(){
+            bodies.extend(self.pedestrian_obstacles.iter(cell).filter(|id|id&0x8000_0000!=0).filter_map(|raw|{
+                let v=self.services.fleet.get((raw&0x7fff_ffff) as usize)?;
+                if !matches!(v.phase,crate::services::Phase::Work|crate::services::Phase::Board){return None;}
+                let (sin,cos)=v.yaw.sin_cos();
+                Some(((v.x,v.z),sin,cos,Self::half(v.duty)+0.32))
+            }));
+        }
+        for (center,sin,cos,half) in bodies {
+                if distance(from,center)>10.0{continue;}
+                let local=|p:Point|{let(x,z)=(p.0-center.0,p.1-center.1);(x*cos-z*sin,x*sin+z*cos)};
+                let global=|p:Point|(center.0+p.0*cos+p.1*sin,center.1-p.0*sin+p.1*cos);
+                // Segment vs expanded oriented rectangle (slab intersection).
+                let hits=|a:Point,b:Point|{
+                    let a=local(a);let b=local(b);
+                    let mut lo=0.0f32;let mut hi=1.0f32;
+                    for (x,d,r) in [(a.0,b.0-a.0,1.55),(a.1,b.1-a.1,half)]{
+                        if d.abs()<0.00001 {if x.abs()>=r{return false;}}
+                        else {let q=(-r-x)/d;let w=(r-x)/d;lo=lo.max(q.min(w));hi=hi.min(q.max(w));if lo>=hi{return false;}}
+                    }
+                    true
+                };
+                if !hits(from,target) || hits(target,target) || hits(from,from){continue;}
+                let corners=[global((-1.9,-half-0.35)),global((1.9,-half-0.35)),
+                    global((1.9,half+0.35)),global((-1.9,half+0.35))];
+                let sidewalk=!self.pedestrian_roadway(from)&&!self.pedestrian_roadway(target);
+                let clear=|a:Point,b:Point,stay:bool|{
+                    if hits(a,b){return false;}
+                    let d=distance(a,b);let steps=(d/0.45).ceil().max(1.) as u32;
+                    let mut prev=a;
+                    for k in 1..=steps{
+                        let f=k as f32/steps as f32;let p=(a.0+(b.0-a.0)*f,a.1+(b.1-a.1)*f);
+                        if (stay&&self.pedestrian_roadway(p))||!self.pedestrian_surface(i,p,allow_lot)
+                            ||!self.pedestrian_clear(prev,p)||!self.pedestrian_signal_open(prev,p){return false;}
+                        prev=p;
+                    }
+                    true
+                };
+                // Prefer a genuinely continuous pavement path. When a truck
+                // completely severs it, use a physically clear short detour,
+                // still respecting the signal at any marked crossing.
+                for stay in [sidewalk,false]{
+                    let mut found=false;
+                    for a in 0..4{
+                        let first=corners[a];if distance(from,first)<0.12||!clear(from,first,stay){continue;}
+                        for b in [a,(a+1)%4,(a+3)%4]{
+                            let last=corners[b];
+                            if hits(last,target)||(a!=b&&!clear(first,last,stay)){continue;}
+                            // A shortcut must also be usable just beyond the
+                            // last corner rather than aim into a nearby wall.
+                            let d=distance(last,target);
+                            let f=(2.0/d.max(0.01)).min(1.0);
+                            let ahead=(last.0+(target.0-last.0)*f,last.1+(target.1-last.1)*f);
+                            if !clear(last,ahead,stay){continue;}
+                            let score=distance(from,first)+distance(first,last)+d
+                                +if stay{0.0}else{4.0}
+                                +if c.seed&1==0{a as f32*0.02}else{(3-a) as f32*0.02};
+                            if best.is_none_or(|old|score<old.0){best=Some((score,first));}
+                            found=true;
+                        }
+                    }
+                    if found||!sidewalk{break;}
+                }
+        }
+        best.map(|(_,p)|p)
     }
 
     /// A blocked sidewalk waypoint gets a deterministic replacement on the
@@ -1056,7 +1166,7 @@ impl World {
             self.nearby_people(i,p,1.0).iter().all(|n|gap2(p,n.p)>=PERSON_GAP*PERSON_GAP)
     }
 
-    fn safe_disembark_point(&self,i:usize,point:Point,heading:f32,assigned:&[Point],wide:bool)->Option<Point>{
+    fn safe_disembark_point(&self,i:usize,point:Point,heading:f32,wide:bool)->Option<Point>{
         let (s,c)=heading.sin_cos();
         let near=self.nearby_people(i,point,6.0);
         let goal=self.b(self.people[i].goal).map_or(point,|b|b.door);
@@ -1065,10 +1175,10 @@ impl World {
             if !wide&&r>1.94{break;}
             for along in [0.85f32,-0.85,0.0,1.7,-1.7,2.55,-2.55]{for side in [1.0f32,-1.0]{
                 let p=(point.0+c*r*side+s*along,point.1-s*r*side+c*along);
-                if !self.pedestrian_surface(i,p,true)||!self.pedestrian_clear(p,p){continue;}
-                let space=near.iter().map(|n|gap2(p,n.p)).chain(assigned.iter().map(|&q|gap2(p,q))).fold(f32::MAX,f32::min);
+                if Self::car_clearance(p,point,heading)<0.0 || !self.pedestrian_surface(i,p,!wide) || !self.pedestrian_clear(p,p)
+                    || near.iter().any(|n|gap2(p,n.p)<PERSON_GAP*PERSON_GAP){continue;}
                 let score=distance(p,goal)+r*2.5+along.abs()*0.75;
-                if space>=PERSON_GAP*PERSON_GAP&&best.is_none_or(|old|score<old.0){best=Some((score,p));}
+                if best.is_none_or(|old|score<old.0){best=Some((score,p));}
             }}
             // Don't teleport farther than the first free ring of doors.
             if let Some((_,p))=best{return Some(p);}
@@ -1076,18 +1186,13 @@ impl World {
         None
     }
 
-    fn disembark_point(&self,i:usize,point:Point,heading:f32,assigned:&[Point])->Point{
-        // Only forced cancellations/legacy recovery use the expanded search.
-        self.safe_disembark_point(i,point,heading,assigned,true)
-            .unwrap_or_else(||(point.0+heading.cos()*1.4,point.1-heading.sin()*1.4))
-    }
-
-    /// Parking has finished, but people remain aboard until a real doorway
-    /// is clear. One per tick ensures new pedestrians are indexed before the
-    /// next person exits. On a full pavement the car releases the driveway,
-    /// not its passengers into the crowd.
+    /// One actual dismount per update. A blocked person remains in the
+    /// stopped cab and retries; no unchecked coordinate or forced recovery.
     fn unload_stopped(&mut self,id:usize,mut t:Trip,parked:bool)->bool{
-        if parked{self.traffic.vehicles[id].bay=Some(t.bay);}
+        // A bay may have disappeared while the car was waiting for its doors.
+        let parked = parked && self.bay_road(t.bay).is_some();
+        if parked { self.traffic.vehicles[id].bay=Some(t.bay); }
+        self.leave_boarding(id,&t);
         self.release_parking(id);
         self.release_crossing(t.driver);
         self.release_lane(slot(t.driver));
@@ -1095,14 +1200,12 @@ impl World {
         let mut removed=None;
         for (k,&h) in t.passengers.iter().enumerate(){
             if !self.p(h).is_some_and(|p|p.state==State::Transit){
+                self.release_unboarded(h);
                 removed=Some(k);break;
             }
             let i=slot(h);
-            if let Some(exit)=self.safe_disembark_point(i,point,heading,&[],!parked){
-                let p=&mut self.people[i];
-                p.state=State::Moving;p.ride=Ride::Foot;(p.x,p.z)=exit;p.path.clear();p.leg=0;p.waited=0;
-                self.repath(i);
-                self.register_foot_exit(i);
+            if let Some(exit)=self.safe_disembark_point(i,point,heading,!parked){
+                self.leave_cab(i,exit);
                 removed=Some(k);break;
             }
         }
@@ -1111,20 +1214,42 @@ impl World {
             self.traffic.vehicles[id].trip=Some(t);
             return true;
         }
-        if t.passengers.is_empty()&&self.safe_disembark_point(slot(t.driver),point,heading,&[],!parked).is_some(){
-            self.traffic.vehicles[id].trip=Some(t);
-            self.finish_drive(id,parked);
+        if t.passengers.is_empty() {
+            let i=slot(t.driver);
+            let aboard=self.people[i].ride==Ride::Car;
+            if !aboard {
+                // Cancellation during pickup: the driver never boarded.
+                self.people[i].path.clear();self.people[i].leg=0;
+                if t.delivery {self.people[i].goal=0;}
+                self.repath(i);
+            } else if let Some(exit)=self.safe_disembark_point(i,point,heading,!parked){
+                if t.delivery {self.people[i].goal=0;}
+                let waited=self.people[i].waited;
+                self.leave_cab(i,exit);
+                if parked {self.people[i].waited=waited;}
+            } else {
+                self.traffic.vehicles[id].trip=Some(t);
+                return true;
+            }
+            self.finish_empty_drive(id,t,parked);
             return false;
         }
         self.traffic.vehicles[id].trip=Some(t);true
     }
 
     fn abort_trip(&mut self,id:usize,mut t:Trip)->bool{
-        if t.stage==Stage::Walk{
-            self.traffic.vehicles[id].trip=Some(t);self.finish_drive(id,false);return false;
-        }
-        t.stage=Stage::Abort;t.speed=0.0;t.wait=0;
-        self.unload_stopped(id,t,false)
+        // If parking already completed, retain that stall on cancellation.
+        let parked=t.stage==Stage::Park&&t.next>=t.turns.len();
+        if !parked {t.stage=Stage::Abort;}
+        t.speed=0.0;t.wait=0;
+        // A person who never boarded does not occupy a seat or require an
+        // exit slot. Cancel those pickups immediately, preserving their
+        // existing street position and giving them a normal walking route.
+        t.passengers.retain(|&h| {
+            if self.p(h).is_some_and(|p|p.state==State::Transit) {true}
+            else {self.release_unboarded(h);false}
+        });
+        self.unload_stopped(id,t,parked)
     }
 
     fn walk_to_car(&mut self, i: usize, pickup: &[Point], id: usize) -> bool {
@@ -1312,6 +1437,12 @@ impl World {
         if let Some(&id) = self.traffic.riders.get(&h) {
             let car = &mut self.traffic.vehicles[id];
             let mut trip = car.trip.take().expect("registered passenger");
+            if trip.stage != Stage::Walk {
+                trip.passengers.retain(|&p| p != h);
+                self.traffic.vehicles[id].trip=Some(trip);
+                self.release_unboarded(h);
+                return false;
+            }
             let here = self.walk_to_car(i, &trip.pickup, id);
             if !here && self.people[i].waited>=200 {
                 trip.passengers.retain(|&p|p!=h);self.traffic.riders.remove(&h);self.traffic.vehicles[id].trip=Some(trip);self.people[i].waited=0;self.repath(i);return false;
@@ -1338,7 +1469,7 @@ impl World {
         if t.stage==Stage::Park&&t.next>=t.turns.len(){return self.unload_stopped(id,t,true);}
         if t.stage == Stage::Walk {
             let here = self.walk_to_car(i, &t.pickup, id);
-            if !here && self.people[i].waited>=200 {self.traffic.vehicles[id].trip=Some(t);self.people[i].waited=0;self.finish_drive(id,false);return false;}
+            if !here && self.people[i].waited>=200 {self.people[i].waited=0;return self.abort_trip(id,t);}
             if !here
                 || t.passengers
                     .iter()
@@ -1358,8 +1489,8 @@ impl World {
                 t.wait = t.wait.saturating_add(1);
                 self.traffic.vehicles[id].trip = Some(t);
                 if self.traffic.vehicles[id].trip.as_ref().unwrap().wait >= 600 {
-                    self.finish_drive(id, false);
-                    return false;
+                    let t=self.traffic.vehicles[id].trip.take().unwrap();
+                    return self.abort_trip(id,t);
                 }
                 return true;
             }
@@ -1835,6 +1966,131 @@ mod pedestrian_tests {
         assert!(w.traffic.vehicles[id].trip.is_none());
         assert_eq!(w.population,30);
     }
+    // A fully blocked roadside cancellation reproduces the old unchecked
+    // 1.4m fallback. Run a real trip state with both seats occupied.
+    fn blocked_abort_fixture(stage: Stage)->(World,usize,usize,usize,Vec<usize>) {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let work=w.place(crate::catalog::kind::OFFICE,39,21,1,1.0).unwrap();
+        let lot=w.place(PARKING,39,18,1,1.0).unwrap();
+        let a=w.spawn(1,25.,true,1).unwrap();let b=w.spawn(1,25.,true,2).unwrap();
+        let ah=w.ph(a);let bh=w.ph(b);
+        let id=w.add_vehicle(Owner::Citizen(ah),lot).unwrap();
+        let car=&w.traffic.vehicles[id];
+        let bay=car.bay.unwrap();
+        let old=(car.x,car.z);
+        let (x,z) = if stage==Stage::Walk {old} else {(300.0,246.0)};
+        let yaw=0.0;
+        if stage!=Stage::Walk {
+            w.track_vehicle(id,old,(x,z));w.traffic.vehicles[id].bay=None;
+        }
+        let car=&mut w.traffic.vehicles[id];(car.x,car.z)=(x,z);car.heading=yaw;
+        for (i,state) in [(a,State::Moving),(b,State::Transit)]{
+            let p=&mut w.people[i];p.x=x;p.z=z;p.goal=work;p.ride=Ride::Car;p.state=state;
+        }
+        if stage==Stage::Walk {
+            w.people[a].ride=Ride::Foot;(w.people[a].x,w.people[a].z)=(x+9.,z);
+        }
+        w.traffic.drivers.insert(ah,id);w.traffic.riders.insert(bh,id);
+        w.traffic.vehicles[id].trip=Some(Trip{driver:ah,from:0,goal:work,bay,passengers:vec![bh],delivery:false,
+            stage,pickup:vec![],speed:0.,wait:0,turns:vec![],next:0});
+        let mut blocks=vec![];
+        for r in [1.34f32,1.94,2.54,3.14,3.74,4.34]{for along in [0.85f32,-0.85,0.0,1.7,-1.7,2.55,-2.55]{for side in [1.0f32,-1.0]{
+            let i=w.spawn(1,55.,true,3).unwrap();
+            let p=&mut w.people[i];p.state=State::Moving;p.ride=Ride::Foot;
+            (p.x,p.z)=(x+r*side,z+along);blocks.push(i);
+        }}}
+        for i in 0..w.people.len(){w.people[i].has_car=w.traffic.owned.contains_key(&w.ph(i));}
+        w.index_pedestrians();
+        (w,id,a,b,blocks)
+    }
+    fn clear_abort_fixture(w:&mut World,blocks:&[usize]){
+        for (k,&i) in blocks.iter().enumerate(){(w.people[i].x,w.people[i].z)=(100.+k as f32,100.);}
+        w.index_pedestrians();
+    }
+
+    #[test]
+    fn forced_cancel_waits_for_clear_exit_and_preserves_seats_after_reload(){
+        let (mut w,id,a,b,blocks)=blocked_abort_fixture(Stage::Road);
+        let ah=w.ph(a);let bh=w.ph(b);
+        let car=(w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+        assert!(!w.cancel_drive(b));
+        assert!(!w.possess(ah));
+        assert_eq!(w.active_car(ah),Some(id));assert_eq!(w.active_car(bh),Some(id));
+        for _ in 0..15 {
+            assert!(w.advance_vehicle(a));
+            assert_eq!(w.people[b].state,State::Transit);
+            assert_eq!((w.people[a].x,w.people[a].z),car);
+            assert_eq!((w.traffic.vehicles[id].x,w.traffic.vehicles[id].z),car);
+            w.tick+=1;w.index_pedestrians();
+        }
+        let saved=w.save();let mut w=World::load(&saved).unwrap();
+        assert!(saved==w.save());
+        w.index_pedestrians();
+        assert!(w.advance_vehicle(a));assert_eq!(w.active_car(bh),Some(id));
+        clear_abort_fixture(&mut w,&blocks);
+        assert!(w.advance_vehicle(a));
+        assert_eq!(w.people[b].ride,Ride::Foot);
+        assert_eq!(w.active_car(bh),None);
+        let p=(w.people[b].x,w.people[b].z);
+        assert!(World::car_clearance(p,car,0.)>=0.);
+        assert!(!w.advance_vehicle(a));
+        let q=(w.people[a].x,w.people[a].z);
+        assert!(distance(p,q)>=PERSON_GAP);
+        assert!(World::car_clearance(q,car,0.)>=0.);
+        assert!(w.traffic.vehicles[id].trip.is_none());
+    }
+
+    #[test]
+    fn death_of_driver_does_not_force_surviving_passenger_into_crowd(){
+        let (mut w,id,a,b,blocks)=blocked_abort_fixture(Stage::Road);
+        let ah=w.ph(a);let bh=w.ph(b);
+        w.kill(a);
+        assert_eq!(w.people[a].state,State::Corpse);
+        assert_eq!(w.active_car(ah),None);
+        assert_eq!(w.active_car(bh),Some(id));
+        assert_eq!(w.traffic.vehicles[id].trip.as_ref().unwrap().stage as u8,Stage::Abort as u8);
+        assert!(w.advance_vehicle(b));
+        let saved=w.save();let mut w=World::load(&saved).unwrap();
+        assert_eq!(w.active_car(bh),Some(id));
+        clear_abort_fixture(&mut w,&blocks);
+        assert!(!w.advance_vehicle(b));
+        assert_eq!(w.people[b].ride,Ride::Foot);
+        assert!(w.traffic.vehicles[id].trip.is_none());
+    }
+
+    #[test]
+    fn cancelled_pickup_keeps_unboarded_driver_in_place(){
+        let (mut w,id,a,b,blocks)=blocked_abort_fixture(Stage::Walk);
+        let before=(w.people[a].x,w.people[a].z);
+        assert!(!w.cancel_drive(a));assert_eq!(w.people[b].state,State::Transit);
+        assert_eq!((w.people[a].x,w.people[a].z),before);
+        clear_abort_fixture(&mut w,&blocks);
+        assert!(w.advance_vehicle(a));assert!(!w.advance_vehicle(a));
+        assert_eq!((w.people[a].x,w.people[a].z),before);
+        assert_eq!(w.people[b].ride,Ride::Foot);
+        assert!(w.traffic.vehicles[id].trip.is_none());
+        assert!(w.traffic.vehicles[id].bay.is_some());
+    }
+
+    #[test]
+    fn recovery_does_not_move_empty_car_onto_pedestrian(){
+        let (mut w,id,a,b,blocks)=blocked_abort_fixture(Stage::Road);
+        clear_abort_fixture(&mut w,&blocks);
+        let bay=w.traffic.vehicles[id].trip.as_ref().unwrap().bay;
+        let (target,_,_)=w.bay_geometry(bay).unwrap();
+        let i=blocks[0];(w.people[i].x,w.people[i].z)=target;
+        w.index_pedestrians();
+        assert!(!w.cancel_drive(a));
+        assert_eq!(w.people[b].ride,Ride::Foot);
+        assert!(!w.advance_vehicle(a));
+        let car=&w.traffic.vehicles[id];
+        assert!(World::car_clearance(target,(car.x,car.z),car.heading)>=0.,"recovery parked on a pedestrian");
+        assert!(car.trip.is_none());assert!(car.bay!=Some(bay));
+    }
+
     #[test]
     fn standing_pickup_counts_blocked_ticks(){
         let mut w=World::new(128,7);

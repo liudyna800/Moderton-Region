@@ -1,6 +1,6 @@
 import { daylight, type Daylight } from './daylight';
 import { bake, type Baked, type Order } from './bake';
-import { sameBuildingPicture, sameMeshLayout } from './mesh-cache';
+import { sameBuildingPicture, sameBuildingTopology, sameMeshLayout } from './mesh-cache';
 import { Fleet, serviceModels } from './fleet';
 import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
@@ -728,12 +728,16 @@ export class Renderer {
     return this.worker;
   }
 
-  /** A finished picture is shown even if the building has changed since: the next one is already ordered. */
+  /** Minor visual updates can be coalesced, but stale module geometry must never be published. */
   private baked(r: Baked): void {
     const asked = this.baking.get(r.id), b = asked && this.buildings.get(asked.slot), gl = this.gl;
     this.baking.delete(r.id);
     if (asked) this.bakingSlots.delete(asked.slot);
     if (!b || !asked || b.handle !== asked.handle) return;
+    if (b !== asked && !sameBuildingTopology(b,asked)) {
+      b.asked=undefined; b.shellDue=true; b.roomsDue=b.hurt; this.waiting.add(b);
+      return;
+    }
     if (r.near && r.far) { b.mesh = { near: r.near, far: r.far,nearClip:r.nearClip,farClip:r.farClip }; this.chunkOf(b).dirty = true; }
     if (r.wreck && b.hurt) {
       if (!b.wreck) { const vbo = gl.createBuffer()!; b.wreck = { vbo, vao: this.buildingVao(vbo), count: 0 }; }

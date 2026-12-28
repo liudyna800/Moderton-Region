@@ -43,3 +43,23 @@ test('local module defects preserve unaffected tall housing floors in both LODs'
  }
  assert.equal(fixtures,144);assert.equal(checks,59904);console.log({fixtures,checks});
 });
+
+test('literal broad multi-level void has exactly matching exterior bays in both LODs',()=>{
+ let fixtures=0,checks=0,missing=0;
+ for(const [kind,floors] of [[36,12],[39,16],[40,18],[41,14]])for(let side=0;side<4;side++)for(let rot=0;rot<4;rot++){
+  const b=building(kind,floors,side,0,0);
+  for(let y=2;y<7;y++)for(let z=0;z<4;z++)for(let x=0;x<3;x++){
+   let a=x,c=z;for(let k=0;k<rot;k++)[a,c]=[3-c,a];const i=y*16+c*4+a;b.modules[i]=128;b.scars[i]=4;
+  }
+  b.integrity=b.modules.filter(v=>v&1).length/b.modules.length;
+  const o=bake({id:1,b,shell:true,rooms:true}),n=walls(o.near,b),f=walls(o.far,b);
+  assert.deepEqual(n.sideWalls,f.sideWalls);
+  assert.ok(n.maxY>=b.y+floors*3-.01&&f.maxY>=b.y+floors*3-.01);
+  for(let y=1;y<floors;y++)for(let s=0;s<4;s++)for(let j=0;j<4;j++){
+   const x=s===1?3:s===3?0:j,z=s===0?0:s===2?3:j,present=!!(b.modules[y*16+z*4+x]&1);
+   for(const w of [n,f]){assert.equal(w.sideWalls.has(s+':'+y+':'+j),present,JSON.stringify({kind,side,rot,s,y,j,present}));checks++;if(!present)missing++;}
+  }
+  fixtures++;
+ }
+ assert.equal(fixtures,64);assert.equal(checks,28672);assert.equal(missing,6400);
+});

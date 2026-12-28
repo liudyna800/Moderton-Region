@@ -14,6 +14,17 @@ export function sameBuildingPicture(a: Building, b: Building): boolean {
     bytes(a.modules,b.modules) && bytes(a.glass,b.glass) && bytes(a.scars,b.scars) && bytes(a.works,b.works);
 }
 
+/** A worker result must never reintroduce modules that disappeared after its order. */
+export function sameBuildingTopology(a:Building,b:Building):boolean {
+ return a.handle===b.handle && a.kind===b.kind && a.style===b.style &&
+  a.x===b.x && a.z===b.z && a.w===b.w && a.d===b.d && a.floors===b.floors &&
+  a.y===b.y && a.side===b.side && a.seed===b.seed &&
+  (a.progress>=1)===(b.progress>=1) &&
+  Math.ceil(a.progress*a.floors)===Math.ceil(b.progress*b.floors) &&
+  a.modules.length===b.modules.length &&
+  a.modules.every((v,k)=>(v&129)===(b.modules[k]&129));
+}
+
 export interface MeshRange { slot:number; nearCount:number; farCount:number; }
 export interface MeshEntry { slot:number; mesh:NonNullable<Building['mesh']>; }
 /** Existing packed buffers stay valid only when all vertex ranges retain their offsets. */

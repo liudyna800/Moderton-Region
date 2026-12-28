@@ -86,39 +86,65 @@ impl Grid {
 /// cause of a module's current condition.
 fn standing_visual_tiles(hp: &[u8], g: &Grid) -> Vec<bool> {
     let layer = g.nx * g.nz;
-    // This is a visual rule for the fictional module grid, not a
-    // structural model. A present tile may reach one immediately
-    // adjacent tile that appears directly over the standing level.
-    // Never extend that reach recursively across a whole storey: a
-    // distant tile needs its own connection in the visible grid.
-    // Condition bytes remain visual defects, not connectivity strength.
+    // Purely cosmetic bookkeeping for the fictional grid: a directly
+    // aligned column can show immediate neighbor tiles, but displayed
+    // neighbors never become new direct columns on later levels. Keep a
+    // single small opening distinct from broad, repeated absent regions.
+    // A broad decorative cap is displayed once, not as an upper stack.
+    #[derive(Clone, Copy)]
+    enum OpeningDisplay { None, Local, CapAvailable, CapDrawn }
     let mut held = vec![false; hp.len()];
+    let mut column = vec![true; layer];
+    let mut opening = vec![OpeningDisplay::None; layer];
     let mut direct = Vec::with_capacity(layer);
+    let neighbors = |k: usize| {
+        let x = k % g.nx;
+        let z = k / g.nx % g.nz;
+        [
+            (x > 0).then(|| k - 1),
+            (x + 1 < g.nx).then(|| k + 1),
+            (z > 0).then(|| k - g.nx),
+            (z + 1 < g.nz).then(|| k + g.nx),
+        ]
+    };
     for y in 0..g.floors {
         let start = y * layer;
         let end = start + layer;
         direct.clear();
         for k in start..end {
-            if hp[k] > 0 && (y == 0 || held[k - layer]) {
+            let connected = &mut column[k - start];
+            *connected &= hp[k] > 0;
+            if *connected {
                 held[k] = true;
                 direct.push(k);
             }
         }
-        // Expand only from the original direct connections of this
-        // level, not newly marked neighbors. Preserve small local
-        // openings without retaining a broad floating row.
+        // Classify a lone opening using only direct neighbor flags, which
+        // remain unchanged when displayed neighbors are later cleared.
+        // This keeps repeated cleanup deterministic and idempotent.
+        for k in start..end {
+            if hp[k] != 0 { continue; }
+            let status = &mut opening[k - start];
+            *status = match *status {
+                OpeningDisplay::None => {
+                    let isolated = neighbors(k).into_iter().flatten().all(|q| column[q - start]);
+                    if isolated { OpeningDisplay::Local } else { OpeningDisplay::CapAvailable }
+                }
+                OpeningDisplay::Local => OpeningDisplay::CapAvailable,
+                other => other,
+            };
+        }
         for &k in &direct {
-            let x = k % g.nx;
-            let z = k / g.nx % g.nz;
-            let neighbors = [
-                (x > 0).then(|| k - 1),
-                (x + 1 < g.nx).then(|| k + 1),
-                (z > 0).then(|| k - g.nx),
-                (z + 1 < g.nz).then(|| k + g.nx),
-            ];
-            for next in neighbors.into_iter().flatten() {
-                if hp[next] > 0 {
-                    held[next] = true;
+            for next in neighbors(k).into_iter().flatten() {
+                if hp[next] == 0 || held[next] { continue; }
+                let status = &mut opening[next - start];
+                match *status {
+                    OpeningDisplay::Local => held[next] = true,
+                    OpeningDisplay::CapAvailable => {
+                        held[next] = true;
+                        *status = OpeningDisplay::CapDrawn;
+                    }
+                    _ => {},
                 }
             }
         }

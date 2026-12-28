@@ -138,3 +138,33 @@ fn absent_group_in_legacy_saved_grid_is_requeued_without_rearming_local_defects(
     let migrated = loaded.save();
     assert_eq!(World::load(&migrated).unwrap().save(), migrated);
 }
+
+#[test]
+fn previously_accepted_growing_display_group_is_requeued_on_new_grid_rule() {
+    let (mut w, stable, pending, _) = fixture();
+    let h = w.place(POINT_TOWER, 36, 21, 0, 1.0).unwrap();
+    let g = w.b(h).unwrap().grid();
+    let layer=g.nx*g.nz;
+    let mut hp=vec![255; layer*g.floors];
+    // Directly staged legacy display state: a narrow lower group and
+    // progressively wider upper levels. Old visual adjacency accepted
+    // each wider level because neighbors were promoted on the next one.
+    for y in 0..g.floors {
+        let present = (1+y.saturating_sub(3)).min(g.nx);
+        for z in 0..g.nz {
+            for x in present..g.nx { hp[g.index(x,y,z)]=0; }
+        }
+    }
+    w.b_mut(h).unwrap().damage = Some(Box::new(Damage {
+        whole: hp.len() as u32 * 255, glass: vec![0;hp.len()], hp: hp.clone(), glaze: 0,
+    }));
+    assert!(!w.unstable.contains(&(slot(h) as u32)));
+    let loaded=World::load(&w.save()).unwrap();
+    assert!(loaded.unstable.contains(&(slot(h) as u32)),
+        "old accepted display group must be reconsidered under the new generic grid rule");
+    assert!(loaded.unstable.contains(&(slot(pending) as u32)));
+    assert!(!loaded.unstable.contains(&(slot(stable) as u32)));
+    assert_eq!(loaded.b(h).unwrap().damage.as_ref().unwrap().hp,hp);
+    let migrated=loaded.save();
+    assert_eq!(World::load(&migrated).unwrap().save(),migrated);
+}

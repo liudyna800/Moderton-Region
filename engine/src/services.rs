@@ -1187,7 +1187,12 @@ impl World {
         for t in &self.services.fleet {
             let retryable=matches!(t.duty,Medic|Morgue|Funeral)
                 || t.duty==Fire && assistance.contains(&t.target);
-            if !retryable || Self::claims_patient(t) {
+            // A municipal cleanup vehicle already on its way back or unloading
+            // is no longer performing work at its target. If the job remains
+            // outstanding, another available crew may take it; returning
+            // vehicles still count toward street capacity and gate occupancy.
+            let returned_cleanup=t.duty==Demolish && matches!(t.phase,Back|Unload);
+            if (!retryable || Self::claims_patient(t)) && !returned_cleanup {
                 *running.entry((t.duty, t.target)).or_default() += 1;
             }
             *streets.entry((t.duty, self.b(t.base).map_or(0, |b| b.city))).or_default() += 1;
@@ -3770,5 +3775,48 @@ mod staff_readiness64_tests {
             assert!(unavailable.iter().all(|&i|w.people[i].state==State::Inside&&w.people[i].place==near));
             assert_eq!(w.b(near).unwrap().occupants,2);
         }
+    }
+}
+
+#[cfg(test)]
+mod municipal_maintenance71_tests {
+    use super::*;
+    #[test]
+    fn returning_vehicle_does_not_block_civilian_municipal_cleanup_retry() {
+        let mut w=World::new(128,71);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,80,20);w.roads.rebuild(&w.map);
+        let base=w.place(BUILDERS,20,21,1,1.0).unwrap();
+        let hall=w.place(CITY_HALL,36,21,1,1.0).unwrap();
+        w.tick=w.hour_ticks()*9;
+        for k in 0..4 {
+            let i=w.spawn(1,30.,true,100+k).unwrap();
+            w.people[i].job=base;w.put_inside(i,base,Act::Work,10000);
+        }
+        // Neutral pre-declared municipal maintenance state; no incident,
+        // physics or damage-producing operation. No occupants in the hall.
+        let g=w.b(hall).unwrap().grid();let n=g.nx*g.nz*g.floors;
+        w.b_mut(hall).unwrap().damage=Some(Box::new(Damage{whole:n as u32*255,hp:vec![60;n],glass:vec![0;n],glaze:0}));
+        assert!(w.condemned(slot(hall)));assert_eq!(w.b(hall).unwrap().occupants,0);
+        w.dispatch();
+        let first=w.services.fleet.iter().position(|t|t.duty==Demolish&&t.target==hall).expect("initial cleanup vehicle");
+        let gate=w.b(base).unwrap().door;
+        // An interrupted job is already returning, with no work in progress.
+        let old_id=w.services.fleet[first].id;
+        w.services.fleet[first].phase=Back;
+        (w.services.fleet[first].x,w.services.fleet[first].z)=gate;
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),1,"returning vehicle at the gate still blocks another departure");
+        (w.services.fleet[first].x,w.services.fleet[first].z)=(gate.0+30.,gate.1);
+        w.services.fleet[first].phase=Out;
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),1,"outgoing vehicle still owns the job even if gate free");
+        w.services.fleet[first].phase=Back;
+        w.dispatch();
+        assert!(w.services.fleet.iter().any(|t|t.duty==Demolish&&t.target==hall&&t.id!=old_id&&t.phase==Out),"returning crew must not reserve an unfinished municipal job");
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),2);
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),2,"active job remains exclusive and fleet cap still applies");
     }
 }

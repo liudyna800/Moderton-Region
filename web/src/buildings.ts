@@ -353,7 +353,10 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const porch = (width: number, height: number): void => {
     if (!inside) return;
     const [px, pz] = inside.front();
-    if (!roofless(px - ex, pz - ez)) return;
+    // The entrance canopy is attached to the front facade, not simply
+    // the room's cell. Do not emit a detached decorative canopy when that
+    // authored wall face no longer exists. Keep all room geometry intact.
+    if (!roofless(px - ex, pz - ez) || inside.wallDamage(inside.entry,0,b.side)==='fall') return;
     const hx = b.side % 2 === 0 ? width / 2 : 0.08, hz = b.side % 2 === 0 ? 0.08 : width / 2;
     m.box(px - hx * (b.side % 2 === 0 ? 1.4 : 1) + (ex < 0 ? -1.1 : 0), y0 + height + 0.15, pz - hz * (b.side % 2 ? 1.4 : 1) + (ez < 0 ? -1.1 : 0),
       px + hx * (b.side % 2 === 0 ? 1.4 : 1) + (ex > 0 ? 1.1 : 0), y0 + height + 0.3, pz + hz * (b.side % 2 ? 1.4 : 1) + (ez > 0 ? 1.1 : 0), CONCRETE, Mat.Concrete, true);

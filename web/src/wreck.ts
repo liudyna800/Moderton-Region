@@ -198,15 +198,55 @@ export function carries(w: number, d: number, sides: boolean[], seed: number, x:
   ring.forEach((a, k) => { const b = ring[(k + 1) % ring.length]; if ((a.z > z) !== (b.z > z) && x < a.x + ((b.x - a.x) * (z - a.z)) / (b.z - a.z)) inside = !inside; });
   return inside;
 }
+/** Fill an irregular display polygon with the same even/odd rule as its
+ * surface query. Split at every vertex and edge crossing, pairing the
+ * boundary intersections in each band. This also handles crossed corners. */
+function concaveTriangles(ring: readonly {x:number;z:number}[]): {x:number;z:number}[][] {
+  const eps=1e-9, cuts=ring.map(p=>p.z);
+  const edges=ring.map((a,k)=>[a,ring[(k+1)%ring.length]] as const).filter(([a,b])=>Math.abs(b.z-a.z)>eps)
+    .map(([a,b])=>({lo:Math.min(a.z,b.z),hi:Math.max(a.z,b.z),slope:(b.x-a.x)/(b.z-a.z),a}));
+  const x=(e:typeof edges[number],z:number)=>e.a.x+(z-e.a.z)*e.slope;
+  for(let i=0;i<edges.length;i++)for(let j=0;j<i;j++){
+    const a=edges[i],b=edges[j],lo=Math.max(a.lo,b.lo),hi=Math.min(a.hi,b.hi);
+    if(hi-lo<=eps||Math.abs(a.slope-b.slope)<=eps)continue;
+    const z=lo+(x(b,lo)-x(a,lo))/(a.slope-b.slope);
+    if(z>lo+eps&&z<hi-eps)cuts.push(z);
+  }
+  cuts.sort((a,b)=>a-b);
+  const out:{x:number;z:number}[][]=[];
+  const add=(a:{x:number;z:number},b:{x:number;z:number},c:{x:number;z:number})=>{
+    if((b.x-a.x)*(c.z-a.z)-(b.z-a.z)*(c.x-a.x)>eps)out.push([a,b,c]);
+  };
+  for(let k=1;k<cuts.length;k++){
+    const lo=cuts[k-1],hi=cuts[k];if(hi-lo<=eps)continue;
+    const mid=(lo+hi)/2, active=edges.filter(e=>e.lo<mid&&e.hi>mid).sort((a,b)=>x(a,mid)-x(b,mid));
+    for(let j=0;j+1<active.length;j+=2){
+      const l=active[j],r=active[j+1];
+      const a={x:x(l,lo),z:lo},b={x:x(r,lo),z:lo},c={x:x(r,hi),z:hi},d={x:x(l,hi),z:hi};
+      add(a,b,c);add(a,c,d);
+    }
+  }
+  return out;
+}
+
 /** A floor whose neighbour has fallen, with bent rods and pieces hanging on the broken sides. */
 export function brokenSlab(m: MeshWriter, cx: number, y: number, cz: number, w: number, d: number, sides: boolean[], seed: number, color: number, mat: number, iron: number): void {
   const ring = ledge(w, d, sides, seed), move = m.move;
   const top = y + .02, low = y - .16;
+  const concave=ring.some((a,k)=>{const b=ring[(k+1)%ring.length];return a.x*b.z-b.x*a.z<0;});
+  const fill=concave?concaveTriangles(ring):null;
+  if(fill)for(const [a,b,c] of fill){
+    const point=(q:{x:number;z:number},h:number):P3=>[cx+q.x,h,cz+q.z];
+    m.tri(point(c,top),point(b,top),point(a,top),[0,1,0],color,mat);
+    m.tri(point(a,low),point(b,low),point(c,low),[0,-1,0],color,mat);
+  }
   ring.forEach((a, k) => {
     const b = ring[(k + 1) % ring.length], out: P3 = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]][a.s] as P3;
     const A = (q: { x: number; z: number }, h: number): P3 => [cx + q.x, h, cz + q.z];
-    m.tri(A(b, top), A(a, top), [cx, top, cz], [0, 1, 0], color, mat);
-    m.tri(A(a, low), A(b, low), [cx, low, cz], [0, -1, 0], color, mat);
+    if(!fill){
+      m.tri(A(b, top), A(a, top), [cx, top, cz], [0, 1, 0], color, mat);
+      m.tri(A(a, low), A(b, low), [cx, low, cz], [0, -1, 0], color, mat);
+    }
     m.quad(A(b, low), A(a, low), A(a, top), A(b, top), out, 0x5c6268, mat, [0, 0, 1, 1]);
     if (!sides[a.s] || rand(seed + k * 11 + 3) > .55) return;
     const l = .25 + rand(seed + k * 11 + 4) * .8, drop = rand(seed + k * 11 + 5) * .7 * l, r = .014, p = A(a, y - .07);

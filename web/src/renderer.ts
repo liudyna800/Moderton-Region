@@ -413,6 +413,7 @@ export class Renderer {
         if (extra >>> 16) b.works = new Uint8Array(d.buffer, (at + 17 + Math.ceil(total / 4) * 3) * 4, total).slice();
         const removed = (extra >>> 8) & 255;
         if(removed){
+          b.catalogueFloors=b.floors;
           b.floors=Math.max(1,b.floors-removed);
           const keep=b.w*b.d*4*b.floors;
           for(const key of ['modules','glass','scars'] as const) b[key]=b[key].subarray(0,keep);

@@ -8,6 +8,7 @@ const bytes = (a?: Uint8Array, b?: Uint8Array): boolean =>
 export function sameBuildingPicture(a: Building, b: Building): boolean {
   return a.slot === b.slot && a.handle === b.handle && a.kind === b.kind && a.style === b.style &&
     a.x === b.x && a.z === b.z && a.w === b.w && a.d === b.d && a.floors === b.floors &&
+    (a.catalogueFloors??a.floors)===(b.catalogueFloors??b.floors) &&
     a.side === b.side && a.seed === b.seed && a.y === b.y && a.progress === b.progress &&
     a.integrity === b.integrity && a.level === b.level && a.cleared === b.cleared &&
     a.tidy === b.tidy && a.parkingEntrance === b.parkingEntrance &&
@@ -18,6 +19,7 @@ export function sameBuildingPicture(a: Building, b: Building): boolean {
 export function sameBuildingTopology(a:Building,b:Building):boolean {
  return a.handle===b.handle && a.kind===b.kind && a.style===b.style &&
   a.x===b.x && a.z===b.z && a.w===b.w && a.d===b.d && a.floors===b.floors &&
+  (a.catalogueFloors??a.floors)===(b.catalogueFloors??b.floors) &&
   a.y===b.y && a.side===b.side && a.seed===b.seed &&
   (a.progress>=1)===(b.progress>=1) &&
   Math.ceil(a.progress*a.floors)===Math.ceil(b.progress*b.floors) &&

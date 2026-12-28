@@ -18,6 +18,8 @@ export interface Building {
   level?: number;
   slot: number; handle: number; kind: number; style: number;
   x: number; z: number; w: number; d: number; floors: number; side: number; seed: number;
+  /** Original catalogue storey count when the renderer shortens the display. */
+  catalogueFloors?: number;
   parkingEntrance?: number;
   y: number; progress: number; integrity: number;
   /** One byte per module: bit 0 present, bits 1-2 wear, bits 3-6 opening width (15 = fallen facade), bit 7 destroyed. */
@@ -510,21 +512,28 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   }
   // Civilian residential and office skins. The old shell is the only
   // structural wall; these mounted details leave openings and roof slabs alone.
-  // Damaged and unfinished geometry is kept on its established repair path.
-  const homeFinish=solid&&b.integrity>=.99&&b.kind===b.style&&[0,1,2,5].includes(b.kind)
-    &&b.modules.every(v=>v===1||v===0)&&b.scars.every(v=>v===0);
+  // Only completed buildings receive these decorations. An unrelated
+  // room or window state must not suppress the trim on sound exterior
+  // faces; absent modules and newly exposed inner faces never get trim.
+  const homeFinish=built&&b.kind===b.style&&[0,1,2,5].includes(b.kind);
   if(homeFinish&&inside){
     const dark=rgb([0x5d625a,0x606d76,0x5c717d,0x46616b][b.style===5?3:b.style]);
     const accent=rgb([0x9b7551,0x6a8995,0x798f97,0x6b909e][b.style===5?3:b.style]);
     const [px,pz]=inside.front();
+    const exterior=(x:number,y:number,z:number,side:number):boolean=>{
+      if(!has(x,y,z))return false;
+      const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][side];
+      const c=z*nx+x;
+      return !(at(x+dx,y,z+dz)&129)&&!inside.breached(c,y,side);
+    };
     // Offices and homes may have intentional atrium/setback voids. Follow the
     // real exposed bay edges, rather than drawing across missing modules.
-    if(b.kind===5||b.modules.includes(0)){
+    if(b.kind===5||b.modules.some(v=>!(v&129))){
       for(let y=0;y<floors;y++)for(let z=0;z<nz;z++)for(let x=0;x<nx;x++){
         if(!has(x,y,z))continue;
         for(let side=0;side<4;side++){
           const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][side];
-          if(has(x+dx,y,z+dz))continue;
+          if(!exterior(x,y,z,side))continue;
           const a=(side%2?z0+z*sz:x0+x*sx), c=a+(side%2?sz:sx);
           const edge=dx?x0+(x+(dx>0?1:0))*sx+dx*.06:z0+(z+(dz>0?1:0))*sz+dz*.06;
           const band=(u:number,v:number,l:number,h:number,col:number):void=>{
@@ -535,7 +544,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
             else m.quad([edge,l,u],[edge,l,v],[edge,h,v],[edge,h,u],[-1,0,0],col,Mat.Metal,[0,0,v-u,h-l]);
           };
           const base=y0+y*FLOOR;
-          band(a+.025,c-.025,base+2.69,base+2.84,y===floors-1?accent:dark);
+          band(a+.025,c-.025,base+2.69,base+2.84,y===(b.catalogueFloors??floors)-1?accent:dark);
           if(y===0){
             if(side===b.side&&inside.entry===z*nx+x){
               const mid=side%2?pz:px;
@@ -558,19 +567,41 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         else if(side===1)m.quad([d,lo,c],[d,lo,a],[d,hi,a],[d,hi,c],[1,0,0],col,Mat.Metal,[0,0,c-a,hi-lo]);
         else m.quad([d,lo,a],[d,lo,c],[d,hi,c],[d,hi,a],[-1,0,0],col,Mat.Metal,[0,0,c-a,hi-lo]);
       };
-      if(side===b.side){
+      const len=along?nx:nz,spacing=along?sx:sz;
+      const eligible=(k:number,y:number)=>exterior(along?k:side===1?nx-1:0,y,along?side===2?nz-1:0:k,side);
+      // Match the old continuous rectangle exactly on every complete
+      // run; split only where that original exterior face is unavailable.
+      const runs=(y:number,emit:(first:number,last:number)=>void):void=>{
+        for(let k=0;k<len;){
+          if(!eligible(k,y)){k++;continue;}
+          let e=k+1;while(e<len&&eligible(e,y))e++;
+          emit(k,e);k=e;
+        }
+      };
+      runs(0,(first,last)=>{
+        const a=start+first*spacing+.03,c=start+last*spacing-.03;
         const middle=along?px:pz;
-        panel(start+.03,middle-.8,y0+.06,y0+.33,dark);
-        panel(middle+.8,end-.03,y0+.06,y0+.33,dark);
-      }else panel(start+.03,end-.03,y0+.06,y0+.33,dark);
-      // Upper slab trims are shallow spandrels, not a second façade.
+        if(side===b.side&&middle>=a&&middle<=c){
+          panel(a,Math.min(c,middle-.8),y0+.06,y0+.33,dark);
+          panel(Math.max(a,middle+.8),c,y0+.06,y0+.33,dark);
+        }else panel(a,c,y0+.06,y0+.33,dark);
+      });
+      // Upper slab trims stay on the remaining original wall runs.
       for(let f=0;f<floors;f++) {
-        const y=y0+f*FLOOR, roof=f===floors-1;
-        panel(start+.03,end-.03,y+2.69,y+2.84,roof?accent:dark);
+        const y=y0+f*FLOOR, roof=f===(b.catalogueFloors??floors)-1;
+        runs(f,(first,last)=>panel(start+first*spacing+.03,start+last*spacing-.03,y+2.69,y+2.84,roof?accent:dark));
       }
       if(!far&&b.style===0){
-        // Corner trim on masonry, entirely inside the window bay margins.
-        for(const a of [start+.02,end-.12])panel(a,a+.1,y0+.35,top-.34,accent,.075);
+        // A decorative corner jamb follows only its remaining vertical
+        // wall run; never span an absent storey.
+        for(const [k,a] of [[0,start+.02],[len-1,end-.12]]){
+          for(let f=0;f<floors;){
+            if(!eligible(k,f)){f++;continue;}
+            let last=f+1;while(last<floors&&eligible(k,last))last++;
+            panel(a,a+.1,y0+f*FLOOR+(f===0?.35:.025),y0+last*FLOOR-(last===floors?.34:.025),accent,.075);
+            f=last;
+          }
+        }
       }
     }
     // Lobby lights and the entrance number are above head height and fixed
@@ -580,11 +611,13 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       const x=px+tx*a+ex*d,z=pz+tz*a+ez*d,X=px+tx*c+ex*e,Z=pz+tz*c+ez*e;
       m.box(Math.min(x,X),y0+lo,Math.min(z,Z),Math.max(x,X),y0+hi,Math.max(z,Z),col,mat,true);
     };
-    mounted(-.96,.96,.085,.21,2.35,2.45,dark,Mat.Metal);
-    mounted(-.45,.45,.21,.32,2.36,2.43,rgb(0xffe9c5),Mat.Glow);
-    if(!far){
-      mounted(.78,1.04,.05,.12,2.10,2.26,accent,Mat.Metal);
-      mounted(.81,1.01,.12,.15,2.14,2.22,rgb(0xf4efe1),Mat.Glow);
+    if(inside.entry>=0&&exterior(inside.entry%nx,0,Math.floor(inside.entry/nx),b.side)){
+      mounted(-.96,.96,.085,.21,2.35,2.45,dark,Mat.Metal);
+      mounted(-.45,.45,.21,.32,2.36,2.43,rgb(0xffe9c5),Mat.Glow);
+      if(!far){
+        mounted(.78,1.04,.05,.12,2.10,2.26,accent,Mat.Metal);
+        mounted(.81,1.01,.12,.15,2.14,2.22,rgb(0xf4efe1),Mat.Glow);
+      }
     }
   }
   // Entrance upgrades for ordinary civilian service buildings. No machinery,

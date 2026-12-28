@@ -36,7 +36,10 @@ export function housingFinish(kind:number):Finish|undefined{
 const HOUSING_PLAN = [[0,1,1,1],[0,1,1,2],[0,2,1,2],[1,2,2,3],[1,2,2,5],[1,2,2,9],[2,2,2,12],[1,3,3,5],[1,3,2,7],[2,2,2,16],[2,2,2,18],[2,2,2,14]];
 export function housingFinishFor(b:Building):Finish|undefined {
   const p=HOUSING_PLAN[b.kind-30];
-  return p&&b.style===p[0]&&b.w===p[1]&&b.d===p[2]&&b.floors<=p[3]&&(b.floors===p[3]||b.integrity<.99)?housingFinish(b.kind):undefined;
+  // A display-only trim of upper floors must not change the catalogue
+  // identity, and a custom lower-floor building must not acquire a new
+  // skin just because the condition statistic falls below a threshold.
+  return p&&b.style===p[0]&&b.w===p[1]&&b.d===p[2]&&b.floors<=p[3]&&(b.catalogueFloors??b.floors)===p[3]?housingFinish(b.kind):undefined;
 }
 
 interface Bounds{x0:number;z0:number;sx:number;sz:number;nx:number;nz:number;floors:number}
@@ -46,18 +49,26 @@ const DIR=[[0,-1],[1,0],[0,1],[-1,0]] as const;
  * exterior modules; no rectangles span intentional courtyard/setback holes.
  * Window openings retain the original geometry and material in both LODs.
  * Trim lies below the sill or above the head, piers lie in solid jambs.
- * For damaged construction use the normal shell only, with the same palette. */
+ * The mounting surface is checked per original exterior bay. An unrelated
+ * room's finish, missing window pane or interior disorder is not a reason
+ * to erase the still-attached trim across the entire building. */
 export function writeHousingAccents(m:MeshWriter,b:Building,i:Interior,q:Bounds,f:Finish,far:boolean):void{
-  if(b.progress<1||b.integrity<.99||b.scars.some(v=>v!==0)||b.modules.some(v=>v!==0&&v!==1))return;
+  if(b.progress<1)return;
   const {x0,z0,sx,sz,nx,nz,floors}=q;
   const layer=nx*nz,y0=b.y,[px,pz]=i.front();
-  const present=(x:number,y:number,z:number)=>x>=0&&x<nx&&z>=0&&z<nz&&y>=0&&y<floors&&!!(b.modules[y*layer+z*nx+x]&1);
+  const at=(x:number,y:number,z:number)=>x>=0&&x<nx&&z>=0&&z<nz&&y>=0&&y<floors?b.modules[y*layer+z*nx+x]:0;
+  const onOriginalFace=(x:number,y:number,z:number,side:number)=>{
+    const [dx,dz]=DIR[side];
+    return !!(at(x,y,z)&129)&&!(at(x+dx,y,z+dz)&129);
+  };
+  const mountedOnFace=(x:number,y:number,z:number,side:number)=>
+    !!(at(x,y,z)&1)&&onOriginalFace(x,y,z,side)&&i.wallDamage(z*nx+x,y,side)==='intact';
   for(let side=0;side<4;side++){
     const [dx,dz]=DIR[side], along=side%2===0;
     const length=along?nx:nz, lines=along?nz:nx, spacing=along?sx:sz;
     for(let y=0;y<floors;y++)for(let line=0;line<lines;line++){
       const x=(k:number)=>along?k:line,z=(k:number)=>along?line:k;
-      const exterior=(k:number)=>present(x(k),y,z(k))&&!present(x(k)+dx,y,z(k)+dz);
+      const exterior=(k:number)=>mountedOnFace(x(k),y,z(k),side);
       const start=along?x0:z0;
       const edge=along?z0+(line+(dz>0?1:0))*sz+dz*.085:x0+(line+(dx>0?1:0))*sx+dx*.085;
       const skin=(a:number,c:number,l:number,h:number,color:number,mat=METAL)=>{
@@ -73,7 +84,7 @@ export function writeHousingAccents(m:MeshWriter,b:Building,i:Interior,q:Bounds,
         let end=k+1;while(end<length&&exterior(end))end++;
         const a=start+k*spacing+.025,c=start+end*spacing-.025;
         // Cornice or inter-storey spandrel. The window head is below 2.46m.
-        const prominent=y===floors-1||f.mode==='brick'||f.mode==='modern'||(f.mode==='tower'&&y%3===2)||f.mode==='premium';
+        const prominent=y===(b.catalogueFloors??floors)-1||f.mode==='brick'||f.mode==='modern'||(f.mode==='tower'&&y%3===2)||f.mode==='premium';
         skin(a,c,base+2.62,base+2.62+f.band,prominent?f.accent:f.trim);
         const lower=f.mode==='panel'||f.mode==='modern'||f.mode==='premium';
         if(y>0&&lower)skin(a,c,base+.33,base+.49,y%3===0?f.accent:f.trim);
@@ -99,7 +110,8 @@ export function writeHousingAccents(m:MeshWriter,b:Building,i:Interior,q:Bounds,
             const w=spacing*(wide?(f.mode==='premium'?.13:.17):.035);
             const color=(f.mode==='row'&&(n&1)!==0)?f.trim:f.accent;
             if(!wide||n%2===0||f.mode==='row'||f.mode==='premium')skin(u+.04,u+.04+w,base+.53,base+2.48,color);
-            if(wide&&n===end-1)skin(v-.04-w,v-.04,base+.53,base+2.48,color);
+            // A newly missing bay splits the run, not the original design.
+            if(wide&&!onOriginalFace(x(n+1),y,z(n+1),side))skin(v-.04-w,v-.04,base+.53,base+2.48,color);
           }
         }
         k=end;
@@ -108,6 +120,7 @@ export function writeHousingAccents(m:MeshWriter,b:Building,i:Interior,q:Bounds,
   }
   // Door-relative, attached entry lights and cap. No ground obstruction or
   // second entrance; the existing doors, path and canopy are unchanged.
+  if(i.entry<0||!mountedOnFace(i.entry%nx,0,Math.floor(i.entry/nx),b.side))return;
   const [ex,ez]=DIR[b.side],tx=ez,tz=-ex;
   const box=(a:number,c:number,d:number,e:number,l:number,u:number,color:number,mat:number)=>{
     const x=px+tx*a+ex*d,z=pz+tz*a+ez*d,X=px+tx*c+ex*e,Z=pz+tz*c+ez*e;

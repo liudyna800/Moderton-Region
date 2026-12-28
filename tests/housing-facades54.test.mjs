@@ -75,10 +75,66 @@ test('actual added facade trim follows present exposed bays, leaves window and d
  console.log({checkedTrimTriangles:count});
 });
 function y0(b){return b.y;}
-test('damage and unfinished houses retain original structural repair path without cosmetic overlay',()=>{
- for(const def of defs){
-  const b=building(def,0);b.scars[0]=4;
-  assert.equal(accents(b,false).mesh.length,0);assert.equal(accents(b,true).mesh.length,0);
-  b.scars[0]=0;b.progress=.4;assert.equal(accents(b,false).mesh.length,0);
+
+// Sample actual baked overlay faces at the centre of each original bay.
+// Horizontal runs may split without changing the colour of intact bays.
+function bandSamples(b, bytes) {
+ const i=Interior.of(b), out=new Map(), offset=b.kind>=30?.085:.06, by=new Map();
+ for(const t of mesh(bytes)){
+  if(t.mat!==6||t.n[1])continue;
+  const dx=t.n[0]/127,dz=t.n[2]/127;if(!dx&&!dz)continue;
+  const axis=dx?0:2,y=Math.floor((Math.min(...t.xyz.map(p=>p[1]))-b.y+1e-4)/3);
+  const key=[dx,dz,Math.round(t.xyz[0][axis]*1000),y].join(',');
+  if(!by.has(key))by.set(key,[]);by.get(key).push(t);
+ }
+ for(let y=0;y<b.floors;y++)for(let c=0;c<i.layer;c++)for(let s=0;s<4;s++){
+  if(!i.planned(c,y)||i.planned(i.next(c,s),y))continue;
+  const [dx,dz]=DIR[s], [x,z]=i.centre(c), edge=dx?x+dx*(i.sx/2+offset):z+dz*(i.sz/2+offset), u=dx?z:x, axis=dx?0:2,tangent=dx?2:0, h=b.y+y*3+(b.kind>=30?2.70:2.76);
+  const colors=(by.get([dx,dz,Math.round(edge*1000),y].join(','))??[]).filter(t=>t.mat===6&&t.n[0]===dx*127&&t.n[2]===dz*127&&t.xyz.every(p=>Math.abs(p[axis]-edge)<.001)&&Math.min(...t.xyz.map(p=>p[tangent]))<u&&Math.max(...t.xyz.map(p=>p[tangent]))>u&&Math.min(...t.xyz.map(p=>p[1]))<h&&Math.max(...t.xyz.map(p=>p[1]))>h).map(t=>t.rgb);
+  out.set(`${y}:${c}:${s}`,[...new Set(colors)].sort((a,c)=>a-c));
+ }
+ return out;
+}
+test('all residential and ordinary office bands retain colours on unchanged planned wall bays, both LODs and four entrances',()=>{
+ let cases=0;
+ for(const def of [...defs,[0,0,1,1,2],[1,1,2,2,5],[2,2,2,2,12],[5,5,2,2,5]])for(let side=0;side<4;side++){
+  const b=building(def,side), i=Interior.of(b), floor=Math.min(1,b.floors-1), cell=0, k=floor*i.layer+cell;
+  const fresh=()=>building(def,side);
+  const local=fresh();local.integrity=.8;local.modules[k]=3;local.scars[k]=1;
+  const missing=fresh();missing.integrity=.8;missing.modules[k]=128;
+  const oneSide=fresh();oneSide.integrity=.8;oneSide.scars[k]=4;
+  const before=bake({id:1,b,shell:true,rooms:false});
+  const restored=bake({id:2,b:fresh(),shell:true,rooms:false});
+  const changed=[local,missing,oneSide].map(b=>bake({id:3,b,shell:true,rooms:false}));
+  for(const lod of ['near','far']){
+   const a=bandSamples(b,before[lod]);assert.ok(a.size);assert.ok([...a.values()].every(v=>v.length),'precondition '+JSON.stringify({def,side,lod}));
+   assert.deepEqual(restored[lod],before[lod]);
+   for(let j=0;j<changed.length;j++){
+    const actual=bandSamples([local,missing,oneSide][j],changed[j][lod]);
+    for(const [key,v] of a){const [y,c,s]=key.split(':').map(Number);const absent=y===floor&&c===cell&&(j===1||j===2&&s===0);assert.deepEqual(actual.get(key),absent?[]:v,JSON.stringify({def,side,lod,key,j}));}
+    cases++;
+   }
+  }
+ }
+ assert.equal(cases,384);
+});
+test('unfinished catalogue buildings still omit decorative overlays',()=>{
+ for(const def of defs){const b=building(def,0);b.progress=.4;assert.equal(accents(b,false).mesh.length,0);assert.equal(accents(b,true).mesh.length,0);}
+});
+test('catalogue accents do not decorate newly exposed internal faces',()=>{
+ for(const def of defs)for(let side=0;side<4;side++){
+  const b=building(def,side,true), i=Interior.of(b), y=Math.min(1,b.floors-1);
+  const c=Array.from({length:i.layer},(_,c)=>c).find(c=>i.present(c,y)&&c!==i.entry);
+  b.modules[y*i.layer+c]=128;b.integrity=.8;
+  for(const far of [false,true])for(const t of accents(b,far).mesh){
+   if(t.n[1]||t.mat!==6)continue;
+   const [dx,dz]=[t.n[0]/127,t.n[2]/127],minY=Math.min(...t.xyz.map(p=>p[1])),maxY=Math.max(...t.xyz.map(p=>p[1]));
+   if(minY-b.y>2.19&&maxY-b.y<2.30)continue;
+   const f=Math.floor((minY-b.y+1e-4)/3),a=t.xyz.map(p=>dx?p[2]:p[0]);
+   for(let u=Math.min(...a)+.003;u<Math.max(...a);u+=.2){
+    const x=dx?t.xyz[0][0]-dx*.14:u,z=dz?t.xyz[0][2]-dz*.14:u;
+    assert.ok(i.present(i.cellAt(x,z),f)&&!i.planned(i.cellAt(x+dx*.28,z+dz*.28),f),'new interior overlay '+JSON.stringify({def,side,far,f}));
+   }
+  }
  }
 });

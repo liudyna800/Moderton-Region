@@ -2,7 +2,7 @@ import { Camera, type CameraMode } from './camera';
 import { INSET, Interior, type Solid } from './interior';
 import { Controls } from './controls';
 import { clamp, lerp, norm, type Vec3 } from './math';
-import { CELL, FRAME_MS, HEADER, OCCUPANT_WORDS, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
+import { CELL, FRAME_MS, HEADER, LIGHT_WORDS, OCCUPANT_WORDS, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
 import { Renderer } from './renderer';
 import { Sound } from './audio';
 import { Requests } from './lifecycle';
@@ -346,6 +346,7 @@ export class ModertonEngine {
     this.send({ type: 'consumed' });
     r.apply(f);
     const at = f.length - f.words[26] * OCCUPANT_WORDS;
+    r.syncLights(f.words.subarray(at-f.words[29]*LIGHT_WORDS,at));
     r.syncOccupants(f.words[25]-1,f.words.subarray(at,f.length),f.words[0]);
     for (const e of r.readEvents(f)) { r.effect(e); this.sound.event(e, this.camera); this.onEvent(e); }
     const s = this.status, u = f.words, v = new Float32Array(u.buffer, 0, HEADER);

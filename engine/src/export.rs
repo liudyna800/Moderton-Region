@@ -136,25 +136,47 @@ impl World {
         let mut places=std::collections::BTreeSet::new();
         if place!=0 {places.insert(place);}
         if v.near>0.0 {
+            // Real stationary occupants must also be present behind nearby windows, even
+            // when the camera is outside and nobody happens to be entering at this moment.
+            for (i,b) in self.buildings.iter().enumerate().filter(|(_,b)| b.alive && b.floors>0 && b.occupants>0) {
+                let dx=(b.x as f32*CELL-v.x).max(v.x-(b.x as f32+b.w as f32)*CELL).max(0.0);
+                let dz=(b.z as f32*CELL-v.z).max(v.z-(b.z as f32+b.d as f32)*CELL).max(0.0);
+                if dx*dx+dz*dz<18.0*18.0 {places.insert(handle(i,b.gen));}
+            }
             for (&h,_) in &self.indoor_journeys {
                 if let Some(c)=self.p(h).filter(|c|c.state==State::Inside && (c.x-v.x).hypot(c.z-v.z)<=v.near+36.0) {if self.b(c.place).is_some_and(|b|b.floors>0) {places.insert(c.place);}}
             }
         }
-        let people: Vec<_>=if places.is_empty() {Vec::new()} else {self.people.iter().enumerate().filter(|(_,c)|c.alive && c.state==State::Inside && places.contains(&c.place)).map(|(i,_)|i).collect()};
-        let guests=people.len();
-        for i in people {
+        // Compact, camera-independent light roster (three words per awake person).
+        // No bodies, routes or furniture are streamed for distant interiors.
+        let indoor: Vec<_> = self.people.iter().enumerate().filter_map(|(i,c)|{
+            if !c.alive || c.state!=State::Inside {return None;}
+            let shown=places.contains(&c.place);
+            let lit=(c.act!=Act::Sleep || self.indoor_journeys.contains_key(&handle(i,c.gen)))
+                && self.b(c.place).is_some_and(|b|b.floors>0 && b.powered);
+            (shown||lit).then_some((i,shown,lit))
+        }).collect();
+        let light_start=out.len();
+        let mut guests=Vec::new();
+        for (i,shown,lit) in indoor {
             let c=&self.people[i]; let h=self.ph(i); let place=c.place; let act=c.act;
             let own=if c.home==place {Some(i)} else {self.hosts.get(&h).filter(|_|act==Act::Visit).map(|&h|slot(h))};
             let flat=own.map_or(0,|k|self.flat(k) as u32%4095+1);
             let journey=self.indoor_journeys.get(&h).copied();
             let floor=journey.map_or_else(||self.indoor_floor(i,place),|j|j.floor);
-            let c=&self.people[i];
-            let info=(c.seed&0xfff)<<12 | ((self.age(c)<14.0) as u32)<<30 | flat | (!c.male as u32)<<31;
             let (phase,start,end,from)=journey.map_or((0,0,0,1.0),|j|(j.phase as u32,j.start,j.end,j.from));
-            out.extend([h,act as u32,info,slot(place) as u32+1,phase,start,end,bits(from),floor as u32]);
+            if lit {out.extend([slot(place) as u32,h,flat | (floor as u32)<<12 | (act as u32)<<20 | phase<<26]);}
+            if shown {
+                let c=&self.people[i];
+                let info=(c.seed&0xfff)<<12 | ((self.age(c)<14.0) as u32)<<30 | flat | (!c.male as u32)<<31;
+                guests.extend([h,act as u32,info,slot(place) as u32+1,phase,start,end,bits(from),floor as u32]);
+            }
         }
+        out[29]=((out.len()-light_start)/3) as u32;
+        let count=guests.len()/OCCUPANT_WORDS;
+        out.extend(guests);
         out[25] = looked;
-        out[26] = guests as u32;
+        out[26] = count as u32;
         out[0] = tick;
         out[1] = self.day() as u32;
         out[2] = bits(self.hour());
@@ -187,21 +209,13 @@ impl World {
         }
     }
 
-    /// One byte per building slot: power, fire and how many people are in.
+    /// One byte per building slot: power, fire, wiring fault and locked doors.
+    /// The room roster replaces the old approximate "busy building" nibble.
     pub fn building_flags(&self, out: &mut Vec<u8>) {
         out.clear();
-        // Those who sleep have switched the light off.
-        let mut awake = vec![0u32; self.buildings.len()];
-        for c in self.people.iter().filter(|c| c.alive && c.state == State::Inside && c.act != Act::Sleep) {
-            if let Some(n) = awake.get_mut(slot(c.place)) {
-                *n += 1;
-            }
-        }
-        out.extend(self.buildings.iter().zip(awake).map(|(b, awake)| {
-            let full = self.def(b).housing.max(self.def(b).jobs).max(1) as u32;
-            let people = (awake * 15).div_ceil(full).min(15) as u8;
-            (b.powered as u8) | ((b.fire > 0.0) as u8) << 1 | ((b.fault > self.tick) as u8) << 2 | (self.locked(b) as u8) << 3 | people << 4
-        }));
+        out.extend(self.buildings.iter().map(|b|
+            (b.powered as u8) | ((b.fire > 0.0) as u8) << 1 | ((b.fault > self.tick) as u8) << 2 | (self.locked(b) as u8) << 3
+        ));
     }
 
     /// Changed terrain chunks: id, CHUNK^2 packed cells, (CHUNK+1)^2 heights each.

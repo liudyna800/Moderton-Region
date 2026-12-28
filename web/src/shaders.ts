@@ -181,7 +181,7 @@ uniform mat4 u_vp;out vec3 v_p;out vec3 v_n;out vec3 v_c;out vec2 v_uv;flat out 
 void main(){v_p=a_p;v_n=a_n.xyz;v_c=a_c.rgb;v_uv=a_uv;int tag=int(a_c.a*255.+.5);v_mat=tag&31;v_turn=(tag>>5)|int(a_slot>>31)<<3;v_dmg=int(a_n.w*127.+.5);v_slot=a_slot&65535u;v_info=(a_slot>>16)&32767u;gl_Position=u_vp*vec4(a_p,1.);}`;
 export const BUILDING_FS = `
 in vec3 v_p;in vec3 v_n;in vec3 v_c;in vec2 v_uv;flat in int v_mat;flat in int v_dmg;flat in uint v_slot;flat in uint v_info;flat in int v_turn;out vec4 o;
-uniform highp usampler2D u_flags;uniform ivec4 u_open,u_from;uniform highp uint u_lit[24];uniform vec4 u_plan[4],u_base[4];
+uniform highp usampler2D u_flags;uniform ivec4 u_open,u_from;uniform highp usampler2D u_roomMeta,u_roomBits;
 ${NOISE}${LIGHT}
 float crack(vec2 f,vec2 lo,vec2 hi,vec2 id,float seed){vec2 s=(f-(lo+hi)*.5)/(hi-lo)*2.-(vec2(h21(id+seed),h21(id+seed+4.))-.5);float a=atan(s.y,s.x)*1.6+ns(s*3.+seed*40.)*.7,l=length(s);
  float ray=abs(fract(a+seed)-.5)*l,ring=abs(fract(l*2.4+floor(a+seed)*.37)-.5),w=max(fwidth(l)*1.2,.02);
@@ -200,6 +200,18 @@ float shardEdge(vec2 f,vec2 lo,vec2 hi,float seed){
  float triangle=min(fract(t)/peak,(1.-fract(t))/(1.-peak));
  float reach=.008+triangle*.18*pow(h21(key+3.),1.6);
  return min(edge.x,edge.y)-reach;
+}
+// A single occupancy bitset serves actual geometry and both facade LODs.
+bool roomLamp(vec2 at,float height){
+ uvec4 m=texelFetch(u_roomMeta,ivec2(int(v_slot&1023u),int(v_slot>>10)),0);
+ if(m.w==0u)return false;
+ int nx=int(m.z&255u),nz=int((m.z>>8)&255u),floors=int(m.z>>16);
+ vec2 dims=vec2(float(nx),float(nz)),origin=vec2(float(m.x&65535u),float(m.x>>16))*12.+2.5;
+ vec2 g=floor((at-origin)*dims/(dims*6.-5.));
+ int y=int(floor((height-uintBitsToFloat(m.y)+.005)/3.));
+ if(any(lessThan(g,vec2(0)))||any(greaterThanEqual(g,dims))||y<0||y>=floors)return false;
+ uint c=uint(y*nx*nz+int(g.y)*nx+int(g.x)),a=m.w+(c>>5);
+ return ((texelFetch(u_roomBits,ivec2(int(a&1023u),int(a>>10)),0).r>>(c&31u))&1u)!=0u;
 }
 const vec3 PAINT[8]=vec3[8](vec3(.847,.796,.69),vec3(.765,.804,.749),vec3(.812,.827,.847),vec3(.863,.776,.714),vec3(.788,.761,.812),vec3(.878,.863,.812),vec3(.604,.596,.565),vec3(.91,.902,.878));
 const vec3 CLOTH[7]=vec3[7](vec3(0),vec3(.49,.294,.263),vec3(.247,.373,.451),vec3(.369,.42,.306),vec3(.541,.451,.314),vec3(.357,.29,.42),vec3(.604,.58,.533));
@@ -228,7 +240,7 @@ void main(){
  // From the rooms the outer shell is only in the way.
  if(opened&&(v_mat<12||v_mat==19)&&!gl_FrontFacing)discard;
  uint fl=texelFetch(u_flags,ivec2(int(v_slot&1023u),int(v_slot>>10)),0).r;
- bool power=(fl&1u)!=0u;float busy=float(fl>>4)/15.;
+ bool power=(fl&1u)!=0u;
  vec3 n=normalize(v_n);vec3 alb=pow(v_c,vec3(2.2));float ao=1.,rough=1.;vec3 glow=vec3(0);
  float dist=length(v_p-u_eye);
  vec2 q=abs(n.y)>.5?v_p.xz:vec2(abs(n.x)>.5?v_p.z:v_p.x,v_p.y);
@@ -241,7 +253,7 @@ void main(){
   if(pane==1){if(crack(f,lo,hi,id,seed)<.4)discard;}
   else if(pane==2){float edge=shardEdge(f,lo,hi,seed);if(edge>0.)discard;
    c*=mix(vec3(.35,.53,.65),vec3(.86,.95,1.),smoothstep(-.009,0.,edge));}
-  else c=cover(f,lo,hi,seed)*(u_skyCol*.4+(power&&(v_dmg&64)==0?vec3(.5,.43,.32):vec3(.02)));
+  else c=cover(f,lo,hi,seed)*(u_skyCol*.4+(power&&(v_dmg&64)==0&&roomLamp(v_p.xz-n.xz*.08,v_p.y)?vec3(.5,.43,.32):vec3(.02)));
   o=vec4(finish(c,v_p),1.);return;}
  if(v_mat>=12&&v_mat<19){
   if(v_mat==13){float row=floor(v_p.x/.16);alb*=(.78+.3*h21(vec2(row,floor(v_p.z/1.3+h21(vec2(row))*3.))))*(.88+.2*ns(vec2(v_p.x*14.,v_p.z*1.6)))*smoothstep(0.,.06,min(fract(v_p.x/.16),1.-fract(v_p.x/.16))+.03);}
@@ -251,12 +263,8 @@ void main(){
   vec3 l=mix(u_groundCol,u_skyCol,.55)*(.42+.12*n.x+.08*n.z);
   float day=1.-u_night;
   if((v_dmg&8)!=0)l+=(u_skyCol*.55+u_sunCol*.16)*(.7+.3*n.y);
-  // A lamp burns where people are; where nobody has looked it follows how busy the house is.
-  vec2 at=v_p.xz+v_uv;bool on=power&&busy>0.;int known=-1;
-  for(int k=0;k<4;k++)if(u_open[k]==int(v_slot)&&u_base[k].z>.5)known=k;
-  if(known>=0){vec2 g=floor((at-u_plan[known].xy)*u_plan[known].zw);int c=int(g.y)*int(u_base[known].y)+int(g.x),y=int(floor((v_p.y-u_base[known].x+.05)/3.))-u_from[known];
-   on=power&&y>=0&&y<3&&c>=0&&c<64&&(u_lit[known*6+y*2+(c>>5)]>>uint(c&31)&1u)!=0u;}
-  else if(on)on=h21(floor(at*.7)+floor((v_p.y+.05)/3.)*17.+float(v_slot))<busy*.8+.15;
+  // Interior surfaces and distant windows consult exactly the same room state.
+  bool on=power&&roomLamp(v_p.xz+v_uv,v_p.y);
   if(on&&(v_dmg&72)!=8)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);
   for(int k=0;k<6;k++){vec3 w=u_flash[k].xyz-v_p;float r=u_flash[k].w;if(r>0.)l+=vec3(1.,.55,.22)*r*r*.5/(dot(w,w)+r*2.);}
   vec3 c=alb*l;if(on&&v_mat==16)c=alb*(.75+.25*step(.3,fract(v_p.y*9.)));if(on&&v_mat==17)c=alb*1.7;
@@ -296,7 +304,7 @@ void main(){
   if(win>.5&&recess>0.&&v_mat!=7){vec2 g=f+ray.xy/ray.z*.13/size*recess;reveal=any(lessThan(g,lo))||any(greaterThan(g,hi));if(!reveal)f=g;}
   // Room behind the glass, traced as a box and painted like the real one.
   uint floor_=v_info&3u;vec3 paint=v_info>0u?pow(PAINT[int((v_info>>2)&7u)],vec3(2.2)):vec3(.5,.47,.42);
-  bool lamps=live&&busy>0.&&fract(seed*7.3)<busy*.8+.1,warm=lamps&&u_night>.05;
+  bool lamps=live&&roomLamp(v_p.xz-n.xz*.08,v_p.y);
   vec3 room=paint*.5,beyond=vec3(0);float through=0.;
   if(roomDetail>0.){
    vec2 p0=f*size;float tb=wide/ray.z,tu=(ray.x>0.?wide-p0.x:p0.x)/max(abs(ray.x),1e-4),tv=(ray.y>0.?2.88-p0.y:p0.y)/max(abs(ray.y),1e-4);
@@ -330,8 +338,8 @@ void main(){
    float curtains=tileBox(f,lo,vec2(lo.x+.24/wide,hi.y),footprint)+tileBox(f,vec2(hi.x-.24/wide,lo.y),hi,footprint);
    float drape=clamp(curtains/max(win,.001),0.,1.);
    through*=1.-drape;room=mix(room,pow(CLOTH[min(cloth,6)],vec3(2.2))*mix(.99,.7+.45*abs(sin(f.x*wide*45.)),1.-smoothstep(.01,.07,pixel)),drape);}
-  bool on=warm;vec3 lamp=mix(vec3(1.,.72,.4),vec3(1.,.86,.66),seed);
-  glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(lamps&&u_night<.05?vec3(.32,.27,.2):vec3(0)))+(on?room*lamp*u_night*1.15:vec3(0));
+  vec3 lamp=mix(vec3(1.,.72,.4),vec3(1.,.86,.66),seed);
+  glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(lamps?lamp*mix(.32,.72,u_night):vec3(0)));
   glass=mix(glass,beyond,through);
   float fr=.04+.96*pow(1.-max(-dot(v,n),0.),5.);
   vec3 r=reflect(v,n);

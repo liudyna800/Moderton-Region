@@ -1,0 +1,72 @@
+import type { Building } from './buildings';
+import { Interior } from './interior';
+import { LIGHT_WORDS } from './protocol';
+
+const WIDTH=1024, SLOTS=65536, MAX_WORDS=WIDTH*WIDTH;
+const floatBits=new Float32Array(1), uintBits=new Uint32Array(floatBits.buffer);
+const bits=(n:number):number=>{floatBits[0]=n;return uintBits[0];};
+interface Entry { b:Building; roster:number[]; words:Uint32Array }
+const same=(a:ArrayLike<number>,b:ArrayLike<number>):boolean=>{if(a.length!==b.length)return false;for(let k=0;k<a.length;k++)if(a[k]!==b[k])return false;return true;};
+
+/** One authoritative room-light atlas for every representation of a building.
+ * Each bit represents a real module, not a random window. No camera input. */
+export class RoomLights {
+  private entries=new Map<number,Entry>();
+  private metadata=new Uint32Array(SLOTS*4);
+  private data=new Uint32Array(0);
+  private metaRows=0;
+  update(roster:Uint32Array,buildings:ReadonlyMap<number,Building>, flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
+    const groups=new Map<number,number[]>();
+    for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){
+      const slot=roster[k];
+      if(slot>=SLOTS||!(flags[slot]&1)||!buildings.has(slot))continue;
+      let g=groups.get(slot);if(!g)groups.set(slot,g=[]);
+      g.push(roster[k+1],roster[k+2]);
+    }
+    let changed=groups.size!==this.entries.size;
+    const next=new Map<number,Entry>();
+    for(const [slot,people] of groups){
+      const b=buildings.get(slot)!;
+      const old=this.entries.get(slot);
+      if(old?.b===b&&same(people,old.roster)){next.set(slot,old);continue;}
+      changed=true;
+      const i=Interior.of(b);if(!i)continue;
+      const words=new Uint32Array(Math.ceil(i.layer*b.floors/32));
+      const damaged=b.hurt??b.scars.some(v=>v>1);
+      const on=(c:number,y:number):void=>{
+        if(!i.present(c,y)||(damaged&&i.unlit(c,y)))return;
+        const at=y*i.layer+c;words[at>>>5]|=1<<(at&31);
+      };
+      const floors=new Set<number>();
+      for(let k=0;k<people.length;k+=2){
+        const id=people[k],packed=people[k+1],flat=packed&4095,floor=(packed>>>12)&255,act=(packed>>>20)&63,phase=packed>>>26;
+        const room=i.activityRoom(id,act,flat,floor);
+        if(!room)continue;
+        if(act!==1)for(const c of room.cells)on(c,room.floor);
+        if(act!==1||phase)floors.add(room.floor);
+        // People entering/leaving can use the entire staircase to their floor.
+        if(phase)for(let y=0;y<=room.floor;y++)floors.add(y);
+      }
+      for(const y of floors)for(const c of i.circulation(y))on(c,y);
+      next.set(slot,{b,roster:people,words});
+    }
+    if(!changed)return null;
+    this.entries=next;
+    // Pack entries in slot order; offset zero is reserved for unknown/dark buildings.
+    const sorted=[...next].sort((a,b)=>a[0]-b[0]);
+    const total=1+sorted.reduce((n,[,v])=>n+v.words.length,0);
+    const data=new Uint32Array(Math.min(MAX_WORDS,Math.ceil(total/WIDTH)*WIDTH));
+    const meta=new Uint32Array(SLOTS*4);
+    let at=1,rows=0;
+    for(const [slot,{b,words}] of sorted){
+      if(at+words.length>data.length)break;
+      meta.set([(b.x&65535)|((b.z&65535)<<16),bits(b.y),b.w*2|((b.d*2)<<8)|(b.floors<<16),at],slot*4);
+      data.set(words,at);at+=words.length;rows=Math.max(rows,(slot>>>10)+1);
+    }
+    // Clear previous rows too, including buildings that have become empty.
+    const uploadRows=Math.max(rows,this.metaRows);
+    const identical=same(meta.subarray(0,uploadRows*WIDTH*4),this.metadata.subarray(0,uploadRows*WIDTH*4))&&same(data,this.data);
+    this.metadata=meta;this.data=data;this.metaRows=rows;
+    return identical?null:{meta:meta.subarray(0,uploadRows*WIDTH*4),words:data,metaRows:uploadRows};
+  }
+}

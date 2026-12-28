@@ -896,6 +896,40 @@ export class Interior {
     const f = this.outline(y), id = f.room[c];
     return id < 0 ? null : { id, ...f.rooms[id] };
   }
+  private readonly destinations = new Map<string, { floor: number; rooms: Room[] }[]>();
+  /** The destination room is a property of the resident's activity, not the camera.
+   * Only outlines are used, so the distant view never creates furniture or bodies. */
+  activityRoom(id: number, act: number, flat: number, floor: number): {floor:number; cells:number[]} | null {
+    const key = flat+":"+floor+":"+act;
+    let candidates = this.destinations.get(key);
+    if (!candidates) {
+      const flats=this.flats(), own=flat&&flats.length?flats[(flat-1)%flats.length]:null;
+      const top=this.stairs>=0?this.top:0;
+      const levels=own?[own[0]]:this.b.style===0&&flat?Array.from({length:top+1},(_,y)=>y):[clamp(floor,0,top)];
+      const wanted:Partial<Record<number,RoomKind[]>>={
+        0:['living','bedroom','hall','kitchen'],1:['bedroom','bunks','ward'],2:['office','boss','control','machines','shop','kitchen','garage','class','barn','reception','storage'],3:['kitchen','dining','canteen','living'],4:['shop','dining','storage'],5:['dining','living','canteen','meeting','shop'],6:['class','office'],7:['ward','bedroom','surgery'],8:['hall','corridor','reception','storage'],9:['office','machines','garage','storage'],10:['hall','storage'],11:['living','dining','bedroom','hall'],
+        12:['kitchen'],13:['bath','kitchen'],14:['bath'],15:['living','kitchen','bedroom','bath','hall'],16:['kitchen','bath'],17:['living','bedroom','office','class'],18:['living','bedroom','hall'],19:['bath','kitchen'],20:['living','hall','corridor'],21:['hall','corridor'],22:['hall','corridor']
+      };
+      let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
+      if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>r.cells.some(c=>this.present(c,y)))}));
+      const preferences=wanted[act]??[];
+      // Use all rooms of the first available kind, not a different random room per window.
+      candidates=all;
+      for(const kind of preferences){const match=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind===kind)}));if(match.some(a=>a.rooms.length)){candidates=match;break;}}
+      this.destinations.set(key,candidates);
+    }
+    const count=candidates.reduce((n,a)=>n+a.rooms.length,0);
+    if(!count)return null;
+    let n=hash(id)%count;
+    for(const a of candidates){if(n<a.rooms.length)return {floor:a.floor,cells:a.rooms[n].cells};n-=a.rooms.length;}
+    return null;
+  }
+  private readonly circulationCache=new Map<number,number[]>();
+  /** Public circulation lights on a floor used by awake people. */
+  circulation(y:number):number[] {
+    if(y<0||y>=this.b.floors)return [];
+    let cells=this.circulationCache.get(y);if(!cells){cells=this.outline(y).rooms.filter(r=>['corridor','stairs','hall','reception'].includes(r.kind)).flatMap(r=>r.cells);this.circulationCache.set(y,cells);}return cells;
+  }
   /** Walls all round, no broken window, rubbish cleared away: people can work here. */
   private fits = new Map<number, boolean[]>();
   fit(c: number, y: number): boolean {

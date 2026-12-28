@@ -654,11 +654,17 @@ fn indoor_snapshot_has_every_resident_even_above_old_380_limit() {
     let p=w.ph(0); let (x,z)=w.buildings[i].door;
     let mut out=vec![];let view=View{x,z,dx:0.0,dz:0.0,near:100.0,far:300.0,follow:p,limit:10000};
     w.snapshot(&view,&mut out);
-    assert_eq!(out[26],w.buildings[i].occupants as u32);
     assert!(out[26]>=420);
     let at=out.len()-out[26] as usize*moderton_engine::export::OCCUPANT_WORDS;
-    let ids:std::collections::BTreeSet<_>=out[at..].chunks_exact(moderton_engine::export::OCCUPANT_WORDS).map(|r|r[0]).collect();
+    let rows=out[at..].chunks_exact(moderton_engine::export::OCCUPANT_WORDS);
+    let ids:std::collections::BTreeSet<_>=rows.clone().map(|r|r[0]).collect();
     assert_eq!(ids.len(),out[26] as usize);
+    // Nearby stationary occupants are now included too. Every streamed
+    // building must contain its entire actual roster, including the focus.
+    let mut counts=std::collections::BTreeMap::new();
+    for row in rows {*counts.entry(row[3] as usize-1).or_insert(0usize)+=1;}
+    assert_eq!(counts[&i],w.buildings[i].occupants as usize);
+    for (j,n) in counts {assert_eq!(n,w.buildings[j].occupants as usize);}
 }
 
 #[test]

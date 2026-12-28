@@ -5,6 +5,7 @@ export const CHUNK = 32;
 export const HEADER = 32;
 export const AGENT_WORDS = 6;
 export const OCCUPANT_WORDS = 9;
+export const LIGHT_WORDS = 3;
 export const PROJECTILE_WORDS = 8;
 export const DEBRIS_WORDS = 12;
 export const EVENT_WORDS = 7;

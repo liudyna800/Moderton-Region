@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { rolldown } from 'rolldown';
+const base=new URL('../web/src/',import.meta.url);
+const bundle=await rolldown({input:{entry:'virtual:room-lights'},plugins:[{name:'test-entry',resolveId(id){if(id==='virtual:room-lights')return id;},load(id){if(id==='virtual:room-lights')return ['room-lights','interior','occupants'].map(p=>'export * from '+JSON.stringify(new URL(p+'.ts',base).pathname)).join(';');}}]});
+const {output}=await bundle.generate({format:'esm'});
+const {RoomLights,Interior,Occupants}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
+const make=(slot,style=1,floors=8,w=2,d=2)=>{const n=w*d*4*floors;return {slot,handle:slot+1,kind:style,style,x:6,z:9,w,d,floors,side:1,seed:43,y:2.43,progress:1,integrity:1,modules:new Uint8Array(n).fill(1),glass:new Uint8Array(n),scars:new Uint8Array(n)};};
+const packet=(slot,id,flat,floor,act,phase=0)=>[slot,id,flat|floor<<12|act<<20|phase<<26];
+const at=(upload,b,c,y)=>{const m=upload.meta.subarray(b.slot*4,b.slot*4+4),index=y*b.w*b.d*4+c;return !!m[3]&&!!(upload.words[m[3]+(index>>>5)]&(1<<(index&31)));};
+
+test('each facade module uses the same room mask as its interior, even beyond 64 cells and 3 floors',()=>{
+ const b=make(1025,1,12,5,4),i=Interior.of(b),flags=new Uint8Array(b.slot+1);flags[b.slot]=1;
+ const flat=i.flats().findIndex(([y])=>y===7)+1;assert.ok(flat>0);
+ const id=616,act=12,room=i.activityRoom(id,act,flat,7);assert.equal(room.floor,7);
+ const atlas=new RoomLights(),roster=Uint32Array.from(packet(b.slot,id,flat,7,act)),world=new Map([[b.slot,b]]);
+ const upload=atlas.update(roster,world,flags);assert.ok(upload);assert.ok(room.cells.some(c=>c>=0));
+ const expected=new Set([...room.cells,...i.circulation(7)]);
+ for(let y=0;y<b.floors;y++)for(let c=0;c<i.layer;c++)assert.equal(at(upload,b,c,y),y===7&&expected.has(c)&&i.present(c,y)&&!i.unlit(c,y));
+ // Actual renderer selects a spot in the same assigned room.
+ const people=new Occupants();
+ people.sync(b,Uint32Array.from([id,act,flat,b.slot+1,0,0,0,0,7]),10);
+ const p=people.people.get(id);assert.equal(p.spot.floor,room.floor);assert.ok(room.cells.includes(p.spot.cell));
+ assert.equal(atlas.update(roster,world,flags),null,'unchanged state is not uploaded again');
+ flags[b.slot]=0;
+ const blackout=atlas.update(roster,world,flags);assert.ok(blackout);assert.equal(blackout.meta[b.slot*4+3],0);
+ flags[b.slot]=1;assert.ok(atlas.update(roster,world,flags));
+ const empty=atlas.update(new Uint32Array(),world,flags);assert.equal(empty.meta[b.slot*4+3],0);
+});
+
+test('sleeping residents do not illuminate bedrooms; entering sleepers only illuminate circulation',()=>{
+ const b=make(9,0,2,1,1),i=Interior.of(b),flags=new Uint8Array(10);flags[9]=1;
+ const a=new RoomLights(),world=new Map([[9,b]]);
+ const s=a.update(Uint32Array.from(packet(9,94,1,1,1)),world,flags);
+ assert.ok(s.words.every(n=>n===0));
+ const entering=a.update(Uint32Array.from(packet(9,94,1,1,1,1)),world,flags);
+ const room=i.activityRoom(94,1,1,1);
+ if(entering)for(const c of room.cells)if(!i.circulation(room.floor).includes(c))assert.equal(at(entering,b,c,room.floor),false);
+});

@@ -41,23 +41,6 @@ export class Occupants {
   /** Building the people are in, -1 when it is empty or has no rooms. */
   get place(): number { return this.slot; }
 
-  /** Lit modules of three floors, 64 bits each: a lamp burns only where somebody is awake. */
-  lit(from: number, out: Uint32Array, at: number): void {
-    out.fill(0, at, at + 6);
-    const i = this.inside;
-    if (!i) return;
-    const on = (c: number, y: number): void => { if (c >= 0 && c < 64 && y >= from && y < from + 3) out[at + (y - from) * 2 + (c >> 5)] |= 1 << (c & 31); };
-    const floors = new Set<number>();
-    for (const p of this.people.values()) {
-      if (p.act === Act.Sleep && !p.path.length) continue;
-      const y = Math.round((p.y - i.b.y) / FLOOR), r = i.room(i.cellAt(p.x, p.z), y);
-      r?.cells.forEach((c) => on(c, y));
-      floors.add(y);
-    }
-    // Halls and stairs stay lit on floors where somebody is up.
-    for (const y of floors) for (let c = 0; c < i.layer; c++) if (['corridor', 'stairs', 'hall', 'reception'].includes(i.room(c, y)?.kind ?? '')) on(c, y);
-  }
-
   /** Neighbours in one room who have something to tell each other. */
   chats(clock: number): [number, number, number][] {
     const i = this.inside, rooms = new Map<string, number[]>(), out: [number, number, number][] = [];
@@ -186,14 +169,16 @@ export class Occupants {
   }
 
   private choose(id: number, act: number, salt: number, info = this.people.get(id)?.info ?? 0, floor = 0): Spot | null {
-    const i = this.inside!, flats = i.flats(), key = info & 4095;
+    const i = this.inside!, room=i.activityRoom(id,act,info&4095,floor);
     let all = i.spots();
-    if (key && flats.length) {
-      const [y, unit] = flats[(key - 1) % flats.length], own = all.filter((s) => s.floor === y && i.room(s.cell, y)?.unit === unit);
-      if (own.length) all = own;
-    } else if(i.b.style!==0 || !key) {
-      const desired = all.filter(s=>s.floor===floor);
-      if(desired.length) all=desired;
+    if(room) {
+      const own=all.filter(s=>s.floor===room.floor&&room.cells.includes(s.cell));
+      if(own.length)all=own;
+      else {
+        // A room with no furniture still has a real standing destination.
+        const c=room.cells.find(c=>i.present(c,room.floor));
+        if(c!==undefined){const [x,z]=i.centre(c);all=[{use:'stand',x,z,y:i.b.y+room.floor*FLOOR+.02,heading:0,seated:false,floor:room.floor,cell:c}];}
+      }
     }
     if (act === Act.Work || act === Act.Study) {
       // After a hit people move to rooms that have been cleared and closed up.

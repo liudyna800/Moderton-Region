@@ -21,7 +21,7 @@ test('snapshot layout matches the renderer', async () => {
   const s = sim.snapshot(view).slice();
   const agents = s[4] + s[5] + s[6] + s[7];
   assert.ok(agents > 0);
-  assert.equal(s.length, 32 + agents * 6 + s[8] * 8 + s[9] * 12 + s[10] * 7 + s[26] * 9);
+  assert.equal(s.length, 32 + agents * 6 + s[8] * 8 + s[9] * 12 + s[10] * 7 + s[29] * 3 + s[26] * 9);
   const world = sim.describe(0, 0);
   assert.equal(s[3], world.population);
   assert.equal(s[27], world.vehicles);
@@ -101,4 +101,19 @@ test('every starting car occupies a marked lot on a separate parcel', async () =
     lots.add(cell.building);
   }
   assert.ok(lots.size >= 4);
+});
+
+test('room-light roster is independent of camera distance and contains only awake or moving indoor residents', async () => {
+  const sim=await Simulation.create(wasm,options);
+  sim.step(100);
+  const roster=s=>s.slice(s.length-s[26]*9-s[29]*3,s.length-s[26]*9);
+  const a=sim.snapshot({...view,near:0,far:10}).slice();
+  const b=sim.snapshot({...view,x:100,z:100,near:130,far:5000}).slice();
+  assert.deepEqual(roster(a),roster(b));
+  assert.ok(a[29]>0);
+  const flags=sim.flags().slice(),r=roster(a);
+  for(let k=0;k<r.length;k+=3){
+    assert.ok(flags[r[k]]&1);
+    assert.ok(((r[k+2]>>>20)&63)!==1 || r[k+2]>>>26);
+  }
 });

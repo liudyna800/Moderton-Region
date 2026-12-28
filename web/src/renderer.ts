@@ -2,6 +2,7 @@ import { bake, type Baked, type Order } from './bake';
 import { Fleet, serviceModels } from './fleet';
 import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
+import { RoomLights } from './room-lights';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, writeStreets } from './street';
 import { fireVents, smokeSources, type Building } from './buildings';
@@ -92,6 +93,8 @@ export class Renderer {
   private chunks: Chunk[] = [];
   private per = 0;
   private cellTex!: WebGLTexture; private heightTex!: WebGLTexture; private flagTex!: WebGLTexture;
+  private roomMeta!: WebGLTexture; private roomBits!: WebGLTexture;
+  private roomLights = new RoomLights();
   private readonly shadowTex: WebGLTexture; private readonly shadowFbo: WebGLFramebuffer;
   private readonly agentVbo: WebGLBuffer; private readonly propVbo: WebGLBuffer;
   private readonly grids: { vao: WebGLVertexArrayObject; count: number }[] = [];
@@ -197,7 +200,7 @@ export class Renderer {
   reset(size: number): void {
     const gl = this.gl;
     for (const c of this.chunks) this.freeChunk(c);
-    for (const t of [this.cellTex, this.heightTex, this.flagTex, this.territory]) if (t) gl.deleteTexture(t);
+    for (const t of [this.cellTex, this.heightTex, this.flagTex, this.territory, this.roomMeta, this.roomBits]) if (t) gl.deleteTexture(t);
     this.fleet.apply(new Float32Array(0));
     this.words = new Uint32Array(HEADER); this.floats = new Float32Array(this.words.buffer);
     this.flags = new Uint8Array(0);
@@ -218,6 +221,9 @@ export class Renderer {
     this.cellTex = texture(gl, gl.RGBA8UI, size, size, gl.NEAREST);
     this.heightTex = texture(gl, gl.R32F, size + 1, size + 1, gl.NEAREST);
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
+    this.roomMeta=texture(gl,gl.RGBA32UI,1024,64,gl.NEAREST);
+    this.roomBits=texture(gl,gl.R32UI,1024,1024,gl.NEAREST);
+    this.roomLights=new RoomLights();
     this.chunks = [];
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
       this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), ranges: [], propsDirty: true, props: [], street: null });
@@ -537,22 +543,18 @@ export class Renderer {
     }
   }
 
-  private readonly lit = new Uint32Array(24);
-  private readonly plan = new Float32Array(16);
-  private readonly base = new Float32Array(16);
-  /** Tells the shader which rooms of the opened buildings have a lamp on. */
-  private lights(): void {
-    const gl = this.gl, p = this.programs.building;
-    this.base.fill(0);
-    this.open.forEach((slot, k) => {
-      const b = slot < 0 ? undefined : this.buildings.get(slot), i = b && Interior.of(b);
-      const occupants=this.occupantGroups.get(slot);
-      if (!i || !occupants) return;
-      occupants.lit(this.from[k], this.lit, k * 6);
-      this.plan.set([i.x0, i.z0, 1 / i.sx, 1 / i.sz], k * 4);
-      this.base.set([b.y, i.nx, 1, 0], k * 4);
-    });
-    gl.uniform1uiv(p.loc('u_lit'), this.lit); gl.uniform4fv(p.loc('u_plan'), this.plan); gl.uniform4fv(p.loc('u_base'), this.base);
+  /** Upload room states only when the underlying resident activity or layout changes. */
+  syncLights(roster:Uint32Array):void {
+    const update=this.roomLights.update(roster,this.buildings,this.flags);
+    if(!update)return;
+    const gl=this.gl;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+    if(update.metaRows){
+      this.bind(8,this.roomMeta);
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,1024,update.metaRows,gl.RGBA_INTEGER,gl.UNSIGNED_INT,update.meta);
+    }
+    this.bind(9,this.roomBits);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,1024,update.words.length/1024,gl.RED_INTEGER,gl.UNSIGNED_INT,update.words);
   }
 
   /** Doors that stay shut for the viewer, set by the engine while the player walks. */
@@ -1017,7 +1019,8 @@ export class Renderer {
     const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);
     gl.uniform4iv(common(this.programs.building).loc('u_open'), this.open);
     gl.uniform4iv(this.programs.building.loc('u_from'), this.from);
-    this.lights();
+    this.bind(8,this.roomMeta); this.bind(9,this.roomBits);
+    this.programs.building.i('u_roomMeta',8).i('u_roomBits',9);
     build(seen, this.programs.building, cam.vp);
     for (const r of this.rooms.values()) {
       gl.bindVertexArray(r.vao);

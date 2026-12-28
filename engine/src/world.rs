@@ -32,6 +32,8 @@ pub struct World {
     #[serde(skip)]
     pub routines: Vec<crate::people::Routine>,
     #[serde(skip)]
+    pub(crate) admissions: crate::people::Admissions,
+    #[serde(skip)]
     pub(crate) pedestrian_cells: BTreeMap<usize, Vec<u32>>,
     #[serde(skip)]
     pub(crate) service_cells: BTreeMap<usize, Vec<usize>>,
@@ -100,6 +102,7 @@ impl World {
             talks: BTreeMap::new(),
             indoor_journeys: BTreeMap::new(),
             routines: Vec::new(),
+            admissions: Default::default(),
             pedestrian_cells: BTreeMap::new(),
             service_cells: BTreeMap::new(),
             pedestrian_obstacles: Default::default(),

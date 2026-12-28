@@ -3,6 +3,7 @@ use crate::map::{CELL, DIRS};
 use crate::rng::hash;
 use crate::types::*;
 use crate::world::{World, START_TICK, WHEEL};
+use std::collections::{BTreeMap,BTreeSet};
 
 pub(crate) const WALK: f32 = 0.2;
 pub const WAGE: f64 = 60.0;
@@ -40,6 +41,21 @@ impl Default for Routine {
 const AM_WASH:u16=1; const PM_WASH:u16=2; const BATH:u16=4; const CLEAN:u16=8;
 const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=128; const WALKED:u16=256;
 
+/// Transient admission index. Reconstructed from the real residents and their
+/// journeys after loading, so no new save fields or hidden populations exist.
+#[derive(Default)]
+pub(crate) struct Admissions {
+    tick: Option<u32>,
+    incoming_tick: Option<u32>,
+    incoming: BTreeMap<Handle,u32>,
+    door_next: BTreeMap<Handle,u32>,
+    nearby: BTreeMap<usize,Vec<usize>>,
+}
+const ENTRY_GAP:u32=5;
+fn crowd_capacity(b:&Building)->u32 {
+    // Conservative usable floor area, not the number of furniture anchors.
+    (b.w as u32*b.d as u32*b.floors as u32*16).max(1)
+}
 struct Look {
     offset: f32,
     speed: f32,
@@ -266,7 +282,39 @@ impl World {
     fn indoor_time(&self, h: Handle, floor: u8) -> u32 {
         self.b(h).map_or(30, |b| 22 + (b.w as u32+b.d as u32)*8 + floor as u32*48)
     }
+    fn prepare_admissions(&mut self) {
+        if self.admissions.tick==Some(self.tick) {return;}
+        self.admissions.tick=Some(self.tick);
+        self.admissions.door_next.clear();
+        // Entry spacing is derived from transitions that are already saved.
+        for (&id,j) in &self.indoor_journeys {
+            if j.phase==1 && j.start<=self.tick && j.start.saturating_add(ENTRY_GAP)>self.tick {
+                if let Some(p)=self.p(id) {
+                    let door=self.admissions.door_next.entry(p.place).or_default();
+                    *door=(*door).max(j.start.saturating_add(ENTRY_GAP));
+                }
+            }
+        }
+    }
+    fn prepare_crowd(&mut self) {
+        if self.admissions.incoming_tick==Some(self.tick) {return;}
+        self.admissions.incoming_tick=Some(self.tick);
+        self.admissions.incoming.clear();self.admissions.nearby.clear();
+        for &id in &self.movers {
+            let p=&self.people[id as usize];
+            if p.alive&&p.state==State::Moving&&p.act==Act::Shelter&&p.goal!=0{
+                *self.admissions.incoming.entry(p.goal).or_default()+=1;
+            }
+        }
+    }
+    fn door_clear(&mut self,h:Handle)->bool {
+        self.prepare_admissions();
+        self.admissions.door_next.get(&h).copied().unwrap_or(0)<=self.tick
+    }
     fn start_entry(&mut self,i:usize,h:Handle) {
+        self.prepare_admissions();
+        self.admissions.door_next.insert(h,self.tick.saturating_add(ENTRY_GAP));
+        if self.admissions.incoming_tick==Some(self.tick)&&self.people[i].act==Act::Shelter {if let Some(n)=self.admissions.incoming.get_mut(&h){*n=n.saturating_sub(1);}}
         let floor=self.indoor_floor(i,h);
         let duration=self.indoor_time(h,floor);
         let end=self.tick.saturating_add(duration);
@@ -401,7 +449,7 @@ impl World {
             Ride::Foot | Ride::Car => {
                 let (days, year) = (self.day() - c.born, self.cfg.year_days as i32);
                 let pace = if days < 7 * year { 0.72 } else if days > 65 * year { 0.68 } else { 0.85 + (c.seed >> 4 & 7) as f32 * 0.045 };
-                let run = if c.act == Act::Shelter { 2.3 } else { 1.0 };
+                let run = if c.act == Act::Shelter { 1.65+(c.seed>>10&15) as f32*0.045 } else { 1.0 };
                 Look { offset: 4.3 + (c.seed % 8) as f32 * 0.14, speed: WALK * pace * run }
             }
         }
@@ -497,6 +545,7 @@ impl World {
             if self.people[i].ride==Ride::Foot && !last && (tx-x).hypot(tz-z)<8.0 && (!self.traffic.vehicles.is_empty()||!self.service_cells.is_empty()) { (tx,tz)=self.clear_walk_target(i,(tx,tz),!on_road); }
             let (dx, dz) = (tx - x, tz - z);
             let dist = (dx * dx + dz * dz).sqrt();
+            if last && self.b(goal).is_some_and(|b|b.floors>0) && dist<1.15 && !self.door_clear(goal) {return;}
             if dist > 1e-3 {
                 let take = left.min(dist);
                 // Nobody walks along a ruler: the line sways gently and settles at every corner.
@@ -527,7 +576,7 @@ impl World {
                 }
                 if self.people[i].ride == Ride::Foot {
                     let desired = (nx, nz);
-                    let Some(next) = self.pedestrian_step(i, desired, !on_road) else {
+                    let Some(next) = self.pedestrian_step(i, desired, !on_road).and_then(|next| if last || self.people[i].act==Act::Shelter {self.crowd_step(i,next,!on_road)} else {Some(next)}) else {
                         let c = &mut self.people[i]; c.waited = c.waited.saturating_add(1);
                         if c.waited >= 150 { c.waited = 0; self.repath(i); }
                         return;
@@ -723,15 +772,35 @@ impl World {
         let (me, home) = ((c.x, c.z), c.home);
         let (cx, cz) = ((me.0 / CELL) as i32, (me.1 / CELL) as i32);
         let far = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let old_goal=c.goal;
+        let was_shelter=c.act==Act::Shelter;
+        self.prepare_crowd();
+        let cell=self.map.idx(cx,cz);
+        let candidates=if let Some(cached)=cell.and_then(|cell|self.admissions.nearby.get(&cell)) {cached.clone()}else{
+            let mut unique=BTreeSet::new();
+            for dz in -13..=13 {for dx in -13..=13 {
+                if let Some(k)=self.map.idx(cx+dx,cz+dz).and_then(|k|self.map.building[k].checked_sub(1)){unique.insert(k as usize);}
+            }}
+            let list:Vec<_>=unique.into_iter().collect();
+            if let Some(cell)=cell{self.admissions.nearby.insert(cell,list.clone());}
+            list
+        };
         let mut best: Option<(f32, usize)> = None;
-        for dz in -13..=13 {
-            for dx in -13..=13 {
-                let Some(k) = self.map.idx(cx + dx, cz + dz).and_then(|k| self.map.building[k].checked_sub(1)) else { continue };
-                let b = &self.buildings[k as usize];
-                if b.progress < 1.0 || b.floors == 0 || b.fire > 0.0 || b.integrity() < 0.6 {
+        for k in candidates {
+                let b = &self.buildings[k];
+                if !b.alive || b.progress < 1.0 || b.floors == 0 || b.fire > 0.0 || b.integrity() < 0.6 {
                     continue;
                 }
-                let mut cost = far(me, b.door) - if self.bh(k as usize) == home { 30.0 } else { 0.0 };
+                let h=self.bh(k);
+                let incoming=self.admissions.incoming.get(&h).copied().unwrap_or(0).saturating_sub(u32::from(was_shelter&&old_goal==h));
+                let load=b.occupants as u32+incoming;
+                let cap=crowd_capacity(b);
+                if load>=cap {continue;}
+                // People reserve space before arriving. An increasingly busy entrance
+                // naturally loses to another nearby building with room to spare.
+                let fill=load as f32/cap as f32;
+                let mut cost = far(me, b.door) - if h == home { 14.0 } else { 0.0 };
+                cost+=65.0*fill*fill + incoming as f32*2.2 + (hash(self.people[i].seed^h)%29) as f32*0.3;
                 if let Some(at) = threat {
                     let gap = far(at, b.door);
                     if gap < 30.0 {
@@ -740,18 +809,20 @@ impl World {
                     cost += (far(at, me) - gap).max(0.0) * 3.0;
                 }
                 if best.is_none_or(|b| cost < b.0) {
-                    best = Some((cost, k as usize));
+                    best = Some((cost, k));
                 }
-            }
         }
         let to = match best {
             Some((_, k)) => self.bh(k),
-            None if home != 0 && threat.is_none() => home,
             None => return,
         };
         let c = &self.people[i];
         if c.act != Act::Shelter || c.goal != to {
             self.go(i, to, Act::Shelter);
+            if self.people[i].goal==to && self.people[i].state==State::Moving {
+                if was_shelter&&old_goal!=0 {if let Some(n)=self.admissions.incoming.get_mut(&old_goal){*n=n.saturating_sub(1);}}
+                *self.admissions.incoming.entry(to).or_default()+=1;
+            }
         }
     }
 
@@ -941,6 +1012,12 @@ impl World {
         if !(available || act == Act::Build) || !visit {
             self.hosts.remove(&self.ph(i)); self.people[i].goal = 0; self.people[i].path.clear(); self.people[i].leg = 0;
             return;
+        }
+        if self.b(to).is_some_and(|b|b.floors>0) {
+            if !self.door_clear(to){return;}
+            if act==Act::Shelter && self.b(to).is_some_and(|b|b.occupants as u32>=crowd_capacity(b)){
+                self.people[i].goal=0;self.people[i].path.clear();self.people[i].leg=0;return;
+            }
         }
         let ticks = self.duration(i, act);
         self.enter(i, to, door, act, ticks);
@@ -1259,15 +1336,13 @@ impl World {
         }
         let c = &self.people[i];
         let (hunger, energy, joy, health, meals, money) = (c.hunger, c.energy, c.joy, c.health, c.meals, c.money);
-        let shelter = if home != 0 { home } else { self.pick(i, Role::CityHall) };
         let soldier = self.b(job).is_some_and(|b| matches!(self.def(b).role, Role::Barracks | Role::AirDefense | Role::DroneBase));
         if alarm && !soldier {
             if self.people[i].state == State::Inside {
                 return self.stay(i, Act::Shelter);
             }
-            self.people[i].goal = 0;
-            self.take_cover(i, None);
-            return if self.people[i].goal == 0 { self.go(i, shelter, Act::Shelter) } else { () };
+            if self.people[i].act!=Act::Shelter || self.people[i].goal==0 {self.take_cover(i, None);}
+            return;
         }
         if health < 0.5 {
             let to = self.pick(i, Role::Hospital);

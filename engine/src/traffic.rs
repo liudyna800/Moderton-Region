@@ -754,6 +754,34 @@ impl World {
         best.map(|v|v.1)
     }
 
+    /// Keep a personal bubble in crowded arrivals using the existing local
+    /// pedestrian index. Already overlapping bodies may separate, never tighten.
+    pub(crate) fn crowd_step(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
+        let c=&self.people[i];let from=(c.x,c.z);let (dx,dz)=(desired.0-c.x,desired.1-c.z);
+        let len=dx.hypot(dz);if len<0.0001{return Some(desired);}
+        let mut nearby=Vec::new();let r=1.35;
+        let minx=((c.x-r)/CELL).floor() as i32;let maxx=((c.x+r)/CELL).floor() as i32;
+        let minz=((c.z-r)/CELL).floor() as i32;let maxz=((c.z+r)/CELL).floor() as i32;
+        for z in minz..=maxz {for x in minx..=maxx {
+            for &j in self.map.idx(x,z).and_then(|k|self.pedestrian_cells.get(&k)).into_iter().flatten(){
+                if j as usize==i{continue;}let p=&self.people[j as usize];
+                if !p.alive||p.ride!=Ride::Foot||!matches!(p.state,State::Moving|State::Possessed|State::Duty){continue;}
+                let d=(p.x-c.x).powi(2)+(p.z-c.z).powi(2);
+                if d<r*r {nearby.push((p.x,p.z,d));}
+            }
+        }}
+        let clear=|q:Point|nearby.iter().all(|&(x,z,old)|{
+            let d=(q.0-x).powi(2)+(q.1-z).powi(2);d>=0.49*0.49||d>old+0.00001
+        });
+        if clear(desired){return Some(desired);}
+        let side=if c.seed&1==0{1.0}else{-1.0};
+        for angle in [0.55f32,1.0,1.55,2.1,2.8] {for sign in [side,-side] {
+            let (s,q)=(angle*sign).sin_cos();let p=(c.x+dx*q-dz*s,c.z+dx*s+dz*q);
+            if clear(p)&&self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p){return Some(p);}
+        }}
+        None
+    }
+
     fn door_side(&self, id: usize, from: Point) -> Point {
         let car = &self.traffic.vehicles[id];
         let (sin, cos) = car.heading.sin_cos();
@@ -792,7 +820,6 @@ impl World {
             if let Some(k)=self.map.at(car.x,car.z) { self.service_cells.entry(k).or_default().push(id); }
             self.pedestrian_obstacles.insert(&self.map,car.x,car.z,7.5,id as u32|0x8000_0000);
         }
-        if self.traffic.vehicles.is_empty() && self.services.fleet.is_empty() { return; }
         for &i in &self.movers {
             let c = &self.people[i as usize];
             if c.alive && c.ride == Ride::Foot && matches!(c.state, State::Moving | State::Possessed | State::Duty) {

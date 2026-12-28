@@ -4,6 +4,7 @@ import type { MeshWriter } from './mesh';
 import { hash } from './math';
 import { OCCUPANT_WORDS } from './protocol';
 import { journeyFraction, sampleRoute, withDoorStops, routeLength, type Journey, type IndoorPoint } from './indoor-motion';
+import { SpotReservations } from './crowd';
 
 const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Visit, Cook, Wash, Bathe, Clean, Dishes, Read, Relax, Laundry, Plants, Walk, Leave }
 const WANTS: Record<number, Use[]> = {
@@ -33,11 +34,11 @@ export class Occupants {
   private slot = -1;
   private inside: Interior | null = null;
   private stamp = 0;
+  private lastList:Uint32Array=new Uint32Array(0);
   private atTick=0;
   private doors:Leaf[]=[];
   private readonly doorDemand=new Map<Leaf,number>();
-  private readonly taken = new Map<string, number>();
-  private key(s:Spot):string{return s.floor+":"+Math.round(s.x*12)+":"+Math.round(s.z*12);}
+  private readonly taken = new SpotReservations();
   /** Building the people are in, -1 when it is empty or has no rooms. */
   get place(): number { return this.slot; }
 
@@ -77,7 +78,7 @@ export class Occupants {
     }
   }
 
-  clear(): void { this.people.clear(); this.taken.clear(); this.slot = -1; this.inside = null; this.count = 0; this.doors=[];this.doorDemand.clear(); }
+  clear(): void { this.people.clear(); this.taken.clear();this.lastList=new Uint32Array(0); this.slot = -1; this.inside = null; this.count = 0; this.doors=[];this.doorDemand.clear(); }
 
   /** The real simulation owns the roster and transition clock; the camera never spawns a substitute crowd. */
   sync(b: Building | undefined, list: Uint32Array, tick: number, immediate=true): void {
@@ -86,11 +87,13 @@ export class Occupants {
     const moved = this.slot !== b.slot, changed = this.inside !== inside;
     if (moved) this.clear();
     this.slot = b.slot; this.inside = inside;
-    this.stamp++;this.atTick=tick;
+    this.atTick=tick;
+    if(!immediate&&!changed&&!moved&&list.length===this.lastList.length&&list.every((n,k)=>n===this.lastList[k]))return;
+    this.lastList=list;this.stamp++;
     if(changed||moved)this.doors=inside.leaves(0,inside.top);
     // Release assignments before placing new arrivals, so departed people do not reserve furniture.
     const ids = new Set<number>(); for(let k=0;k<list.length;k+=OCCUPANT_WORDS) ids.add(list[k]);
-    for(const [id,p] of this.people) if(!ids.has(id)){this.people.delete(id);if(this.taken.get(this.key(p.spot))===id)this.taken.delete(this.key(p.spot));}
+    for(const id of this.people.keys()) if(!ids.has(id)){this.people.delete(id);this.taken.release(id);}
     if(changed) this.taken.clear();
     const floats = new Float32Array(list.buffer,list.byteOffset,list.length);
     for(let k=0;k<list.length;k+=OCCUPANT_WORDS) {
@@ -101,14 +104,15 @@ export class Occupants {
         const spot=this.choose(id,act,0,info,j.floor) ?? this.waitingSpot(id);
         p={x:spot.x,y:spot.y,z:spot.z,heading:spot.heading,pose:STAND,info,act,spot,path:[],journey:j,route:[],seen:this.stamp};
         this.people.set(id,p);
-        this.taken.set(this.key(spot),id);
+        this.taken.reserve(id,spot);
         if(j.phase) p.route=this.doorRoute(spot);
       } else {
         const was=p.journey.phase;
         if(p.local&&tick>=p.local.end){p.local=undefined;p.path=[];[p.x,p.y,p.z]=[p.spot.x,p.spot.y,p.spot.z];}
         if(changed) {
-          const same=inside.spots().filter(s=>s.cell===p!.spot.cell&&s.floor===p!.spot.floor&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
-          if(same){p.spot=same;this.taken.set(this.key(same),id);if(p.local){p.local=undefined;p.path=[];this.send(p,same,id);}}
+          const same=inside.spotsOnFloor(p.spot.floor).filter(s=>s.cell===p!.spot.cell&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
+          if(same&&this.taken.free(same,id)){p.spot=same;this.taken.reserve(id,same);if(p.local){p.local=undefined;p.path=[];this.send(p,same,id);}}
+          else if(this.taken.free(p.spot,id)&&inside.present(p.spot.cell,p.spot.floor)&&Interior.step([inside],p.spot.x,p.spot.z,p.spot.y,()=>inside.b.y)!==null){this.taken.reserve(id,p.spot);}
           else if(!j.phase){const next=this.choose(id,act,0,info,j.floor);if(next)this.send(p,next,id);}
         }
         if(j.phase) {
@@ -136,8 +140,15 @@ export class Occupants {
   }
 
   private waitingSpot(id:number):Spot {
-    const i=this.inside!, [x,z]=i.centre(i.entry), a=(hash(id)&255)/255*Math.PI*2;
-    return {use:'stand',x:x+Math.sin(a)*0.35,y:i.b.y,z:z+Math.cos(a)*0.35,heading:a,seated:false,floor:0,cell:i.entry};
+    const i=this.inside!,[x,z]=i.front(),[dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][i.b.side];
+    // Extreme old saves may contain more people than a building physically
+    // fits. Preserve their IDs in an orderly exterior waiting area.
+    for(let k=0;k<4096;k++){
+      const row=Math.floor(k/8),col=(k%8)-3.5,offset=1.15+row*.56;
+      const spot:Spot={use:'stand',x:x+dx*offset-dz*col*.56,y:i.b.y,z:z+dz*offset+dx*col*.56,heading:Math.atan2(-dx,-dz),seated:false,floor:0,cell:i.entry};
+      if(this.taken.free(spot,id))return spot;
+    }
+    return {use:'stand',x:x+dx*(1.15+id%97*.56),z:z+dz*(1.15+id%97*.56),y:i.b.y,heading:0,seated:false,floor:0,cell:i.entry};
   }
   private throughDoor(path:IndoorPoint[]):IndoorPoint[] {return withDoorStops(path,this.doors,this.inside!.b.y);}
   private entrance():IndoorPoint[] {
@@ -151,7 +162,8 @@ export class Occupants {
     return path.length?this.throughDoor([...this.entrance(),...path,[p.x,p.y,p.z]]):this.doorRoute(p.spot);
   }
   private doorRoute(spot:Spot):IndoorPoint[] {
-    const i=this.inside!, path=i.route({cell:i.entry,floor:0},spot);
+    const i=this.inside!;if(i.cellAt(spot.x,spot.z)<0)return [this.entrance()[0],[spot.x,spot.y,spot.z]];
+    const path=i.route({cell:i.entry,floor:0},spot);
     if(!path.length)return [];
     return this.throughDoor([...this.entrance(),...path,[spot.x,spot.y,spot.z]]);
   }
@@ -162,46 +174,43 @@ export class Occupants {
     const from=cell>=0?{cell,floor}:p.spot,way=i.route(from,to);
     if(!way.length&&(from.cell!==to.cell||from.floor!==to.floor))return;
     const route=this.throughDoor([[p.x,p.y,p.z],...way,[to.x,to.y,to.z]]);
-    if(this.taken.get(this.key(p.spot))===id)this.taken.delete(this.key(p.spot));
-    this.taken.set(this.key(to),id);p.spot=to;
+    this.taken.release(id);
+    this.taken.reserve(id,to);p.spot=to;
     p.local={route,start:this.atTick,end:this.atTick+Math.max(1,routeLength(route)/.15)};
     p.path=[[to.x,to.y,to.z]];
   }
 
   private choose(id: number, act: number, salt: number, info = this.people.get(id)?.info ?? 0, floor = 0): Spot | null {
-    const i = this.inside!, room=i.activityRoom(id,act,info&4095,floor);
-    let all = i.spots();
-    if(room) {
-      const own=all.filter(s=>s.floor===room.floor&&room.cells.includes(s.cell));
-      if(own.length)all=own;
-      else {
-        // A room with no furniture still has a real standing destination.
-        const c=room.cells.find(c=>i.present(c,room.floor));
-        if(c!==undefined){const [x,z]=i.centre(c);all=[{use:'stand',x,z,y:i.b.y+room.floor*FLOOR+.02,heading:0,seated:false,floor:room.floor,cell:c}];}
-      }
-    }
-    if (act === Act.Work || act === Act.Study) {
-      // After a hit people move to rooms that have been cleared and closed up.
-      const good = all.filter((s) => i.fit(s.cell, s.floor));
-      if (good.length) all = good;
-    }
-    const h=hash(id+salt*977);
-    const usable=(s:Spot)=>!this.taken.has(this.key(s))||this.taken.get(this.key(s))===id;
-    for(const use of [...(WANTS[act]??[]),null]){
-      let list=use?all.filter(s=>s.use===use):all;
-      // Reading and relaxing use real chairs, while a resident waiting for a
-      // busy kitchen/bath takes a free standing place instead of another body.
-      list=list.filter(usable);
-      if(list.length)return list[h%list.length];
-    }
-    if(all.length){
-      const s=all[h%all.length], [cx,cz]=i.centre(s.cell);
-      for(let n=0;n<12;n++){const a=(h%628)*.01+n*Math.PI/6,r=.28+(n%3)*.23;
-        const x=cx+Math.sin(a)*r,z=cz+Math.cos(a)*r,y=i.b.y+s.floor*FLOOR;
-        const wait:Spot={use:'stand',x,z,y,heading:a,seated:false,floor:s.floor,cell:s.cell};
-        if(usable(wait)&&Interior.step([i],x,z,y,()=>i.b.y)!==null)return wait;
-      }
-      return {use:'stand',x:cx,z:cz,y:i.b.y+s.floor*FLOOR,heading:h%628*.01,seated:false,floor:s.floor,cell:s.cell};
+    const i=this.inside!,room=i.activityRoom(id,act,info&4095,floor),h=hash(id+salt*977);
+    const desired=room?.floor??Math.min(i.top,floor),primary=room?.cells??[];
+    const free=(s:Spot)=>this.taken.free(s,id);
+    const pick=(list:Spot[],randomHeading=false):Spot|null=>{
+      if(!list.length)return null;const start=h%list.length;
+      for(let k=0;k<list.length;k++){const s=list[(start+k)%list.length];if(free(s))return randomHeading?{...s,heading:hash(id^s.cell^s.floor*4099)%628*.01}:s;}
+      return null;
+    };
+    // Search the assigned room first. A different chair is not a different resident.
+    let own=i.spotsOnFloor(desired).filter(s=>primary.includes(s.cell));
+    if(act===Act.Work||act===Act.Study){const good=own.filter(s=>i.fit(s.cell,s.floor));if(good.length)own=good;}
+    const wants=act===Act.Shelter?((h&3)===0?['sit','stand']:['stand','sit']):(WANTS[act]??[]);
+    for(const use of wants){const s=pick(own.filter(p=>p.use===use),act===Act.Shelter&&use==='stand');if(s)return s;}
+    if(act!==Act.Shelter){const s=pick(own);if(s)return s;}
+    const standing=(cells:number[],y:number):Spot|null=>{
+      if(!cells.length)return null;const start=h%cells.length;
+      for(let n=0;n<cells.length;n++){const c=cells[(start+n)%cells.length];const s=pick(i.standingSpots(c,y),true);if(s)return s;}
+      return null;
+    };
+    let s=standing(primary,desired);if(s)return s;
+    // Overflow uses an actual free floor position, not the same centre of one
+    // hall. Other rooms/floors are searched only when the intended room is full.
+    const levels=[desired,...Array.from({length:i.top+1},(_,y)=>y).filter(y=>y!==desired).sort((a,b)=>Math.abs(a-desired)-Math.abs(b-desired))];
+    for(const y of levels){
+      const cells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&c!==i.stairs&&(y!==desired||!primary.includes(c)));
+      // Preserve private-room assignment first, then find genuinely free space.
+      const chairs=i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)&&p.seated);
+      if(act===Act.Shelter&&(h&3)===0){s=pick(chairs);if(s)return s;}
+      s=standing(cells,y);if(s)return s;
+      s=pick(i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)));if(s)return s;
     }
     return null;
   }
@@ -233,23 +242,33 @@ export class Occupants {
     m.move=null;m.lamp=null;m.flags=0;
   }
 
-  update(_dt: number, tick: number, showAll = true): void {
+  private lane(p:Person,id:number,sample:ReturnType<typeof sampleRoute>):void {
+    const i=this.inside;if(!i||sample.leaf||!sample.lateral)return;
+    const floor=Math.round((p.y-i.b.y)/FLOOR),cell=i.cellAt(p.x,p.z);
+    if(cell<0||cell===i.stairs||cell===i.landing||Math.abs(p.y-i.b.y-floor*FLOOR)>.14)return;
+    const offset=((hash(id)%101)/100-.5)*.64*sample.lateral;
+    const x=p.x+Math.cos(p.heading)*offset,z=p.z-Math.sin(p.heading)*offset;
+    if(i.cellAt(x,z)===cell&&i.clearStanding(x,z,p.y)){p.x=x;p.z=z;}
+  }
+  update(_dt: number, tick: number, showAll = true, visibleFloors?:[number,number]): void {
     this.count = 0;this.atTick=tick;this.doorDemand.clear();
     for (const [id,p] of this.people) {
       if(!showAll&&!p.journey.phase)continue;
       let walking=false,waiting=false,opening=false;
       if(p.journey.phase&&p.route.length){
         const sample=sampleRoute(p.route,journeyFraction(p.journey,tick),p.journey.phase!==1);
-        [p.x,p.y,p.z]=sample.point;p.heading=sample.heading;walking=true;waiting=!!sample.waiting;
+        [p.x,p.y,p.z]=sample.point;p.heading=sample.heading;walking=true;waiting=!!sample.waiting;if(showAll&&this.people.size>5)this.lane(p,id,sample);
         if(sample.leaf){this.doorDemand.set(sample.leaf,Math.max(this.doorDemand.get(sample.leaf)??0,sample.opening??0));opening=waiting;}
       }else if(p.local){
         const t=Math.max(0,Math.min(1,(tick-p.local.start)/Math.max(1,p.local.end-p.local.start)));
-        const sample=sampleRoute(p.local.route,t);[p.x,p.y,p.z]=sample.point;p.heading=sample.heading;
+        const sample=sampleRoute(p.local.route,t);[p.x,p.y,p.z]=sample.point;p.heading=sample.heading;if(showAll&&this.people.size>5)this.lane(p,id,sample);
         if(sample.leaf){this.doorDemand.set(sample.leaf,Math.max(this.doorDemand.get(sample.leaf)??0,sample.opening??0));waiting=!!sample.waiting;opening=waiting;}
         if(t>=1){p.local=undefined;p.path=[];}else walking=true;
       }
       if(!walking)p.heading=p.spot.heading;
       p.pose=opening?HANDS:walking&&!waiting?WALK:walking?STAND:restingPose(p);
+      if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
+      if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
       const o=this.count++*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;
       this.floats[o]=p.x;this.floats[o+1]=p.z;this.floats[o+2]=p.x+Math.sin(p.heading)*step;this.floats[o+3]=p.z+Math.cos(p.heading)*step;
       this.words[o+4]=id;this.words[o+5]=(p.info&0xc0fff000)|((p.act&63)<<24)|turn|p.pose<<8;this.floats[o+6]=p.y;

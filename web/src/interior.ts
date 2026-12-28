@@ -912,16 +912,20 @@ export class Interior {
       };
       let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
       if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>r.cells.some(c=>this.present(c,y)))}));
-      const preferences=wanted[act]??[];
+      const preferences=act===8?[]:wanted[act]??[];
+      if(act===8){
+        const usable=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind!=='stairs'&&r.kind!=='corridor'&&r.cells.some(c=>c!==this.stairs&&this.present(c,a.floor)))}));
+        if(usable.some(a=>a.rooms.length))all=usable;
+      }
       // Use all rooms of the first available kind, not a different random room per window.
       candidates=all;
       for(const kind of preferences){const match=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind===kind)}));if(match.some(a=>a.rooms.length)){candidates=match;break;}}
       this.destinations.set(key,candidates);
     }
-    const count=candidates.reduce((n,a)=>n+a.rooms.length,0);
+    const count=candidates.reduce((n,a)=>n+a.rooms.reduce((sum,r)=>sum+(act===8?r.cells.length:1),0),0);
     if(!count)return null;
     let n=hash(id)%count;
-    for(const a of candidates){if(n<a.rooms.length)return {floor:a.floor,cells:a.rooms[n].cells};n-=a.rooms.length;}
+    for(const a of candidates)for(const r of a.rooms){const weight=act===8?r.cells.length:1;if(n<weight)return {floor:a.floor,cells:r.cells};n-=weight;}
     return null;
   }
   private readonly circulationCache=new Map<number,number[]>();
@@ -1016,9 +1020,11 @@ export class Interior {
     return g > -0.9 && g - y < 1.3 && y - g < 1.6 ? g : null;
   }
 
+  private readonly routes=new Map<string,[number,number,number][]>();
   /** Waypoints between two spots, through doors and up the stairs; empty when there is no way. */
   route(from: { cell: number; floor: number }, to: { cell: number; floor: number }): [number, number, number][] {
     const start = from.floor * this.layer + from.cell, goal = to.floor * this.layer + to.cell;
+    const routeKey=start+":"+goal,known=this.routes.get(routeKey);if(known)return known;
     const back = new Map<number, number>([[start, -1]]), queue = [start];
     for (let k = 0; k < queue.length && !back.has(goal); k++) {
       const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.outline(y);
@@ -1029,7 +1035,7 @@ export class Interior {
       }
       if (c === this.landing) for (const d of [-1, 1]) if (y + d >= 0 && y + d <= this.top && this.present(this.stairs, Math.min(y, y + d))) visit((y + d) * this.layer + c);
     }
-    if (!back.has(goal)) return [];
+    if (!back.has(goal)){this.routes.set(routeKey,[]);return [];}
     const nodes: number[] = [];
     for (let n = goal; n !== -1; n = back.get(n)!) nodes.unshift(n);
     const out: [number, number, number][] = [];
@@ -1042,7 +1048,8 @@ export class Interior {
       } else if (k) { const [px, pz] = this.centre(p % this.layer); out.push([(x + px) / 2, base(n), (z + pz) / 2]); }
       out.push([x, base(n), z]);
     });
-    return out;
+    if(this.routes.size>4096)this.routes.clear();
+    this.routes.set(routeKey,out);return out;
   }
   private flights(): [number, number, number][] {
     const [cx, cz] = this.centre(this.stairs), [dx, dz] = DIR[this.stairSide], run = this.run(), q = 0.7;
@@ -1050,6 +1057,50 @@ export class Interior {
     return [p(-q, 0, 0), p(-q, FIRST_STEP, 0), p(-q, run - LANDING, 1.5), p(-q, run - LANDING / 2, 1.5), p(q, run - LANDING / 2, 1.5), p(q, run - LANDING, 1.5), p(q, FIRST_STEP, 3), p(q, 0, 3)];
   }
 
+  private readonly spotFloors=new Map<number,Spot[]>();
+  spotsOnFloor(y:number):Spot[]{
+    if(y<0||y>this.top&&y!==0)return [];
+    let known=this.spotFloors.get(y);
+    if(!known){const all=this.floor(y).spots.filter(p=>this.present(p.cell,y)&&!this.holed(p.cell,y));const calm=all.filter(p=>this.mess(p.cell,y)<2);known=calm.length?calm:all;this.spotFloors.set(y,known);}
+    return known;
+  }
+  private readonly localSolids=new Map<number,Solid[]>();
+  private solidsAt(c:number,y:number):Solid[]{
+    const key=y*this.layer+c,known=this.localSolids.get(key);if(known)return known;
+    const [cx,cz]=this.centre(c),r=RADIUS;
+    const local=this.floor(y).solids.filter(s=>s.x1>cx-this.sx/2-r&&s.x0<cx+this.sx/2+r&&s.z1>cz-this.sz/2-r&&s.z0<cz+this.sz/2+r);
+    this.localSolids.set(key,local);return local;
+  }
+  /** Cheap local collision check for animation lanes, using the same real furniture. */
+  clearStanding(x:number,z:number,y:number):boolean{
+    const c=this.cellAt(x,z),floor=Math.round((y-this.b.y)/FLOOR);
+    if(c<0||!this.present(c,floor)||c===this.stairs||this.holed(c,floor))return false;
+    return !this.solidsAt(c,floor).some(s=>x>s.x0-RADIUS&&x<s.x1+RADIUS&&z>s.z0-RADIUS&&z<s.z1+RADIUS);
+  }
+  private readonly standing=new Map<number,Spot[]>();
+  /** Real free floor area, independent of the small number of furniture anchors.
+   * Keep the main crossing of the room and stair mouths clear when possible. */
+  standingSpots(c:number,y:number):Spot[]{
+    const key=y*this.layer+c,known=this.standing.get(key);if(known)return known;
+    const out:Spot[]=[];this.standing.set(key,out);
+    if(c===this.stairs||!this.present(c,y)||this.holed(c,y))return out;
+    const [cx,cz]=this.centre(c),base=this.b.y+y*FLOOR;
+    const solids=this.solidsAt(c,y);
+    const nx=Math.max(1,Math.floor((this.sx-.72)/.62)+1),nz=Math.max(1,Math.floor((this.sz-.72)/.62)+1);
+    for(let a=0;a<nx;a++)for(let b=0;b<nz;b++){
+      const x=cx+(a-(nx-1)/2)*.62,z=cz+(b-(nz-1)/2)*.62;
+      const ox=x-cx,oz=z-cz,f=this.outline(y);
+      if(Math.hypot(ox,oz)<.53)continue;
+      if([0,1,2,3].some(side=>{const [dx,dz]=DIR[side],e=this.edge(f,c,y,side);return (e===0||e===2||e===4)&&ox*dx+oz*dz>0&&Math.abs(ox*dz-oz*dx)<.4;}))continue;
+      if(solids.some(s=>x>s.x0-RADIUS&&x<s.x1+RADIUS&&z>s.z0-RADIUS&&z<s.z1+RADIUS))continue;
+      const h=this.support(x,z,base);
+      if(h===null||Math.abs(h-base)>.25)continue;
+      out.push({use:'stand',x,z,y:h+.02,heading:0,seated:false,floor:y,cell:c});
+    }
+    // Prefer positions outside the routes connecting the room's doors.
+    out.sort((a,b)=>Math.min(Math.abs(b.x-cx),Math.abs(b.z-cz))-Math.min(Math.abs(a.x-cx),Math.abs(a.z-cz)));
+    return out;
+  }
   /** Every place someone can be at, on all floors that can be reached. */
   spots(): Spot[] {
     if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots.filter(p=>!this.holed(p.cell,y)));

@@ -68,9 +68,11 @@ export class Renderer {
     for(const k of this.occupantGroups.keys())if(!groups.has(k))this.occupantGroups.delete(k);
     for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick,false);}
   }
-  updateOccupants(dt:number,tick:number):void {for(const [slot,g] of this.occupantGroups)g.update(dt,tick,slot===this.focusSlot||this.open.includes(slot));}
+  updateOccupants(dt:number,tick:number):void {
+    for(const [slot,g] of this.occupantGroups){const r=this.rooms.get(slot);g.update(dt,tick,!!r,r?[r.from,r.from+2]:undefined);}
+  }
   private occupantVbo: WebGLBuffer | null = null;
-  private occupantVao: WebGLVertexArrayObject | null = null;
+  private readonly occupantVaos=new Map<boolean,WebGLVertexArrayObject>();
   /** Rooms of the buildings next to the camera. */
   private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number }>();
   private readonly open = new Int32Array(4).fill(-1);
@@ -585,27 +587,29 @@ export class Renderer {
   }
 
   /** People at home in the opened building, or crews at work inside any of them. */
-  private drawOccupants(p: Program, vp: Mat4, hide: number, o: { words: Uint32Array; count: number } = this.occupants): void {
+  private drawOccupants(p: Program, vp: Mat4, hide: number, o: { words: Uint32Array; count: number } = this.occupants, simplified=false): void {
     const gl = this.gl;
     if (!o.count) return;
-    const powered = o === this.occupants ? (this.flags[this.open[0]] ?? 0) & 1 : 0;
-    p.use().m('u_vp', vp).f('u_big', o === this.occupants ? 1 : this.big).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', 0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
-    if (!this.occupantVao) {
-      this.occupantVbo = gl.createBuffer()!;
-      this.occupantVao = gl.createVertexArray()!;
-      gl.bindVertexArray(this.occupantVao);
-      this.modelAttribs(this.models.person.vbo);
+    const inside = o instanceof Occupants, powered = inside ? (this.flags[o.place] ?? 0) & 1 : 0;
+    const model=this.models[simplified?'personFar':'person'];
+    p.use().m('u_vp', vp).f('u_big', inside ? 1 : this.big).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', simplified?1:0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
+    let vao=this.occupantVaos.get(simplified);
+    if (!vao) {
+      this.occupantVbo ??= gl.createBuffer()!;
+      vao=gl.createVertexArray()!;this.occupantVaos.set(simplified,vao);
+      gl.bindVertexArray(vao);
+      this.modelAttribs(model.vbo);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
       for (const a of [3, 4, 5]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
       gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 0);
       gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, 28, 16);
       gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 28, 24);
     }
-    gl.bindVertexArray(this.occupantVao);
+    gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
     gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, this.models.person.count, o.count);
-    this.hud.draws++; this.hud.triangles += (this.models.person.count / 3) * o.count;
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, o.count);
+    this.hud.draws++; this.hud.triangles += (model.count / 3) * o.count;
   }
 
   private buildingVao(vbo: WebGLBuffer): WebGLVertexArrayObject {
@@ -1030,7 +1034,11 @@ export class Renderer {
     this.drawLeaves(cam);
     common(this.programs.agent);
     this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
-    for(const g of this.occupantGroups.values()) this.drawOccupants(this.programs.agent, cam.vp, hide,g);
+    for(const [slot,g] of this.occupantGroups){
+      const b=this.buildings.get(slot);if(!b)continue;
+      const d=Math.hypot(Math.max(b.x*CELL-cam.eye[0],0,cam.eye[0]-(b.x+b.w)*CELL),Math.max(b.z*CELL-cam.eye[2],0,cam.eye[2]-(b.z+b.d)*CELL));
+      this.drawOccupants(this.programs.agent,cam.vp,hide,g,!this.rooms.has(slot)&&d>(this.quality==='low'?18:35));
+    }
     this.bindWorld(common(this.programs.prop));
     this.looseObjects(this.programs.prop, cam.vp);
     this.drawOccupants(this.programs.agent, cam.vp, hide, this.fleet);

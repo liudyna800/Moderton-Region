@@ -5,6 +5,7 @@ import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
 import { RoomLights } from './room-lights';
 import { CitizenMotion } from './citizen-motion';
+import { ActorBatch, indexActorVertices } from './actor-render';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, signalsAt, writeStreets } from './street';
 import { fireVents, smokeSources, type Building } from './buildings';
@@ -12,6 +13,7 @@ import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
 import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, type Vec3 } from './math';
 import { MeshWriter } from './mesh';
+import { meshSpans, visibleSpans,visibleStatic } from './render-spans';
 import * as models from './models';
 import { P, Particles } from './particles';
 import { AGENT_WORDS, OCCUPANT_WORDS, CELL, CHUNK, DEBRIS_WORDS, EVENT_WORDS, EventKind, HEADER, PROJECTILE_WORDS, type Frame, type GameEvent } from './protocol';
@@ -27,7 +29,7 @@ const MOBILE = matchMedia('(pointer:coarse)').matches;
 const SHADOW = MOBILE ? 1024 : 2048;
 
 interface Model { vao: WebGLVertexArrayObject; count: number }
-interface BuildingRange {slot:number; nearAt:number; nearCount:number; farAt:number; farCount:number; x0:number; z0:number; x1:number; z1:number; y0:number; y1:number;}
+interface BuildingRange {slot:number; nearAt:number; nearCount:number; farAt:number; farCount:number; x0:number; z0:number; x1:number; z1:number; y0:number; y1:number; nearClip?:Float32Array; farClip?:Float32Array;}
 interface Chunk {
   x: number; z: number; lo: number; hi: number;
   vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
@@ -76,7 +78,7 @@ export class Renderer {
   private occupantVbo: WebGLBuffer | null = null;
   private readonly occupantVaos=new Map<boolean,WebGLVertexArrayObject>();
   /** Rooms of the buildings next to the camera. */
-  private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number }>();
+  private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number; spans: Float32Array }>();
   private readonly open = new Int32Array(4).fill(-1);
   private readonly from = new Int32Array(4);
   /** Pressure fronts on screen: centre and radius, zero when idle. */
@@ -93,7 +95,7 @@ export class Renderer {
   private alpha = 0;
   private clock = 0;
   private readonly programs: Record<string, Program> = {};
-  private readonly models: Record<string, Model & { data: Float32Array; vbo: WebGLBuffer }> = {};
+  private readonly models: Record<string, Model & { data: Float32Array; vbo: WebGLBuffer; ibo?: WebGLBuffer }> = {};
   private chunks: Chunk[] = [];
   private per = 0;
   private cellTex!: WebGLTexture; private heightTex!: WebGLTexture; private flagTex!: WebGLTexture;
@@ -104,6 +106,8 @@ export class Renderer {
   private readonly motionVbo:WebGLBuffer;
   private readonly occupantMotionVbo:WebGLBuffer;
   private readonly citizenMotion=new CitizenMotion();
+  private actorMotion: Float32Array = new Float32Array(0);
+  private readonly actorPasses: { batch: ActorBatch; words: WebGLBuffer; motion: WebGLBuffer; uploaded: boolean }[];
   private frameTicks=0;
   private get poseTime():number{return ((this.words[0]%3600000)+this.alpha*this.frameTicks)/10;}
   private readonly grids: { vao: WebGLVertexArrayObject; count: number }[] = [];
@@ -146,12 +150,20 @@ export class Renderer {
     for (const [name, m] of Object.entries(build)) {
       const vbo = gl.createBuffer()!, data = new Float32Array(m.data);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      this.models[name] = { vao: this.empty, count: m.count, data, vbo };
+      const indexed = ['person', 'personFar', 'car'].includes(name) ? indexActorVertices(data) : undefined;
+      gl.bufferData(gl.ARRAY_BUFFER, indexed?.vertices ?? data, gl.STATIC_DRAW);
+      let ibo: WebGLBuffer | undefined;
+      if (indexed) {
+        ibo = gl.createBuffer()!;
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indexed.indices, gl.STATIC_DRAW);
+      }
+      this.models[name] = { vao: this.empty, count: m.count, data, vbo, ibo };
     }
     this.agentVbo = gl.createBuffer()!;
     this.motionVbo=gl.createBuffer()!;this.occupantMotionVbo=gl.createBuffer()!;
     this.propVbo = gl.createBuffer()!;
+    this.actorPasses = Array.from({length: 2}, () => ({ batch: new ActorBatch(), words: gl.createBuffer()!, motion: gl.createBuffer()!, uploaded: false }));
 
     this.shadowTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
@@ -289,7 +301,9 @@ export class Renderer {
     const agents = this.words[4] + this.words[5] + this.words[6] + this.words[7];
     gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
     gl.bufferData(gl.ARRAY_BUFFER, this.words, gl.STREAM_DRAW, HEADER, agents * AGENT_WORDS);
-    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);gl.bufferData(gl.ARRAY_BUFFER,this.citizenMotion.update(this.words,this.alpha),gl.STREAM_DRAW);
+    this.actorMotion=this.citizenMotion.update(this.words,this.alpha);
+    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);gl.bufferData(gl.ARRAY_BUFFER,this.actorMotion,gl.STREAM_DRAW);
+    for (const pass of this.actorPasses) { pass.batch.invalidate(); pass.uploaded = false; }
   }
 
   private applyChunks(data: Uint32Array): void {
@@ -600,7 +614,7 @@ export class Renderer {
       Interior.of(b)!.write(this.writer, from, from + 2);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       gl.bufferData(gl.ARRAY_BUFFER, this.writer.data(), gl.DYNAMIC_DRAW);
-      this.rooms.set(b.slot, (r = { b, from, vao, vbo, count: this.writer.count }));
+      this.rooms.set(b.slot, (r = { b, from, vao, vbo, count: this.writer.count, spans: meshSpans(this.writer.data()) }));
     }
   }
 
@@ -658,6 +672,7 @@ export class Renderer {
       vao=gl.createVertexArray()!;this.occupantVaos.set(simplified,vao);
       gl.bindVertexArray(vao);
       this.modelAttribs(model.vbo);
+      if (model.ibo) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, model.ibo);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
       for (const a of [3, 4, 5]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
       gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 0);
@@ -669,7 +684,8 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
     if(inside){gl.bindBuffer(gl.ARRAY_BUFFER,this.occupantMotionVbo);gl.bufferData(gl.ARRAY_BUFFER,o.motion,gl.STREAM_DRAW,0,o.count*4);gl.enableVertexAttribArray(6);gl.vertexAttribDivisor(6,1);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,0);}
     else gl.disableVertexAttribArray(6);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, o.count);
+    if (model.ibo) gl.drawElementsInstanced(gl.TRIANGLES, model.count, gl.UNSIGNED_SHORT, 0, o.count);
+    else gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, o.count);
     this.hud.draws++; this.hud.triangles += (model.count / 3) * o.count;
   }
 
@@ -717,12 +733,13 @@ export class Renderer {
     this.baking.delete(r.id);
     if (asked) this.bakingSlots.delete(asked.slot);
     if (!b || !asked || b.handle !== asked.handle) return;
-    if (r.near && r.far) { b.mesh = { near: r.near, far: r.far }; this.chunkOf(b).dirty = true; }
+    if (r.near && r.far) { b.mesh = { near: r.near, far: r.far,nearClip:r.nearClip,farClip:r.farClip }; this.chunkOf(b).dirty = true; }
     if (r.wreck && b.hurt) {
       if (!b.wreck) { const vbo = gl.createBuffer()!; b.wreck = { vbo, vao: this.buildingVao(vbo), count: 0 }; }
       gl.bindBuffer(gl.ARRAY_BUFFER, b.wreck.vbo);
       gl.bufferData(gl.ARRAY_BUFFER, r.wreck, gl.DYNAMIC_DRAW);
       b.wreck.count = r.wreck.length / MeshWriter.STRIDE;
+      b.wreck.spans = r.wreckSpans;
     }
   }
 
@@ -771,7 +788,7 @@ export class Renderer {
       const list=[...c.slots].map(slot=>this.buildings.get(slot)).filter((b):b is Building=>!!b?.mesh);
       // If replacement geometry has the same lengths, patch precisely the
       // affected building's two vertex ranges. Its neighbours are untouched.
-      const bounds=(b:Building)=>({x0:b.x*CELL-4,z0:b.z*CELL-4,x1:(b.x+b.w)*CELL+4,z1:(b.z+b.d)*CELL+4,y0:b.y-3,y1:b.y+b.floors*3+30});
+      const bounds=(b:Building)=>({x0:b.x*CELL-4,z0:b.z*CELL-4,x1:(b.x+b.w)*CELL+4,z1:(b.z+b.d)*CELL+4,y0:b.y-3,y1:b.y+b.floors*3+30,nearClip:b.mesh?.nearClip,farClip:b.mesh?.farClip});
       if (c.vbo && sameMeshLayout(c.ranges,list.map(b=>({slot:b.slot,mesh:b.mesh!})),MeshWriter.STRIDE)) {
         gl.bindBuffer(gl.ARRAY_BUFFER,c.vbo);
         for (let k=0;k<list.length;k++) {
@@ -981,9 +998,20 @@ export class Renderer {
     gl.uniform3fv(p.loc('u_uniform'), this.uniforms);
     gl.vertexAttrib1f(5, -999);
     const names = ['person', 'personFar', 'car', 'tank'];
+    const pass = this.actorPasses[p === this.programs.agentShadow ? 1 : 0], batch = pass.batch;
+    batch.select(this.words, this.actorMotion, vp, this.alpha, this.big, this.ground, classes);
+    const available = classes.reduce((n,k) => n + (k < 3 ? this.words[4 + k] : 0), 0);
+    const packed = batch.total < available;
+    if (packed && batch.total && (batch.changed || !pass.uploaded)) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, pass.words);
+      gl.bufferData(gl.ARRAY_BUFFER, batch.words, gl.STREAM_DRAW, 0, batch.total * AGENT_WORDS);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pass.motion);
+      gl.bufferData(gl.ARRAY_BUFFER, batch.motion, gl.STREAM_DRAW, 0, batch.total * 4);
+      pass.uploaded = true;
+    } else if (batch.changed) pass.uploaded = false;
     let offset = 0;
     for (let k = 0; k < 4; k++) {
-      const count = this.words[4 + k];
+      const count = packed && k < 3 ? batch.counts[k] : this.words[4 + k];
       if (count && classes.includes(k)) {
         const model = this.models[names[k]];
         let vao = this.agentVaos.get(names[k]);
@@ -991,23 +1019,26 @@ export class Renderer {
           this.agentVaos.set(names[k], (vao = gl.createVertexArray()!));
           gl.bindVertexArray(vao);
           this.modelAttribs(model.vbo);
+          if (model.ibo) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, model.ibo);
           for (const a of [3, 4, 6]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
         }
         gl.bindVertexArray(vao);
-        this.agentPointers(offset);
+        if (packed && k < 3) this.agentPointers(batch.starts[k], pass.words, pass.motion);
+        else this.agentPointers(offset);
         p.i('u_class', k);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, count);
+        if (model.ibo) gl.drawElementsInstanced(gl.TRIANGLES, model.count, gl.UNSIGNED_SHORT, 0, count);
+        else gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, count);
         this.hud.draws++; this.hud.triangles += (model.count / 3) * count;
       }
-      offset += count;
+      offset += this.words[4 + k];
     }
   }
-  private agentPointers(first: number): void {
+  private agentPointers(first: number, words = this.agentVbo, motion = this.motionVbo): void {
     const gl = this.gl, s = AGENT_WORDS * 4;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
+    gl.bindBuffer(gl.ARRAY_BUFFER, words);
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, s, first * s);
     gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, s, first * s + 16);
-    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,first*16);
+    gl.bindBuffer(gl.ARRAY_BUFFER,motion);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,first*16);
   }
 
   /** Projectiles and debris: few enough to interpolate on the CPU. */
@@ -1135,15 +1166,16 @@ export class Renderer {
           }
           runs.sort((a,b)=>a.at-b.at);let at=-1,count=0;
           for(const r of runs){if(at+count===r.at){count+=r.count;}else{draw(at,count);at=r.at;count=r.count;}}draw(at,count);
-        }else draw(far?c.farAt:0,far?c.farCount:c.count);
+        }else for(const r of visibleStatic(vp,c.ranges,far,far?c.farAt:0,far?c.farCount:c.count))draw(r.at,r.count);
         if (far || p === this.programs.buildingShadow) continue;
         for (const slot of c.slots) {
           const b=this.buildings.get(slot),w=b?.wreck;
           if (!w?.count||!b) continue;
           if(closeView&&!visible(vp,b.x*CELL-4,b.y-4,b.z*CELL-4,(b.x+b.w)*CELL+4,b.y+b.floors*3+10,(b.z+b.d)*CELL+4))continue;
+          const runs=visibleSpans(vp,w.spans,w.count);
+          if(!runs.length)continue;
           gl.bindVertexArray(w.vao);
-          gl.drawArrays(gl.TRIANGLES, 0, w.count);
-          this.hud.draws++; this.hud.triangles += w.count / 3;
+          for(const r of runs)draw(r.at,r.count);
         }
       }
     };
@@ -1192,9 +1224,10 @@ export class Renderer {
     this.programs.building.i('u_roomMeta',8).i('u_roomBits',9);
     build(seen, this.programs.building, cam.vp);
     for (const r of this.rooms.values()) {
+      const runs=visibleSpans(cam.vp,r.spans,r.count);
+      if(!runs.length)continue;
       gl.bindVertexArray(r.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, r.count);
-      this.hud.draws++; this.hud.triangles += r.count / 3;
+      for(const run of runs){gl.drawArrays(gl.TRIANGLES,run.at,run.count);this.hud.draws++;this.hud.triangles+=run.count/3;}
     }
     this.drawLeaves(cam);
     common(this.programs.agent);

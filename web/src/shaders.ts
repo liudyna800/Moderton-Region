@@ -263,9 +263,13 @@ void main(){
   else if(v_mat==14){vec2 t=v_p.xz/.45;alb*=(.92+.1*h21(floor(t)))*mix(.72,1.,smoothstep(0.,.035,min(min(fract(t.x),1.-fract(t.x)),min(fract(t.y),1.-fract(t.y)))));}
   else alb*=.95+.07*ns(q*3.);
   vec3 to=vec3(v_uv.x,1.7,v_uv.y);float reach=dot(v_uv,v_uv);
+  // Indoor ambient light is continuous across module boundaries. Bit 8 means
+  // damaged interior / missing fixture, not an aperture to the sky: even a
+  // suspended tile hanging under an intact concrete slab used to receive
+  // extra daylight, producing a bright rectangular patch across the corridor.
+  // Keep real material, normal and occupancy-driven lamp differences instead.
   vec3 l=mix(u_groundCol,u_skyCol,.55)*(.42+.12*n.x+.08*n.z);
   float day=1.-u_night;
-  if((v_dmg&8)!=0)l+=(u_skyCol*.55+u_sunCol*.16)*(.7+.3*n.y);
   // Interior surfaces and distant windows consult exactly the same room state.
   bool on=power&&roomLamp(v_p.xz+v_uv,v_p.y);
   if(on&&(v_dmg&72)!=8)l+=vec3(1.,.84,.62)*mix(.95,.5,day)*(max(dot(n,normalize(to)),0.)*.75+.4)/(1.+reach*.13);

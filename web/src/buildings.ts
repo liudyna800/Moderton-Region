@@ -24,9 +24,9 @@ export interface Building {
   /** Torn walls and disorder, a byte per module: bits 0-1 mess, 2-5 outer walls N, E, S, W, 6 partitions, 7 floor. */
   scars: Uint8Array;
   /** Vertices of the last build: near and far. */
-  mesh?: { near: Uint8Array; far: Uint8Array };
+  mesh?: { near: Uint8Array; far: Uint8Array; nearClip?:Float32Array; farClip?:Float32Array };
   /** Rooms seen through the damage, ready to be drawn. */
-  wreck?: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number };
+  wreck?: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number; spans?: Float32Array };
   /** What has to be built again; the old picture stays until then. */
   shellDue?: boolean;
   roomsDue?: boolean;

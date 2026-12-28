@@ -23,7 +23,11 @@ type Point = (f32, f32);
 /// Reused sparse-linked grid: one cell lookup per walking step instead of eighteen tree lookups.
 /// Cars may move later in the tick, so their indexed bounds include the maximum step margin.
 #[derive(Default)]
-pub(crate) struct PedestrianObstacles { heads:Vec<u32>, links:Vec<(u32,u32)>, touched:Vec<usize>, tick:Option<u32> }
+pub(crate) struct PedestrianObstacles {
+    heads:Vec<u32>, links:Vec<(u32,u32)>, touched:Vec<usize>, tick:Option<u32>,
+    private_heading:Vec<(u32,Point)>,
+}
+
 impl PedestrianObstacles {
     fn reset(&mut self,n:usize,tick:u32){
         if self.heads.len()!=n {self.heads=vec![u32::MAX;n];self.touched.clear();}
@@ -37,9 +41,55 @@ impl PedestrianObstacles {
             }
         }
     }
+    /// Parked cars keep the same yaw over many ticks. Cache its exact trig
+    /// result; check the angle bits again at query time because an earlier
+    /// driver may have turned since the beginning-of-tick survey.
+    fn update_private_heading(&mut self,id:usize,yaw:f32){
+        let bits=yaw.to_bits();
+        if let Some(entry)=self.private_heading.get_mut(id){
+            if entry.0!=bits{*entry=(bits,yaw.sin_cos());}
+        }else{self.private_heading.push((bits,yaw.sin_cos()));}
+    }
+    fn private_heading(&self,id:usize,yaw:f32)->Point{
+        self.private_heading.get(id).filter(|e|e.0==yaw.to_bits()).map_or_else(||yaw.sin_cos(),|e|e.1)
+    }
     fn iter(&self,cell:usize)->impl Iterator<Item=u32>+'_ {
         let mut head=self.heads.get(cell).copied().unwrap_or(u32::MAX);
         std::iter::from_fn(move||{let &(id,next)=self.links.get(head as usize)?;head=next;Some(id)})
+    }
+}
+
+/// Dense lookup into a pool of occupied pedestrian cells. Cell lists preserve
+/// insertion order, just as the former BTreeMap did; neither walkers nor
+/// collision samples are dropped. Only touched cells are reset between ticks.
+#[derive(Default)]
+pub(crate) struct PedestrianCells {
+    index: Vec<u32>,
+    lists: Vec<Vec<u32>>,
+    touched: Vec<usize>,
+}
+impl PedestrianCells {
+    pub(crate) fn reset(&mut self, size:usize) {
+        if self.index.len()!=size {
+            self.index.clear();self.index.resize(size,u32::MAX);
+            self.touched.clear();
+        }else{
+            for k in self.touched.drain(..){self.index[k]=u32::MAX;}
+        }
+    }
+    pub(crate) fn get(&self,k:&usize)->Option<&Vec<u32>> {
+        let id=*self.index.get(*k)?;
+        self.lists.get(id as usize)
+    }
+    pub(crate) fn cell_mut(&mut self,k:usize)->&mut Vec<u32> {
+        if k>=self.index.len(){self.index.resize(k+1,u32::MAX);}
+        let id=self.index[k];
+        if id!=u32::MAX{return &mut self.lists[id as usize];}
+        let id=self.touched.len();
+        self.touched.push(k);self.index[k]=id as u32;
+        if id==self.lists.len(){self.lists.push(Vec::new());}
+        self.lists[id].clear();
+        &mut self.lists[id]
     }
 }
 
@@ -812,7 +862,7 @@ impl World {
             if id&0x8000_0000==0 {
                 let Some(car)=self.traffic.vehicles.get(id as usize)else{return true};
                 if (car.x-to.0).abs()>3.5||(car.z-to.1).abs()>3.5{return true;}
-                let(s,c)=car.heading.sin_cos();let gap=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);((x*c-z*s).abs()-1.20).max((x*s+z*c).abs()-2.42)};
+                let(s,c)=self.pedestrian_obstacles.private_heading(id as usize,car.heading);let gap=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);((x*c-z*s).abs()-1.20).max((x*s+z*c).abs()-2.42)};
                 let end=gap(to);let start=gap(from);
                 if end<0.0&&(start>=0.0||end<=start+0.00001){return false;}
                 if start>=0.0&&end>=0.0&&gap(midpoint)<0.0{return false;}
@@ -1097,9 +1147,11 @@ impl World {
                 +if forward_clear(desired){1.05}else{0.0}-if soft_block||meeting{0.85}else{0.0};
             best=Some((score,desired));
         }
+        static ANGLES:std::sync::OnceLock<[[Point;2];9]>=std::sync::OnceLock::new();
+        let angles=ANGLES.get_or_init(||[0.40f32,0.68,0.94,1.22,1.57,1.96,2.35,2.72,3.14].map(|angle|[(angle*1.0).sin_cos(),(angle*-1.0).sin_cos()]));
         for factor in [1.0f32,0.55,0.28]{
-            for angle in [0.40f32,0.68,0.94,1.22,1.57,1.96,2.35,2.72,3.14]{for sign in [side,-side]{
-                let (s,q)=(angle*sign).sin_cos();
+            for pair in angles{for sign in [side,-side]{
+                let (s,q)=pair[(sign<0.0) as usize];
                 // The higher-priority resident advances, the other resident
                 // moves aside or backs into a pocket. Both never retreat
                 // simply because they happened to share a timer.
@@ -1155,7 +1207,7 @@ impl World {
     pub(crate) fn register_foot_exit(&mut self,i:usize){
         let p=&self.people[i];
         if let Some(k)=self.map.at(p.x,p.z){
-            let ids=self.pedestrian_cells.entry(k).or_default();
+            let ids=self.pedestrian_cells.cell_mut(k);
             if !ids.contains(&(i as u32)){ids.push(i as u32);}
         }
     }
@@ -1289,10 +1341,14 @@ impl World {
 
     /// Index only people actually on foot, once per simulation tick. Cars look locally rather than scanning city population.
     pub(crate) fn index_pedestrians(&mut self) {
-        self.pedestrian_cells.clear();
+        self.pedestrian_cells.reset(self.map.n*self.map.n);
         self.service_cells.clear();
         self.pedestrian_obstacles.reset(self.map.n*self.map.n,self.tick);
-        for (id,car) in self.traffic.vehicles.iter().enumerate(){self.pedestrian_obstacles.insert(&self.map,car.x,car.z,5.7,id as u32);}
+        self.pedestrian_obstacles.private_heading.truncate(self.traffic.vehicles.len());
+        for (id,car) in self.traffic.vehicles.iter().enumerate(){
+            self.pedestrian_obstacles.update_private_heading(id,car.heading);
+            self.pedestrian_obstacles.insert(&self.map,car.x,car.z,5.7,id as u32);
+        }
         for (id,car) in self.services.fleet.iter().enumerate().filter(|(_,car)|car.phase!=crate::services::Phase::Unload) {
             if let Some(k)=self.map.at(car.x,car.z) { self.service_cells.entry(k).or_default().push(id); }
             self.pedestrian_obstacles.insert(&self.map,car.x,car.z,7.5,id as u32|0x8000_0000);
@@ -1300,7 +1356,7 @@ impl World {
         for &i in &self.movers {
             let c = &self.people[i as usize];
             if c.alive && c.ride == Ride::Foot && matches!(c.state, State::Moving | State::Possessed | State::Duty) {
-                if let Some(k) = self.map.at(c.x, c.z) { self.pedestrian_cells.entry(k).or_default().push(i); }
+                if let Some(k) = self.map.at(c.x, c.z) { self.pedestrian_cells.cell_mut(k).push(i); }
             }
         }
     }
@@ -2334,5 +2390,42 @@ mod pedestrian_tests {
         w.drive(id,ahead.0,ahead.1,yaw,false); w.index_pedestrians();
         assert!(w.pedestrian_ahead(0,center,yaw,(center.0+0.55*s,center.1+0.55*c),yaw));
         assert!(!w.pedestrian_ahead(0,center,yaw,(center.0-0.55*s,center.1-0.55*c),yaw));
+    }
+}
+
+#[cfg(test)]
+mod pedestrian_cache_tests {
+    use super::*;
+    #[test]
+    fn cell_index_preserves_order_and_clears_without_stale_bodies() {
+        let mut cells=PedestrianCells::default();
+        cells.reset(100);
+        cells.cell_mut(17).extend([9,2]);
+        cells.cell_mut(81).push(4);
+        cells.cell_mut(17).push(1);
+        assert_eq!(cells.get(&17).unwrap(),&[9,2,1]);
+        let capacity=cells.lists[0].capacity();
+        cells.reset(100);
+        assert!(cells.get(&17).is_none());
+        assert!(cells.get(&81).is_none());
+        cells.cell_mut(51).push(7);
+        assert_eq!(cells.get(&51).unwrap(),&[7]);
+        assert_eq!(cells.lists[0].capacity(),capacity);
+        cells.reset(25);
+        assert!(cells.get(&51).is_none());
+        cells.cell_mut(2).extend([6,3]);
+        assert_eq!(cells.get(&2).unwrap(),&[6,3]);
+    }
+    #[test]
+    fn heading_cache_checks_live_angle_after_a_car_turns() {
+        let mut index=PedestrianObstacles::default();
+        for yaw in [0.0f32,-0.0,0.13,-1.2,2.1] {
+            index.update_private_heading(0,yaw);
+            for q in [yaw,-0.0,0.0,2.53] {
+                let actual=index.private_heading(0,q);
+                let expected=q.sin_cos();
+                assert_eq!((actual.0.to_bits(),actual.1.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
+            }
+        }
     }
 }

@@ -34,7 +34,7 @@ pub struct World {
     #[serde(skip)]
     pub(crate) admissions: crate::people::Admissions,
     #[serde(skip)]
-    pub(crate) pedestrian_cells: BTreeMap<usize, Vec<u32>>,
+    pub(crate) pedestrian_cells: crate::traffic::PedestrianCells,
     #[serde(skip)]
     pub(crate) service_cells: BTreeMap<usize, Vec<usize>>,
     #[serde(skip)]
@@ -103,7 +103,7 @@ impl World {
             indoor_journeys: BTreeMap::new(),
             routines: Vec::new(),
             admissions: Default::default(),
-            pedestrian_cells: BTreeMap::new(),
+            pedestrian_cells: Default::default(),
             service_cells: BTreeMap::new(),
             pedestrian_obstacles: Default::default(),
             cfg: Config::default(),

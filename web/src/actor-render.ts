@@ -1,0 +1,94 @@
+import { AGENT_WORDS, HEADER } from './protocol';
+import type { Mat4 } from './math';
+
+/** Deduplicate only bit-identical attributes, preserving triangle order, flat
+ * material/limb tags and normals (including hard edges). This lets the post-
+ * transform vertex cache reuse expensive animated vertex shader results. */
+export function indexActorVertices(data: Float32Array): { vertices: Float32Array; indices: Uint16Array } | undefined {
+  const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
+  const unique = new Map<string, number>(), vertices = new Uint32Array(data.length), indices = new Uint16Array(data.length / 8);
+  let n = 0;
+  for (let at = 0, i = 0; at < bits.length; at += 8, i++) {
+    const key = bits.subarray(at, at + 8).join(',');
+    let k = unique.get(key);
+    if (k === undefined) {
+      // The all-ones index is reserved by WebGL2 primitive restart.
+      if (n >= 65535) return undefined;
+      k = n++; unique.set(key, k);
+      vertices.set(bits.subarray(at, at + 8), k * 8);
+    }
+    indices[i] = k;
+  }
+  return { vertices: new Float32Array(vertices.buffer, 0, n * 8), indices };
+}
+
+/** Stable, reusable per-pass instance selection. Nothing feeds back to the
+ * authoritative simulation or its motion history. All six words, including
+ * packed uint metadata, and all animation parameters are copied unchanged. */
+export class ActorBatch {
+  words = new Uint32Array(0);
+  motion = new Float32Array(0);
+  readonly counts = new Uint32Array(3);
+  readonly starts = new Uint32Array(3);
+  private selection = new Uint32Array(0);
+  private planes = new Float64Array(24);
+  private snapshot: Uint32Array | undefined;
+  private count = 0;
+  total = 0;
+  changed = true;
+  /** A conservative sphere around every articulated pose. Cull the whole
+   * sphere, never the actor origin alone. Keep space for the terrain kerb,
+   * float32 GPU roundoff and all heading changes. The car bound includes the
+   * full rotated body. People scale with pixel mode's existing enlargement. */
+  select(words: Uint32Array, motion: Float32Array, vp: Mat4, alpha: number, big: number,
+    ground: (x: number, z: number) => number, classes: number[]): void {
+    const total = words[4] + words[5] + words[6];
+    if (this.selection.length < total) {
+      const cap = Math.max(total, this.selection.length * 2, 256);
+      const s = new Uint32Array(cap); s.set(this.selection); this.selection = s;
+      this.words = new Uint32Array(cap * AGENT_WORDS); this.motion = new Float32Array(cap * 4);
+      this.snapshot = undefined;
+    }
+    this.changed = this.snapshot !== words;
+    const f = new Float32Array(words.buffer, words.byteOffset, words.length);
+    const p = this.planes;
+    for (let k = 0; k < 6; k++) {
+      const j = k >> 1, s = k & 1 ? -1 : 1, at = k * 4;
+      const nx = vp[3] + s * vp[j], ny = vp[7] + s * vp[4 + j], nz = vp[11] + s * vp[8 + j];
+      const length = Math.hypot(nx, ny, nz) || 1;
+      p[at] = nx / length; p[at + 1] = ny / length; p[at + 2] = nz / length; p[at + 3] = (vp[15] + s * vp[12 + j]) / length;
+    }
+    let n = 0, first = 0;
+    for (let k = 0; k < 3; k++) {
+      const count = words[4 + k];
+      this.starts[k] = n;
+      if (classes.includes(k)) {
+        const radius = k === 2 ? 3.4 : 3.5 * big + .4;
+        for (let index = first; index < first + count; index++) {
+          const at = HEADER + AGENT_WORDS * index;
+          const x = f[at] + (f[at + 2] - f[at]) * alpha, z = f[at + 1] + (f[at + 3] - f[at + 1]) * alpha;
+          const y = ground(x, z);
+          let keep = true;
+          for (let q = 0; q < 24; q += 4) {
+            if (p[q] * x + p[q + 1] * y + p[q + 2] * z + p[q + 3] < -radius) { keep = false; break; }
+          }
+          if (!keep) continue;
+          if (!this.changed && this.selection[n] !== index) this.changed = true;
+          this.selection[n++] = index;
+        }
+      }
+      this.counts[k] = n - this.starts[k];
+      first += count;
+    }
+    this.changed ||= this.count !== n;
+    this.count = n; this.total = n; this.snapshot = words;
+    if (this.changed) {
+      for (let i = 0; i < n; i++) {
+        const index = this.selection[i], at = HEADER + index * AGENT_WORDS;
+        for (let j = 0; j < AGENT_WORDS; j++) this.words[i * AGENT_WORDS + j] = words[at + j];
+        for (let j = 0; j < 4; j++) this.motion[i * 4 + j] = motion[index * 4 + j];
+      }
+    }
+  }
+  invalidate(): void { this.snapshot = undefined; }
+}

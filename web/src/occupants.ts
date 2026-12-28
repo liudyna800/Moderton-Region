@@ -137,7 +137,12 @@ export class Occupants {
       const j:Journey={phase:list[k+4],start:list[k+5],end:list[k+6],from:floats[k+7],floor:list[k+8]};
       let p=this.people.get(id);
       if(!p) {
-        const spot=this.choose(id,act,0,info,j.floor) ?? this.waitingSpot(id);
+        // A departing occupant may need a standing point in a damaged
+        // room to reconstruct the actual descent from an old roster.
+        // Never place an arriving worker at a damaged workstation.
+        const spot=this.choose(id,act,0,info,j.floor)
+          ?? (j.phase===2||j.phase===3?this.choose(id,Act.Leave,0,info,j.floor):null)
+          ?? this.waitingSpot(id);
         p={x:spot.x,y:spot.y,z:spot.z,heading:spot.heading,pose:STAND,info,act,spot,path:[],journey:j,route:[],seen:this.stamp,fresh:!!j.phase};
         this.people.set(id,p);
         this.taken.reserve(id,spot);
@@ -146,7 +151,12 @@ export class Occupants {
         const was=p.journey.phase;
         if(changed) {
           const same=inside.spotsOnFloor(p.spot.floor).filter(s=>s.cell===p!.spot.cell&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
-          if(same&&this.taken.free(same,id)){p.spot=same;this.taken.reserve(id,same);if(p.local){p.local=undefined;p.path=[];this.send(p,same,id);}}
+          const unsafe=(act===Act.Work||act===Act.Study)&&!inside.fit(p.spot.cell,p.spot.floor);
+          if(unsafe&&!j.phase){
+            const next=this.choose(id,act,0,info,j.floor);
+            if(next)this.send(p,next,id);
+          }
+          else if(same&&this.taken.free(same,id)){p.spot=same;this.taken.reserve(id,same);if(p.local){p.local=undefined;p.path=[];this.send(p,same,id);}}
           else if(this.taken.free(p.spot,id)&&inside.present(p.spot.cell,p.spot.floor)&&Interior.step([inside],p.spot.x,p.spot.z,p.spot.y,()=>inside.b.y)!==null){this.taken.reserve(id,p.spot);}
           else if(!j.phase){const next=this.choose(id,act,0,info,j.floor);if(next)this.send(p,next,id);}
         }
@@ -173,6 +183,11 @@ export class Occupants {
           const next=this.choose(id,act,0,info,j.floor);
           if(next && next!==p.spot)this.send(p,next,id);
         }
+      }
+      if((act===Act.Work||act===Act.Study)&&!inside.fit(p.spot.cell,p.spot.floor)&&!j.phase&&!p.local){
+        const next=this.choose(id,act,0,info,j.floor);
+        if(next)this.send(p,next,id);
+        else {p.spot={...p.spot,use:'stand',seated:false};p.pose=STAND;}
       }
       p.act=act;p.info=info;p.journey=j;p.seen=this.stamp;
       if(j.phase && !p.route.length)p.route=this.doorRoute(p.spot);
@@ -229,7 +244,9 @@ export class Occupants {
     const desired=room?.floor??Math.min(i.top,floor);
     const flat=info&4095,flats=i.flats(),ownFlat=flat&&flats.length?flats[(flat-1)%flats.length]:undefined;
     const privateCell=(c:number,y:number)=>{if(!ownFlat)return true;const r=i.room(c,y);return !!r&&(r.unit<=0||y===ownFlat[0]&&r.unit===ownFlat[1]);};
-    const primary=(room?.cells??[]).filter(c=>privateCell(c,desired));
+    const working=act===Act.Work||act===Act.Study;
+    const usable=(c:number,y:number)=>privateCell(c,y)&&(!working||i.fit(c,y));
+    const primary=(room?.cells??[]).filter(c=>usable(c,desired));
     const free=(s:Spot)=>this.taken.free(s,id);
     const pick=(list:Spot[],randomHeading=false):Spot|null=>{
       if(!list.length)return null;const start=h%list.length;
@@ -238,14 +255,14 @@ export class Occupants {
     };
     // Search the assigned room first. A different chair is not a different resident.
     let own=i.spotsOnFloor(desired).filter(s=>primary.includes(s.cell));
-    if(act===Act.Work||act===Act.Study){const good=own.filter(s=>i.fit(s.cell,s.floor));if(good.length)own=good;}
+
     if(i.b.style===12&&(act===Act.Work||act===Act.Study)){
       const use=act===Act.Work?'work':'study';
       // Fill the assigned classroom first, then other suitable work/lesson
       // anchors; a teacher should not occupy a pupil desk or vice versa.
       let s=pick(own.filter(p=>p.use===use));if(s)return s;
       for(const y of [desired,...Array.from({length:i.top+1},(_,n)=>n).filter(n=>n!==desired)]){
-        s=pick(i.spotsOnFloor(y).filter(p=>p.use===use));if(s)return s;
+        s=pick(i.spotsOnFloor(y).filter(p=>p.use===use&&usable(p.cell,p.floor)));if(s)return s;
       }
       own=own.filter(p=>p.use!=='study'&&p.use!=='work');
     }
@@ -261,14 +278,14 @@ export class Occupants {
     // Overflow uses an actual free floor position, not the same centre of one
     // hall. Other rooms/floors are searched only when the intended room is full.
     if(ownFlat){
-      const [y,unit]=ownFlat,ownCells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&i.room(c,y)?.unit===unit&&!(y===desired&&primary.includes(c)));
+      const [y,unit]=ownFlat,ownCells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&usable(c,y)&&i.room(c,y)?.unit===unit&&!(y===desired&&primary.includes(c)));
       for(const use of wants){s=pick(i.spotsOnFloor(y).filter(p=>ownCells.includes(p.cell)&&p.use===use));if(s)return s;}
       s=standing(ownCells,y);if(s)return s;
       s=pick(i.spotsOnFloor(y).filter(p=>ownCells.includes(p.cell)));if(s)return s;
     }
     const levels=[desired,...Array.from({length:i.top+1},(_,y)=>y).filter(y=>y!==desired).sort((a,b)=>Math.abs(a-desired)-Math.abs(b-desired))];
     for(const y of levels){
-      const cells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&c!==i.stairs&&privateCell(c,y)&&(!ownFlat||i.room(c,y)!.unit<=0)&&(y!==desired||!primary.includes(c)));
+      const cells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&c!==i.stairs&&usable(c,y)&&(!ownFlat||i.room(c,y)!.unit<=0)&&(y!==desired||!primary.includes(c)));
       // Preserve private-room assignment first, then find genuinely free space.
       const chairs=i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)&&p.seated);
       if(act===Act.Shelter&&(h&3)===0){s=pick(chairs);if(s)return s;}

@@ -40,10 +40,13 @@ pub(crate) fn carriageway(map:&Map,cell:usize,point:(f32,f32))->bool{
     let (x,z)=(point.0-cx,point.1-cz);
     let (a,b)=(x.abs(),z.abs());
     const ROAD:f32=3.6;const ROUND:f32=1.6;
+    if a<ROAD&&b<ROAD{return true;}
+    // No road arm extends into the far diagonal of the pavement.
+    if a>=ROAD+ROUND&&b>=ROAD{return false;}
+    if b>=ROAD+ROUND&&a>=ROAD{return false;}
     let f=map.road_mask(cell);
     let horizontal=f&(if x>0.0{2}else{8})!=0;
     let vertical=f&(if z>0.0{4}else{1})!=0;
-    if a<ROAD&&b<ROAD{return true;}
     if a<ROAD{return vertical;}
     if b<ROAD{return horizontal;}
     let corner=ROAD+ROUND;

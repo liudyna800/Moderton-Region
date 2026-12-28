@@ -396,7 +396,7 @@ impl World {
     fn index_departure(&mut self,i:usize){
         let c=&self.people[i];
         if c.alive&&c.ride==Ride::Foot&&matches!(c.state,State::Moving|State::Possessed|State::Duty){
-            if let Some(k)=self.map.at(c.x,c.z){self.pedestrian_cells.entry(k).or_default().push(i as u32);}
+            if let Some(k)=self.map.at(c.x,c.z){self.pedestrian_cells.cell_mut(k).push(i as u32);}
         }
     }
     fn prepare_crowd(&mut self) {
@@ -445,8 +445,50 @@ impl World {
             matches!(self.def(b).role,Role::CityHall|Role::School|Role::Shop|Role::Meal)&&
             self.def(b).style!=crate::traffic::DEALER&&self.open_now(b)
     }
+    /// Civilian venues temporarily suspend ordinary activities when a room is
+    /// structurally unsafe or unfurnished. The simulation stores bays rather
+    /// than the web's detailed room plan, so closure is conservative: a badly
+    /// damaged bay closes an ordinary workplace until repairs are complete.
+    /// A lost window is not the same as a cracked pane. Planned voids, minor
+    /// scuffs and ordinary dirt do not close the venue.
+    fn civilian_venue_closed(&self,h:Handle, b:&Building)->bool {
+        let def=self.def(b);
+        if !matches!(def.role,Role::Shop|Role::Meal|Role::School|Role::CityHall|Role::Government|Role::Producer)
+            || b.kind==kind::ARMS_FACTORY || b.kind==kind::BUILDERS {return false;}
+        if b.progress<1.0 || b.fire>0.0 {return true;}
+        if self.scars.get(&(slot(h) as u32)).is_some_and(|s|s.iter().any(|&v| v&3>=2 || v&252!=0)) {return true;}
+        let Some(d)=&b.damage else{return false;};
+        if d.glass.iter().any(|&v|(0..4).any(|side|v>>(side*2)&3==2)){return true;}
+        let g=b.grid();
+        d.hp.iter().enumerate().any(|(k,&hp)|hp<128&&crate::destruction::shape(
+            def.style,b.seed,g.nx,g.nz,g.floors,k%g.nx,k/(g.nx*g.nz),k/g.nx%g.nz))
+    }
+    fn ordinary_activity(act:Act)->bool {
+        matches!(act,Act::Work|Act::Study|Act::Shop|Act::Eat|Act::Leisure)
+    }
+    fn activity_closed(&self,h:Handle,act:Act)->bool {
+        Self::ordinary_activity(act)&&self.b(h).is_some_and(|b| self.civilian_venue_closed(h,b))
+    }
+    /// Do not wait until the end of a multi-hour shift to leave a damaged
+    /// workplace. Reuse the normal physical exit, preserving occupants until
+    /// they cross the door and retaining jobs for when the venue reopens.
+    fn leave_closed_venues(&mut self) {
+        let closed:BTreeSet<_>=self.buildings.iter().enumerate().filter_map(|(i,b)|{
+            if !b.alive||b.occupants==0||b.damage.is_none()&&b.fire<=0.0&&!self.scars.contains_key(&(i as u32)){return None;}
+            let h=self.bh(i);
+            self.civilian_venue_closed(h,b).then_some(h)
+        }).collect();
+        if closed.is_empty(){return;}
+        for i in 0..self.people.len() {
+            let p=&self.people[i];
+            if !p.alive||p.state!=State::Inside||!Self::ordinary_activity(p.act)||!closed.contains(&p.place) {continue;}
+            if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|matches!(j.phase,2|3)){continue;}
+            self.start_exit(i,0,Act::Home,false,0);
+        }
+    }
     fn allowed_destination(&self,i:usize,to:Handle,act:Act)->bool{
         let Some(b)=self.b(to)else{return false;};
+        if self.activity_closed(to,act){return false;}
         let p=&self.people[i];
         let invited_guest_inside=p.state==State::Inside&&p.place==to&&self.resident_invitation(i,to);
         if act==Act::Visit&&!self.valid_visit(i,to)&&!invited_guest_inside{return false;}
@@ -575,6 +617,7 @@ impl World {
         // Before the first scheduled exit: test the actual exterior occupancy,
         // and register each new body so adjacent buildings cannot overlap it.
         self.index_pedestrians();
+        if self.tick%30==0 {self.leave_closed_venues();}
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
         due.sort_unstable();
         due.dedup();
@@ -593,6 +636,10 @@ impl World {
             } else if c.wake == self.tick && c.goal != 0 {
                 self.depart(i as usize);
             } else if c.wake == self.tick {
+                if self.activity_closed(c.place,c.act) {
+                    self.start_exit(i as usize,0,Act::Home,false,0);
+                    continue;
+                }
                 self.finish_activity(i as usize);
                 if self.people[i as usize].alive && self.people[i as usize].state != State::Corpse {
                     self.decide(i as usize);
@@ -736,6 +783,11 @@ impl World {
             }
             return;
         };
+        if self.tick%30==i as u32%30 && self.activity_closed(goal,self.people[i].act) {
+            self.clear_destination(i);
+            self.decide(i);
+            return;
+        }
         if self.people[i].place == goal {
             return self.stroll(i, goal);
         }
@@ -1495,14 +1547,14 @@ impl World {
             for k in 0..n {
                 let j = c.buildings[(start+k)%n] as usize;
                 let b = &self.buildings[j];
-                if b.alive && self.def(b).role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 && self.open_now(b) {return self.bh(j);}
+                if b.alive && self.def(b).role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 && self.open_now(b) && !self.civilian_venue_closed(self.bh(j),b) {return self.bh(j);}
             }
             return 0;
         }
         c.buildings.iter().filter_map(|&j| {
             let b = self.buildings.get(j as usize)?;
             let d = self.def(b);
-            if !b.alive || d.role != role || d.style == crate::traffic::DEALER || b.progress < 1.0 || b.fire > 0.0 || b.integrity() < 0.55 || !self.open_now(b) { return None; }
+            if !b.alive || d.role != role || d.style == crate::traffic::DEALER || b.progress < 1.0 || b.fire > 0.0 || b.integrity() < 0.55 || !self.open_now(b) || self.civilian_venue_closed(self.bh(j as usize),b) { return None; }
             let distance = (p.x-b.door.0).hypot(p.z-b.door.1);
             let crowd = b.occupants.saturating_sub(b.on_duty) as f32 / (b.w as f32 * b.d as f32 * b.floors.max(1) as f32).max(1.0);
             let score = distance + crowd * 8.0 + (hash(p.seed ^ j) % 31) as f32 * 0.5;
@@ -1634,7 +1686,7 @@ impl World {
 
     pub fn on_shift(&self, i: usize) -> bool {
         let c = &self.people[i];
-        c.job != 0 && (self.hour() - self.work_start(i)).rem_euclid(24.0) < 7.0
+        c.job != 0 && (self.hour() - self.work_start(i)).rem_euclid(24.0) < 7.0 && !self.activity_closed(c.job,Act::Work)
     }
 
     fn decide(&mut self, i: usize) {
@@ -1711,7 +1763,7 @@ impl World {
         if !self.frontier && home != 0 && energy < 0.12 { return self.go(i, home, Act::Sleep); }
         let school_start=self.school_start(i);
         let school_age=(6.0..18.0).contains(&age);
-        let commute_soon=(job!=0 && (self.work_start(i)-hour).rem_euclid(24.0)<1.25)
+        let commute_soon=(job!=0 && (self.work_start(i)-hour).rem_euclid(24.0)<1.25 && !self.activity_closed(job,Act::Work))
             || (school_age && hour>=6.0 && hour<school_start);
         if self.on_shift(i) {
             return self.go(i, job, Act::Work);
@@ -1854,7 +1906,7 @@ impl World {
             let h = c.stats.open_jobs[self.rng.below(n)];
             let Some(b) = self.b(h) else { continue };
             let def = self.def(b);
-            if b.progress < 1.0 || b.workers >= def.jobs || (!def.public && b.company == 0) {
+            if b.progress < 1.0 || b.workers >= def.jobs || (!def.public && b.company == 0) || self.civilian_venue_closed(h,b) {
                 continue;
             }
             let shift = if self.runs_nights(b) {

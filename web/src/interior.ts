@@ -1021,6 +1021,7 @@ export class Interior {
       };
       let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
       if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit<=0)&&r.cells.some(c=>this.present(c,y)))}));
+      if(act===2||act===6)all=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.cells.every(c=>this.fit(c,a.floor)))}));
       const preferences=act===8?[]:act===2&&this.b.style===12?['class','office','canteen','reception'] as RoomKind[]:wanted[act]??[];
       if(act===8){
         const usable=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind!=='stairs'&&r.kind!=='corridor'&&r.cells.some(c=>c!==this.stairs&&this.present(c,a.floor)))}));
@@ -1049,7 +1050,7 @@ export class Interior {
     let good = this.fits.get(y);
     if (!good) this.fits.set(y, (good = this.furnishable(this.outline(y), y)));
     const r = this.room(c, y);
-    return !!r && good[r.id] && r.cells.every((k) => this.mess(k, y) < 2);
+    return !!r && good[r.id] && r.cells.every((k) => this.mess(k, y) < 2 && this.slab(k,y+1) === 0);
   }
   leaves(from: number, to: number): Leaf[] {
     const out: Leaf[] = [];

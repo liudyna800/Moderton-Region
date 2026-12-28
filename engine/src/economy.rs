@@ -127,7 +127,8 @@ impl World {
             || !markup.is_finite() || markup < 1.0 { return; }
         let Some(b) = self.b(place) else { return };
         let role = self.def(b).role;
-        if b.progress < 1.0 || b.fire > 0.0 || b.integrity() < 0.55 { return; }
+        if b.progress < 1.0 || b.fire > 0.0 || b.integrity() < 0.55
+            || !self.open_now(b) || self.civilian_venue_closed(place,b) { return; }
         // A restaurant serves a meal on site, a store fills a pantry, and a
         // park offers leisure. Closed or inappropriate venues don't sell.
         let served = good == FOOD && markup > 2.0;

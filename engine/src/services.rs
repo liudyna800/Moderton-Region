@@ -1134,7 +1134,11 @@ impl World {
             if !c.alive {
                 continue;
             }
-            if c.state == State::Inside && c.place == c.job && c.act == Act::Work && c.health >= 0.6 {
+            let trapped=c.state==State::Inside&&self.needs_indoor_rescue_cached(i,&mut route_cache);
+            // Service crews are real workers at the base, not employees
+            // still walking in or leaving / waiting for an unavailable exit.
+            if c.state == State::Inside && c.place == c.job && c.act == Act::Work && c.health >= 0.6
+                && !trapped && !self.indoor_journeys.contains_key(&self.ph(i)) {
                 if let Some(b) = self.b(c.job) {
                     if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | POLICE) {
                         staff.entry(c.job).or_default().push(self.ph(i));
@@ -1145,7 +1149,7 @@ impl World {
                 if let Some(r) = self.medical_road(c.city,(c.x,c.z),None,&medical_nets) {
                     calls.push((Medic, c.city, self.ph(i), r, (c.x, c.z)));
                 }
-            } else if self.needs_indoor_rescue_cached(i,&mut route_cache) {
+            } else if trapped {
                 if let Some(b)=self.b(c.place).filter(|b|b.city!=0) {
                     assistance.insert(c.place);
                     if called_fire.insert(c.place) {
@@ -3697,5 +3701,55 @@ mod civilian_assistance60_tests {
         assert!(occupants.iter().all(|&(i,h)|w.ph(i)==h&&w.people[i].alive));
         assert_eq!(left.len(),occupants.len(),"each original resident actually crosses the door, though a restored home can be visited again");
         assert_eq!(w.services.rescued,2);
+    }
+}
+
+#[cfg(test)]
+mod staff_readiness64_tests {
+    use super::*;
+    #[test]
+    fn ambulance_calls_use_only_workers_with_completed_indoor_journeys_and_available_exits(){
+        for trapped in [false,true] {
+            let mut w=World::new(128,64);
+            w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+            let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+            w.draw_road(10,20,80,20);w.roads.rebuild(&w.map);
+            let near=w.place(HOSPITAL,20,21,1,1.).unwrap();
+            let far=w.place(HOSPITAL,40,21,1,1.).unwrap();
+            w.tick=w.hour_ticks()*9;
+            let mut unavailable=Vec::new();
+            for k in 0..2{
+                let i=w.spawn(1,30.,true,100+k).unwrap();
+                w.people[i].job=near;w.put_inside(i,near,Act::Work,10000);
+                unavailable.push(i);
+                if !trapped {
+                    let id=w.ph(i);
+                    let phase=if k==0 {1}else{2};
+                    w.indoor_journeys.insert(id,crate::people::IndoorJourney{phase,start:w.tick,end:w.tick+100,from:if phase==1{0.0}else{1.0},floor:0});
+                }
+                let j=w.spawn(1,30.,true,200+k).unwrap();
+                w.people[j].job=far;w.put_inside(j,far,Act::Work,10000);
+            }
+            if trapped {
+                // Neutral unavailable entrance metadata; no incident is generated.
+                let g=w.b(near).unwrap().grid();
+                let n=g.nx*g.nz*g.floors;
+                let mut hp=vec![255;n];
+                hp[w.entry(slot(near)) as usize]=0;
+                // Exclude every possible planned doorway in this hand-authored test.
+                hp[..g.nx*g.nz].fill(0);
+                w.b_mut(near).unwrap().damage=Some(Box::new(Damage{whole:n as u32*255,hp,glass:vec![0;n],glaze:0}));
+                assert!(unavailable.iter().all(|&i|w.needs_indoor_rescue(i)));
+            }
+            let p=w.spawn(1,30.,false,300).unwrap();
+            let (x,z)=w.b(near).unwrap().door;
+            w.people[p].x=x;w.people[p].z=z;w.people[p].state=State::Hurt;w.people[p].health=0.2;
+            let target=w.ph(p);
+            w.dispatch();
+            let medic=w.services.fleet.iter().find(|t|t.duty==Medic&&t.target==target).expect("available backup hospital");
+            assert_eq!(medic.base,far);
+            assert!(unavailable.iter().all(|&i|w.people[i].state==State::Inside&&w.people[i].place==near));
+            assert_eq!(w.b(near).unwrap().occupants,2);
+        }
     }
 }

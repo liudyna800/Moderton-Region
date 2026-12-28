@@ -314,7 +314,10 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   };
   // Keep the undamaged parts of a pitched roof on either side of the ridge.
   function pitchedRoof(endX:number,endZ:number,rise:number,color:number):void {
-    if (!roofDamage || !inside) {
+    // The rectangular pooled mesh is legal only when every actual roof
+    // bay in its footprint is present. A missing module may have no finish
+    // flags, and a barn's missing corner must not erase its other bays.
+    if (roofedArea(x0,z0,endX,endZ)) {
       m.gable(x0,top,z0,endX,endZ,rise,color,wall,Mat.Tiles);
       return;
     }
@@ -323,7 +326,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     const height=(x:number,z:number)=>rise*(1-Math.abs((alongX ? z-z0 : x-x0)/half-1));
     const cols=Math.round((endX-x0)/sx), rows=Math.round((endZ-z0)/sz);
     for(let z=0;z<rows;z++) for(let x=0;x<cols;x++){
-      const state=inside.slab(z*nx+x,floors);
+      const state=inside?.slab(z*nx+x,floors)??0;
       if(!has(x,floors-1,z)) continue;
       const cuts=state===2 ? 6 : 2;
       for(let i=0;i<cuts;i++) for(let j=0;j<cuts;j++){
@@ -684,7 +687,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     case 5:
       units(4);
-      if (roofed(cx, cz)) m.lathe(cx, top, cz, [[0.25, 0], [0.12, 9], [0, 9.2]], 6, STEEL, Mat.Metal);
+      if (roofedArea(cx-.25,cz-.25,cx+.25,cz+.25)) m.lathe(cx, top, cz, [[0.25, 0], [0.12, 9], [0, 9.2]], 6, STEEL, Mat.Metal);
       porch(2.6, 2.6);
       break;
     case 6: case 20: {
@@ -710,7 +713,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       // Ordinary consumer-goods works get a restrained modern cladding
       // treatment. Existing structural bays, windows and the entry stay
       // exactly where the interior/navigation system expects them.
-      if(b.kind===6 && b.style===6 && solid && b.modules.every(v=>v===1) && b.scars.every(v=>v===0)){
+      if(b.kind===6 && b.style===6 && inside){
         const trim=rgb(0x526575), base=rgb(0x48535a), accent=rgb([0x437b88,0x647e55,0x9c6749][h%3]);
         // Thin, surface-mounted panels; split at the door and corners.
         for(let side=0;side<4;side++){
@@ -728,11 +731,15 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
           };
           for(let k=0;k<count;k++){
             const c=side===0?k:side===2?(nz-1)*nx+k:side===1?k*nx+nx-1:k*nx;
-            const door=side===b.side&&inside?.entry===c;
+            const door=side===b.side&&inside.entry===c;
             const u=k*size, v=u+size, mid=(u+v)/2;
-            if(door){strip(u+.02,mid-.78,y0+.08,y0+.66,base);strip(mid+.78,v-.02,y0+.08,y0+.66,base);}
-            else strip(u+.02,v-.02,y0+.08,y0+.66,base);
+            const mounted=(y:number)=>inside.present(c,y)&&inside.wallDamage(c,y,side)==='intact';
+            if(mounted(0)){
+              if(door){strip(u+.02,mid-.78,y0+.08,y0+.66,base);strip(mid+.78,v-.02,y0+.08,y0+.66,base);}
+              else strip(u+.02,v-.02,y0+.08,y0+.66,base);
+            }
             for(let y=0;y<floors;y++){
+              if(!mounted(y))continue;
               const floor=y0+y*FLOOR;
               // Window head is at 2.46 m; leave the actual opening untouched.
               strip(u+.02,v-.02,floor+2.62,floor+2.88,y===floors-1?accent:trim);
@@ -742,7 +749,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
             }
           }
           // A distinct entrance identifier high enough to clear the door.
-          if(side===b.side&&inside){
+          if(side===b.side&&inside.entry>=0&&inside.present(inside.entry,0)&&inside.wallDamage(inside.entry,0,side)==='intact'){
             const [px,pz]=inside.front(), u=(along?px:pz)-run;
             strip(u-.58,u+.58,y0+2.42,y0+2.59,rgb(0xd7e8e4),Mat.Concrete);
             // Two wide identification blocks beside the entrance lintel.
@@ -754,7 +761,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         // shafts start on the roof, not inside the occupied factory rooms.
         for (const k of [0,1]){
           const x=x1-2-k*3.4,z=z0+2;
-          if(!roofed(x,z))continue;
+          if(!roofedArea(x-.82,z-.82,x+.82,z+.82))continue;
           const baseY=top+rise*(1-((x-x0)/sx%1));
           m.lathe(x,baseY-.15,z,[[.82,0],[.82,.32],[.68,.52]],10,trim,Mat.Metal);
           m.lathe(x,baseY+.18,z,[[.68,0],[.62,y0+17.8-(baseY+.18)],[.52,y0+18-(baseY+.18)]],10,RED,Mat.Stripes);
@@ -767,7 +774,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     case 7: {
       const bx = x0 + sx * 2, bz = z0 + sz * 3;
       if (inside && b.w === 3 && b.d === 3 && b.integrity > .4) writeFarmLandscape(m,b,inside,far);
-      if (has(0, 0, 0) && has(1, 0, 2)) pitchedRoof(bx,bz,2.6,rgb(0x5b5f63));
+      pitchedRoof(bx,bz,2.6,rgb(0x5b5f63));
       if (b.integrity > 0.4) {
         for (const [x,height] of [[bx+2,7],[bx+5.6,6]]) {
           const p:[number,number][]=[[1.48,0],[1.48,.25],[1.5,.34],[1.48,.42]];
@@ -811,7 +818,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     case 11:
       parapetIf();
-      if (roofed(x0 + 2, cz + 2)) {
+      if (roofedArea(x0+1.2,cz+1.9,x0+4.2,cz+2.8)&&roofedArea(x0+2.25,cz+.9,x0+3.15,cz+3.8)) {
         m.box(x0 + 1.2, top, cz + 1.9, x0 + 4.2, top + 0.5, cz + 2.8, RED, Mat.Sign);
         m.box(x0 + 2.25, top, cz + 0.9, x0 + 3.15, top + 0.52, cz + 3.8, RED, Mat.Sign);
       }
@@ -973,7 +980,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       // Keep the loading apron flush with ground and orient it to the road
       // so delivery vehicles and walking crews have a clear passage on all
       // four rotations. Canopy and lintel trim never cover the window bays.
-      if (!inside || !solid || torn || inside.entry < 0 || !inside.present(inside.entry,0)) break;
+      if (!inside || inside.entry < 0) break;
       const [px,pz]=inside.front();
       const at=(u:number,v:number):[number,number]=>[px-ez*u+ex*v,pz+ex*u+ez*v];
       const span=(b.side%2?sz:sx)/2;
@@ -993,7 +1000,21 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       const fascia=rgb([0x457586,0x786647,0x55735e][h%3]);
       // Oriented projection of the full facade in the same door-relative frame.
       const ends=b.side%2?[(z0-pz)*ex,(z1-pz)*ex]:[(x0-px)*-ez,(x1-px)*-ez];
-      box(Math.min(...ends)+.08,Math.max(...ends)-.08,.015,.10,2.72,2.90,fascia,Mat.Metal);
+      const len=b.side%2?nz:nx,step=b.side%2?sz:sx,start=Math.min(...ends);
+      const face=(k:number)=>{
+        const index=b.side>=2?len-1-k:k;
+        const c=b.side===0?index:b.side===2?(nz-1)*nx+index:b.side===1?index*nx+nx-1:index*nx;
+        return inside.present(c,0)&&inside.wallDamage(c,0,b.side)==='intact';
+      };
+      // Unrelated module visibility changes must not remove the facade
+      // skin. Keep only contiguous runs of the original mounting surface.
+      for(let k=0;k<len;){
+        if(!face(k)){k++;continue;}
+        let end=k+1;while(end<len&&face(end))end++;
+        box(start+k*step+.08,start+end*step-.08,.015,.10,2.72,2.90,fascia,Mat.Metal);
+        k=end;
+      }
+      if(!inside.present(inside.entry,0)||inside.wallDamage(inside.entry,0,b.side)!=='intact')break;
       // A small colour-coded badge on the canopy front, not a fake bay.
       box(-.52,.52,1.39,1.45,2.64,2.78,fascia,Mat.Metal);
       // Wall-mounted cantilever: no ground posts in the real approach.

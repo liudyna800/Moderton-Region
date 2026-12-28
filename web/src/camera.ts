@@ -4,6 +4,7 @@ import { clamp, lookTo, mul, norm, ortho, perspective, type Mat4, type Vec3 } fr
 export type CameraMode = 'pixel' | 'iso' | 'free' | 'person';
 
 const PIXEL_PITCH = 0.93;
+const PIXEL_ZOOM_FACTOR = 0.6;
 
 export class Camera {
   /** Set while rooms are being drawn, so walls next to the eye are not cut away. */
@@ -13,6 +14,7 @@ export class Camera {
   x = 0; z = 0;
   /** Metres visible vertically in the pixel view, distance in the iso view. */
   zoom = 260;
+  private pixelZoomEntry: { previous: number; converted: number } | null = null;
   yaw = Math.PI / 4; pitch = 0.85;
   eye: Vec3 = [0, 200, 0];
   /** Free view and first person look direction. */
@@ -88,6 +90,14 @@ export class Camera {
   switchTo(mode: CameraMode, ground: (x: number, z: number) => number): void {
     if (mode === this.mode) return;
     const from = this.mode;
+    if (from === 'pixel') {
+      // Pixel mode stores a view span, not an orbit distance. Reverse the
+      // conversion on leaving it. If no zoom occurred, restore even a
+      // distance whose pixel conversion was clamped at the view limits.
+      const entry=this.pixelZoomEntry;
+      this.zoom=entry && this.zoom===entry.converted ? entry.previous : this.zoom / PIXEL_ZOOM_FACTOR;
+      this.pixelZoomEntry=null;
+    }
     if (from === 'free' || from === 'person') { this.x = this.eye[0] + (from === 'free' ? this.dir[0] * 60 : 0); this.z = this.eye[2] + (from === 'free' ? this.dir[2] * 60 : 0); }
     if (mode === 'free') {
       if (from === 'iso') {
@@ -98,8 +108,13 @@ export class Camera {
       this.lookYaw = Math.atan2(d[0], d[2]);
       this.lookPitch = Math.asin(d[1]);
     }
-    if (mode === 'iso') this.zoom = clamp(this.zoom, 60, 900);
-    if (mode === 'pixel') this.zoom = clamp(this.zoom * 0.6, 70, 1200);
+    if (mode === 'iso') this.zoom = clamp(this.zoom, 45, 1500);
+    if (mode === 'pixel') {
+      const previous=this.zoom;
+      this.zoom=clamp(previous*PIXEL_ZOOM_FACTOR,40,1200);
+      this.pixelZoomEntry={previous,converted:this.zoom};
+    }
+
     if (mode === 'person') this.lookPitch = 0;
     this.mode = mode;
   }

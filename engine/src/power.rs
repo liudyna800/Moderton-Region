@@ -80,7 +80,9 @@ impl World {
             let net = self.roads.net[b.access as usize] as usize;
             let scale = if def.role == Role::Home { winter * evening } else { winter };
             let need = if b.progress >= 1.0 { def.demand * scale } else { 0.0 };
-            let ok = net != 0 && supply[net] > 0.0 && left[net] >= need && b.fault <= self.tick;
+            // Unfinished construction has no active service even when its
+            // allocated demand is zero and neighbouring lamps are lit.
+            let ok = b.progress >= 1.0 && net != 0 && supply[net] > 0.0 && left[net] >= need && b.fault <= self.tick;
             if ok {
                 left[net] -= need;
             }
@@ -117,13 +119,15 @@ impl World {
             }
         }
         for i in 0..fed.len() {
-            if self.map.road[i] {
+            // A stale visual lamp flag from an earlier map/saved cell
+            // must not remain set if that cell is not a street any more.
+            let on = self.map.road[i] && {
                 let net = self.roads.net[i] as usize;
-                let on = supply[net] > 0.0 && (fed[i] || supply[net] >= demand[net]);
-                if on != self.map.powered[i] {
-                    self.map.powered[i] = on;
-                    self.map.touch(i);
-                }
+                supply[net] > 0.0 && (fed[i] || supply[net] >= demand[net])
+            };
+            if on != self.map.powered[i] {
+                self.map.powered[i] = on;
+                self.map.touch(i);
             }
         }
     }

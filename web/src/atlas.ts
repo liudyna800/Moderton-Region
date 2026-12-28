@@ -7,7 +7,7 @@ type Country = { id:number; name:string; capital:number };
 export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, town:(id:number)=>void, state:(id:number)=>void) {
   const el = (id:string) => document.getElementById(id)!;
   const panel=el('atlas'), layer=el('layer'), canvas=el('geo') as HTMLCanvasElement, r=engine.renderer;
-  let serial=0;
+  let serial=0, controlsBeforeMap: boolean | null = null;
   const search=el('citySearch') as HTMLInputElement;
   function filterPlaces() {
     const query=search.value.trim().toLocaleLowerCase('ru');
@@ -26,7 +26,14 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
     if (!document.hidden && enabled() && panel.hidden && engine.speed) void refresh();
   }, 8000);
   const enabled = () => r.politics > 0;
-  const close = () => { panel.hidden=true; };
+  const close = () => {
+    panel.hidden=true;
+    if(controlsBeforeMap!==null){
+      engine.controls.reset();
+      engine.controls.enabled=controlsBeforeMap;
+      controlsBeforeMap=null;
+    }
+  };
   const visit = (x:number,z:number) => { close(); look(x,z); };
   function toggle(on:boolean) {
     r.politics=Number(on);
@@ -132,6 +139,11 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   return { refresh, open:()=>{
     // Never make stale city rows clickable during the asynchronous refresh.
     el('places').replaceChildren(); el('mapStats').textContent='Обновляю карту…'; canvas.onclick=null;
+    if(controlsBeforeMap===null) controlsBeforeMap=engine.controls.enabled;
+    engine.controls.reset();
+    engine.controls.enabled=false;
+    if(document.pointerLockElement===engine.canvas) document.exitPointerLock();
+    const knob=document.getElementById('knob'); if(knob) knob.style.transform='';
     panel.hidden=false; toggle(true);
   }, reset:()=>{serial++;search.value='';close();toggle(false);} };
 }

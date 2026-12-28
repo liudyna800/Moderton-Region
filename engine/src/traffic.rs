@@ -285,14 +285,43 @@ impl World {
         self.bay_layout(bay).map(|(point,yaw,path)| (point,yaw,path.to_vec()))
     }
 
-    /// Vacant bays around a building, nearest first; the wider circle is searched only when the close one is full.
-    fn free_bays(&self, near: Handle, exclude: Option<Bay>) -> Vec<(f32, Bay)> {
-        let close = self.bays_within(near, exclude, NEAR);
-        if close.is_empty() {
-            self.bays_within(near, exclude, REACH)
-        } else {
-            close
+    /// A bay reservation is not proof that the physical stall is vacant.
+    /// Older saves and cancelled trips can leave an unreserved vehicle
+    /// there. Use the same private-car collision envelope as manoeuvring.
+    fn parked_position_clear(&self,id:usize,at:Point,yaw:f32)->bool {
+        let Some(cell)=self.map.at(at.0,at.1)else{return false;};
+        let (cx,cz)=self.map.xz(cell);
+        let (s,c)=yaw.sin_cos();
+        let clear=|other:usize|{
+            if other==id{return true;}
+            let Some(car)=self.traffic.vehicles.get(other)else{return true;};
+            if (car.x-at.0).abs()>5.0||(car.z-at.1).abs()>5.0{return true;}
+            let (os,oc)=car.heading.sin_cos();
+            ![-1.25f32,0.,1.25].into_iter().any(|k|
+                [-1.25f32,0.,1.25].into_iter().any(|j|
+                    gap2((at.0+s*k,at.1+c*k),(car.x+os*j,car.z+oc*j))<1.75f32.powi(2)))
+        };
+        for dz in -1..=1{for dx in -1..=1{
+            if let Some(k)=self.map.idx(cx+dx,cz+dz){
+                if !self.traffic.locations.get(&k).into_iter().flatten().all(|&other|clear(other)){return false;}
+            }
+        }}
+        !self.service_at_car(at.0,at.1,yaw)
+            && self.nearby_people(usize::MAX,at,3.5).iter().all(|p|Self::car_clearance(p.p,at,yaw)>=0.)
+    }
+
+    /// Prefer a real vacant stall in the requested lot, then nearby lots.
+    /// Only inspect physical occupancy until the first clear candidate;
+    /// city population seeding must not rescan every free stall.
+    fn free_spawn_bay(&self,near:Handle)->Option<Bay>{
+        let clear=|bay:Bay|self.bay_layout(bay)
+            .is_some_and(|(point,yaw,_)|self.parked_position_clear(usize::MAX,point,yaw));
+        for reach in [NEAR,REACH]{
+            let candidates=self.bays_within(near,None,reach);
+            if let Some((_,bay))=candidates.iter().find(|(_,b)|b.lot==near&&clear(*b))
+                .or_else(||candidates.iter().find(|(_,b)|clear(*b))){return Some(*bay);}
         }
+        None
     }
 
     /// With most bays taken nobody could park at the other end of a trip.
@@ -372,12 +401,7 @@ impl World {
         {
             return None;
         }
-        let candidates = self.free_bays(near, None);
-        let bay = candidates
-            .iter()
-            .find(|(_, bay)| bay.lot == near)
-            .or_else(|| candidates.first())?
-            .1;
+        let bay = self.free_spawn_bay(near)?;
         let ((x, z), heading, _) = self.bay_geometry(bay)?;
         let id = self.traffic.vehicles.len();
         self.traffic.vehicles.push(Vehicle {
@@ -726,8 +750,7 @@ impl World {
         // Never recover an empty vehicle onto a pedestrian, including a
         // driver or passenger who just left that vehicle this same tick.
         let available=|bay:Bay| self.traffic.bays.get(&bay).is_none_or(|&owner|owner==id)
-            && self.bay_geometry(bay).is_some_and(|(at,yaw,_)|
-                self.nearby_people(usize::MAX,at,3.5).iter().all(|p| Self::car_clearance(p.p,at,yaw)>=0.0));
+            && self.bay_layout(bay).is_some_and(|(at,yaw,_)|self.parked_position_clear(id,at,yaw));
         let bay = reserved
             .filter(|&bay| available(bay))
             .or_else(|| {
@@ -1455,7 +1478,7 @@ impl World {
             for dx in -1..=1 {
                 for &i in self.map.idx(cx + dx, cz + dz).and_then(|k| self.pedestrian_cells.get(&k)).into_iter().flatten() {
                     let c = &self.people[i as usize];
-                    if self.ph(i as usize) == driver || !c.alive || c.ride != Ride::Foot || !matches!(c.state, State::Moving | State::Possessed | State::Duty) { continue; }
+                    if self.ph(i as usize) == driver || !c.alive || c.ride != Ride::Foot || !matches!(c.state, State::Moving | State::Possessed | State::Duty | State::Hurt | State::Corpse) { continue; }
                     let p = (c.x,c.z);
                     if distance(p, next) > 4.0 { continue; }
                     let end = Self::car_clearance(p, next, yaw);
@@ -1470,7 +1493,7 @@ impl World {
         let Some(cell)=self.map.at(to.0,to.1) else{return false};let (cx,cz)=self.map.xz(cell);
         let gap=|p:Point,c:Point,a:f32|{let(s,q)=a.sin_cos();let(x,z)=(p.0-c.0,p.1-c.1);((x*q-z*s).abs()-1.55).max((x*s+z*q).abs()-half-0.32)};
         for dz in -1..=1{for dx in -1..=1{for &i in self.map.idx(cx+dx,cz+dz).and_then(|k|self.pedestrian_cells.get(&k)).into_iter().flatten(){
-            let c=&self.people[i as usize];if !c.alive||c.ride!=Ride::Foot||!matches!(c.state,State::Moving|State::Possessed|State::Duty){continue;}
+            let c=&self.people[i as usize];if !c.alive||c.ride!=Ride::Foot||!matches!(c.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse){continue;}
             let p=(c.x,c.z);if distance(p,to)>half+2.5{continue;}let end=gap(p,to,yaw);
             if end<0.0&&end<gap(p,from,heading)-0.0001{return true;}
         }}}false
@@ -2468,6 +2491,82 @@ mod pedestrian_tests {
         assert!(!clear_people((0.4,0.0),(0.2,0.0),&n),"legacy overlap must not deepen");
         assert!(clear_people((0.4,0.0),(0.55,0.0),&n),"old overlap can escape");
         assert!(clear_people((0.0,0.0),(0.25,0.0),&n),"exactly stacked old residents can separate");
+    }
+
+    fn civilian_parking_fixture()->(World,Handle) {
+        let mut w=World::new(96,64);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,60,60,0).unwrap();
+        w.draw_road(10,20,70,20);
+        w.roads.rebuild(&w.map);
+        let lot=w.place(PARKING,30,18,1,1.0).unwrap();
+        (w,lot)
+    }
+    #[test]
+    fn unreserved_physical_car_does_not_share_a_new_civilian_parking_stall() {
+        let(mut w,lot)=civilian_parking_fixture();
+        let first=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let bay=w.traffic.vehicles[first].bay.take().unwrap();
+        w.traffic.bays.remove(&bay);
+        let old=(w.traffic.vehicles[first].x,w.traffic.vehicles[first].z);
+        let next=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let v=&w.traffic.vehicles[next];
+        assert_ne!(v.bay,Some(bay),"an unregistered stall is not physically vacant");
+        assert!(distance(old,(v.x,v.z))>=2.9,"new car physically overlaps existing car");
+    }
+    #[test]
+    fn recovery_respects_unreserved_physical_car_and_does_not_move_it() {
+        let(mut w,lot)=civilian_parking_fixture();
+        let first=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let next=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let bay=w.traffic.vehicles[first].bay.take().unwrap();
+        w.traffic.bays.remove(&bay);
+        let old=(w.traffic.vehicles[first].x,w.traffic.vehicles[first].z);
+        let v=&mut w.traffic.vehicles[next];
+        let own=v.bay.take().unwrap();
+        w.traffic.bays.remove(&own);
+        assert!(w.recover_car(next,Some(bay)));
+        let v=&w.traffic.vehicles[next];
+        assert_ne!(v.bay,Some(bay),"reserved candidate is physically occupied");
+        assert!(distance(old,(v.x,v.z))>=2.9);
+        assert_eq!((w.traffic.vehicles[first].x,w.traffic.vehicles[first].z),old);
+    }
+    #[test]
+    fn stopped_prone_citizens_are_road_obstacles_for_private_and_service_vehicles() {
+        let mut w=World::new(64,64);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,40,40,0).unwrap();
+        let i=w.spawn(1,30.,true,1).unwrap();
+        if !w.movers.contains(&(i as u32)){w.movers.push(i as u32);}
+        let at=(240.,240.);
+        for heading in [0.0f32,std::f32::consts::FRAC_PI_2,std::f32::consts::PI,-std::f32::consts::FRAC_PI_2] {
+            let(s,c)=heading.sin_cos();
+            let ahead=(at.0+s*0.55,at.1+c*0.55);
+            let back=(at.0-s*0.55,at.1-c*0.55);
+            for state in [State::Moving,State::Hurt,State::Corpse] {
+                // This manually staged outdoor body is independent of any
+                // source of the state, and all four travel headings agree.
+                let p=&mut w.people[i];p.state=state;p.ride=Ride::Foot;
+                (p.x,p.z)=(at.0+s*2.65,at.1+c*2.65);
+                w.index_pedestrians();
+                assert!(w.pedestrian_ahead(0,at,heading,ahead,heading),"private road body: {state:?} yaw={heading}");
+                assert!(!w.pedestrian_ahead(0,at,heading,back,heading),"reversing away must be allowed");
+                let p=&mut w.people[i];
+                (p.x,p.z)=(at.0+s*3.9,at.1+c*3.9);
+                w.index_pedestrians();
+                assert!(w.service_pedestrian_ahead(at,heading,ahead,heading,3.4),"service road body: {state:?} yaw={heading}");
+                assert!(!w.service_pedestrian_ahead(at,heading,back,heading,3.4));
+            }
+        }
+        let p=&mut w.people[i];p.state=State::Transit;p.ride=Ride::Car;
+        (p.x,p.z)=(at.0,at.1+2.65);
+        w.index_pedestrians();
+        assert!(!w.pedestrian_ahead(0,at,0.,(at.0,at.1+0.55),0.));
+        assert!(!w.service_pedestrian_ahead(at,0.,(at.0,at.1+0.55),0.,3.4));
     }
 
     #[test]

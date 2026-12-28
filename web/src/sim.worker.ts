@@ -69,7 +69,14 @@ self.onmessage = async ({ data: m }: MessageEvent<ToWorker>) => {
       loop();
       return;
     }
-    if (m.type === 'speed') { if(speed!==m.value)gate.invalidate();speed=m.value; }
+    if (m.type === 'speed') {
+      if(speed!==m.value){
+        // A requested speed governs future world time. Previously carried
+        // work belongs to the old speed, especially when the user pauses.
+        owed=0;gate.invalidate();
+      }
+      speed=m.value;
+    }
     else if (m.type === 'view') {
       const v=m.view;
       if(v.x!==view.x||v.z!==view.z||v.dx!==view.dx||v.dz!==view.dz||v.near!==view.near||v.far!==view.far||v.follow!==view.follow||v.limit!==view.limit)gate.invalidate();
@@ -86,7 +93,7 @@ self.onmessage = async ({ data: m }: MessageEvent<ToWorker>) => {
     else if (m.type === 'save') scope.postMessage({ type: 'reply', id: m.id, value: sim.save() });
     else if (m.type === 'load') {
       const ok = sim.load(new Uint8Array(m.data));
-      if (ok) { chunkDelta.clear(); buildingDelta.clear(); pool.clear(); gate.invalidate(); }
+      if (ok) { owed=0; chunkDelta.clear(); buildingDelta.clear(); pool.clear(); gate.invalidate(); }
       scope.postMessage({ type: 'reply', id: m.id, value: ok ? sim.size : 0 });
     }
   } catch (e) {

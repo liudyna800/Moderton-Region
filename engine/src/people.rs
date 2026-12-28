@@ -584,7 +584,7 @@ impl World {
     /// damaged bay closes an ordinary workplace until repairs are complete.
     /// A lost window is not the same as a cracked pane. Planned voids, minor
     /// scuffs and ordinary dirt do not close the venue.
-    fn civilian_venue_closed(&self,h:Handle, b:&Building)->bool {
+    pub(crate) fn civilian_venue_closed(&self,h:Handle, b:&Building)->bool {
         let def=self.def(b);
         if !matches!(def.role,Role::Shop|Role::Meal|Role::School|Role::CityHall|Role::Government|Role::Producer)
             || b.kind==kind::ARMS_FACTORY || b.kind==kind::BUILDERS {return false;}
@@ -624,9 +624,14 @@ impl World {
             self.start_exit(i,0,Act::Home,false,0);
         }
     }
+    fn park_available(&self,b:&Building)->bool {
+        self.def(b).role==Role::Park && b.progress>=1.0
+            && b.fire<=0.0 && b.integrity()>=0.55
+    }
     fn allowed_destination(&self,i:usize,to:Handle,act:Act)->bool{
         let Some(b)=self.b(to)else{return false;};
         if self.activity_closed(to,act){return false;}
+        if self.def(b).role==Role::Park && !self.park_available(b){return false;}
         let p=&self.people[i];
         let invited_guest_inside=p.state==State::Inside&&p.place==to&&self.resident_invitation(i,to);
         if act==Act::Visit&&!self.valid_visit(i,to)&&!invited_guest_inside{return false;}
@@ -800,7 +805,13 @@ impl World {
             } else if c.wake == self.tick && c.goal != 0 {
                 self.depart(i as usize);
             } else if c.wake == self.tick {
-                if self.activity_closed(c.place,c.act) {
+                // A room condition may change between the periodic closure
+                // scan and this exact task completion. Do not credit an
+                // unavailable private-room chore, just like closed work.
+                let unavailable_home=self.b(c.place).is_some_and(|b|
+                    self.private_residence(b)&&!matches!(c.act,Act::Build|Act::Repair)
+                    &&!self.home_floor_available(i as usize,c.place));
+                if self.activity_closed(c.place,c.act)||unavailable_home {
                     self.start_exit(i as usize,0,Act::Home,false,0);
                     continue;
                 }
@@ -938,6 +949,14 @@ impl World {
         let Some(door) = self.b(goal).map(|b| b.door) else {
             // Destination is gone (or was never chosen): think again right on the street.
             if goal != 0 || self.tick % 10 == i as u32 % 10 {
+                // Moving park visitors keep their visit place until the
+                // stroll ends. If that lot disappeared, drop only the
+                // obsolete visit bookkeeping, not the citizen's position.
+                if goal!=0 && self.people[i].place==goal {
+                    self.people[i].place=0;
+                    self.people[i].wake=0;
+                    self.people[i].leg=0;
+                }
                 self.people[i].goal = 0;
                 self.people[i].path.clear();
                 self.decide(i);
@@ -947,6 +966,17 @@ impl World {
             }
             return;
         };
+        // Park walks use an outdoor path instead of indoor arrive(), so
+        // revalidate their destination here before starting or finishing
+        // the stroll. A cancelled walk does not grant recreation credit.
+        if self.b(goal).is_some_and(|b|self.def(b).role==Role::Park&&!self.park_available(b)) {
+            if self.people[i].place==goal {
+                self.people[i].place=0;
+                self.people[i].wake=0;
+            }
+            self.clear_destination(i);
+            return;
+        }
         if self.tick%30==i as u32%30 && self.activity_closed(goal,self.people[i].act) {
             self.clear_destination(i);
             self.decide(i);

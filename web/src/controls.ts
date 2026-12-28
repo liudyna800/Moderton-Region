@@ -26,6 +26,7 @@ export class Controls {
     c.style.touchAction = 'none';
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('pointerdown', (e) => {
+      if (!this.enabled) return;
       engine.sound.unlock();
       c.setPointerCapture(e.pointerId);
       this.lockMove = 0;
@@ -41,7 +42,7 @@ export class Controls {
       const p = this.pointers.get(e.pointerId);
       this.pointers.delete(e.pointerId);
       this.pinch = 0; this.twist = null;
-      if (p && e.type === 'pointerup' && this.moved < 6 && this.lockMove < 6 && p.button === 0) {
+      if (this.enabled && p && e.type === 'pointerup' && this.moved < 6 && this.lockMove < 6 && p.button === 0) {
         const r = c.getBoundingClientRect();
         this.onTap(document.pointerLockElement === c ? 0.5 : (e.clientX - r.left) / r.width, document.pointerLockElement === c ? 0.5 : (e.clientY - r.top) / r.height);
       }
@@ -52,6 +53,7 @@ export class Controls {
     document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement !== c) this.reset(); });
     c.addEventListener('pointermove', (e) => this.drag(e));
     c.addEventListener('wheel', (e) => {
+      if (!this.enabled) return;
       e.preventDefault();
       const r = c.getBoundingClientRect();
       this.zoom(Math.exp(clamp(e.deltaY, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
@@ -94,6 +96,7 @@ export class Controls {
   }
 
   private drag(e: PointerEvent): void {
+    if (!this.enabled) return;
     const { camera: c, canvas } = this.engine;
     const look = (dx: number, dy: number): void => {
       c.lookYaw -= dx * 0.0032;

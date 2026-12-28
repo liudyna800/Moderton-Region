@@ -236,7 +236,8 @@ impl World {
         let indoor: Vec<_> = self.people.iter().enumerate().filter_map(|(i,c)|{
             if !c.alive || c.state!=State::Inside {return None;}
             let shown=places.contains(&c.place);
-            let lit=(c.act!=Act::Sleep || self.indoor_journeys.contains_key(&handle(i,c.gen)))
+            let walking=self.indoor_journeys.get(&handle(i,c.gen)).is_some_and(|j|j.start<j.end&&tick>=j.start&&tick<j.end);
+            let lit=(c.act!=Act::Sleep || walking)
                 && self.b(c.place).is_some_and(|b|b.floors>0 && b.powered);
             (shown||lit).then_some((i,shown,lit))
         }).collect();
@@ -249,7 +250,11 @@ impl World {
             let journey=self.indoor_journeys.get(&h).copied();
             let floor=journey.map_or_else(||self.indoor_floor(i,place),|j|j.floor);
             let (phase,start,end,from)=journey.map_or((0,0,0,1.0),|j|(j.phase as u32,j.start,j.end,j.from));
-            if lit {out.extend([slot(place) as u32,h,flat | (floor as u32)<<12 | (act as u32)<<20 | phase<<26]);}
+            // Only somebody actually travelling illuminates circulation on
+            // other floors. A reserved future start or temporarily closed
+            // route leaves the resident on their current floor.
+            let light_phase=if start<end&&tick>=start&&tick<end{phase}else{0};
+            if lit {out.extend([slot(place) as u32,h,flat | (floor as u32)<<12 | (act as u32)<<20 | light_phase<<26]);}
             if shown {
                 let c=&self.people[i];
                 let emotion = ((c.joy.clamp(0.0,1.0)*7.0).round() as u32) | ((c.energy.clamp(0.0,1.0)*7.0).round() as u32)<<3;

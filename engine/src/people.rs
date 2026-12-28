@@ -2295,10 +2295,13 @@ impl World {
             // Parents feed their children.
             let (m, f) = (self.people[i].mother, self.people[i].father);
             for p in [m, f] {
+                // Transfer only the child's available pantry space, not a
+                // full three meals that would be discarded by the cap.
+                let room = 14u8.saturating_sub(self.people[i].meals);
                 if let Some(p) = self.p_mut(p) {
-                    let n = p.meals.min(3);
+                    let n = p.meals.min(3).min(room);
                     p.meals -= n;
-                    self.people[i].meals = (self.people[i].meals + n).min(14);
+                    self.people[i].meals += n;
                     let gift = (self.p(m).or(self.p(f)).map_or(0.0, |p| p.money) * 0.1).clamp(0.0, 25.0);
                     if let Some(p) = if self.p(m).is_some() { self.p_mut(m) } else { self.p_mut(f) } {
                         p.money -= gift;
@@ -2600,5 +2603,37 @@ mod route51_tests {
         let path=w.map.detour(from,to,1,2).unwrap();
         assert!(path.contains(&(bridge as u32)));
         assert!(path.iter().all(|&k|!w.map.is_water(k as usize)||w.map.road[k as usize]));
+    }
+}
+
+#[cfg(test)]
+mod family_pantry67_tests {
+    use super::*;
+
+    #[test]
+    fn daily_parent_transfer_preserves_food_when_child_pantry_nearly_full() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        let mother=w.spawn(1,30.0,false,1001).unwrap();
+        let child=w.spawn(1,7.0,true,1001).unwrap();
+        w.people[child].mother=w.ph(mother);
+        w.people[mother].meals=10;
+        w.people[child].meals=13;
+        let total=w.people[mother].meals+w.people[child].meals;
+        w.daily(child,1);
+        assert_eq!((w.people[mother].meals,w.people[child].meals),(9,14));
+        assert_eq!(w.people[mother].meals+w.people[child].meals,total);
+        w.daily(child,1);
+        assert_eq!((w.people[mother].meals,w.people[child].meals),(9,14));
+        // Shopping can already have filled the child's pantry beyond the
+        // parental assistance cap; do not delete those meals either.
+        w.people[child].meals=16;
+        w.daily(child,1);
+        assert_eq!((w.people[mother].meals,w.people[child].meals),(9,16));
+        let loaded=World::load(&w.save()).unwrap();
+        assert_eq!((loaded.people[mother].meals,loaded.people[child].meals),(9,16));
     }
 }

@@ -23,13 +23,12 @@ export class RoomLights {
       let g=groups.get(slot);if(!g)groups.set(slot,g=[]);
       g.push(roster[k+1],roster[k+2]);
     }
-    let changed=groups.size!==this.entries.size;
+    let changed=false;
     const next=new Map<number,Entry>();
     for(const [slot,people] of groups){
       const b=buildings.get(slot)!;
       const old=this.entries.get(slot);
       if(old?.b===b&&same(people,old.roster)){next.set(slot,old);continue;}
-      changed=true;
       const i=Interior.of(b);if(!i)continue;
       const words=new Uint32Array(Math.ceil(i.layer*b.floors/32));
       const damaged=b.hurt??b.scars.some(v=>v>1);
@@ -48,10 +47,16 @@ export class RoomLights {
         if(phase)for(let y=0;y<=room.floor;y++)floors.add(y);
       }
       for(const y of floors)for(const c of i.circulation(y))on(c,y);
+      // Resident order and activities may change without changing any lit
+      // module. Avoid rebuilding the full atlas unless the packed output
+      // can actually differ. Entries still retain the latest roster.
+      if(!old||!same(words,old.words)||b.x!==old.b.x||b.z!==old.b.z||bits(b.y)!==bits(old.b.y)
+         ||b.w!==old.b.w||b.d!==old.b.d||b.floors!==old.b.floors)changed=true;
       next.set(slot,{b,roster:people,words});
     }
-    if(!changed)return null;
+    changed ||= next.size!==this.entries.size;
     this.entries=next;
+    if(!changed)return null;
     // Pack entries in slot order; offset zero is reserved for unknown/dark buildings.
     const sorted=[...next].sort((a,b)=>a[0]-b[0]);
     const total=1+sorted.reduce((n,[,v])=>n+v.words.length,0);

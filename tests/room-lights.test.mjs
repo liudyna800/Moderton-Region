@@ -37,3 +37,32 @@ test('sleeping residents do not illuminate bedrooms; entering sleepers only illu
  const room=i.activityRoom(94,1,1,1);
  if(entering)for(const c of room.cells)if(!i.circulation(room.floor).includes(c))assert.equal(at(entering,b,c,room.floor),false);
 });
+
+test('room roster permutations with identical lights avoid allocating the million-byte atlas',()=>{
+ const b=make(1025,1,12,5,4),i=Interior.of(b),flags=new Uint8Array(b.slot+1);flags[b.slot]=1;
+ const flat=i.flats().findIndex(([y])=>y===7)+1;
+ const p=packet(b.slot,616,flat,7,12),q=packet(b.slot,617,flat,7,12);
+ const a=new RoomLights(),world=new Map([[b.slot,b]]);
+ const forward=Uint32Array.from([...p,...q]),reverse=Uint32Array.from([...q,...p]);
+ const original=a.update(forward,world,flags);assert.ok(original);
+ const U=globalThis.Uint32Array;let atlasAllocations=0;
+ globalThis.Uint32Array=new Proxy(U,{construct(target,args){if(args[0]===65536*4)atlasAllocations++;return Reflect.construct(target,args);}});
+ try{
+  for(let n=0;n<100;n++)assert.equal(a.update(n%2?forward:reverse,world,flags),null,'same light mask stays unchanged');
+ }finally{globalThis.Uint32Array=U;}
+ assert.equal(atlasAllocations,0,'no temporary 1 MiB metadata atlas for unchanged lights');
+ flags[b.slot]=0;const clear=a.update(forward,world,flags);assert.ok(clear);assert.equal(clear.meta[b.slot*4+3],0);
+ flags[b.slot]=1;const restore=a.update(reverse,world,flags);assert.ok(restore);assert.deepEqual(restore.meta,original.meta);assert.deepEqual(restore.words,original.words);
+});
+
+test('light metadata updates for a replacement building even if its room mask is identical',()=>{
+ const b=make(1025,1,12,5,4),i=Interior.of(b),flags=new Uint8Array(b.slot+1);flags[b.slot]=1;
+ const flat=i.flats().findIndex(([y])=>y===7)+1,roster=Uint32Array.from(packet(b.slot,616,flat,7,12));
+ const a=new RoomLights(),world=new Map([[b.slot,b]]);
+ const before=a.update(roster,world,flags);assert.ok(before);
+ const moved={...b,x:b.x+4,z:b.z+1,y:b.y+3};world.set(b.slot,moved);
+ const actual=a.update(roster,world,flags),expected=new RoomLights().update(roster,world,flags);
+ assert.ok(actual);assert.deepEqual(actual.meta,expected.meta);assert.deepEqual(actual.words,expected.words);
+ assert.notEqual(actual.meta[b.slot*4],before.meta[b.slot*4]);
+ assert.equal(a.update(roster,world,flags),null);
+});

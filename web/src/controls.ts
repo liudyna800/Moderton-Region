@@ -35,7 +35,7 @@ export class Controls {
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
       if (this.pointers.size > 1) this.multiGesture = true;
       this.moved = this.multiGesture ? 99 : 0;
-      this.pinch = 0; this.twist = null;
+      this.beginPair();
       if (engine.camera.mode === 'person' && engine.controlling && e.pointerType === 'mouse' && document.pointerLockElement !== c && c.requestPointerLock) {
         try { void Promise.resolve(c.requestPointerLock()).catch(() => {}); } catch { /* drag still works */ }
         this.moved = 99;
@@ -43,9 +43,11 @@ export class Controls {
     });
     const up = (e: PointerEvent): void => {
       const p = this.pointers.get(e.pointerId);
+      // A late lostpointercapture for a released finger is not a new gesture.
+      if (!p) return;
       this.pointers.delete(e.pointerId);
       if (this.pointers.size === 0) this.multiGesture = false;
-      this.pinch = 0; this.twist = null;
+      this.beginPair();
       if (this.enabled && p && e.type === 'pointerup' && this.moved < 6 && this.lockMove < 6 && p.button === 0) {
         const r = c.getBoundingClientRect();
         this.onTap(document.pointerLockElement === c ? 0.5 : (e.clientX - r.left) / r.width, document.pointerLockElement === c ? 0.5 : (e.clientY - r.top) / r.height);
@@ -73,6 +75,16 @@ export class Controls {
     addEventListener('keyup', (e) => this.keys.delete(e.code));
     addEventListener('blur', () => this.reset());
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
+  }
+
+  // Capture the initial distance and angle as soon as two contacts exist,
+  // not at their first movement (the browser may coalesce that movement).
+  private beginPair(): void {
+    this.pinch = 0; this.twist = null;
+    if (this.pointers.size !== 2) return;
+    const [a, b] = [...this.pointers.values()];
+    this.pinch = Math.hypot(a.x - b.x, a.y - b.y);
+    if (this.pinch > 1) this.twist = Math.atan2(b.y - a.y, b.x - a.x);
   }
 
   reset(): void {

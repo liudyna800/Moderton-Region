@@ -231,6 +231,20 @@ fn separation_gain(from:Point,to:Point,near:&[LocalPerson])->Option<f32>{
 fn room_at(p:Point,near:&[LocalPerson])->f32{
     near.iter().map(|n|gap2(p,n.p)).fold(FOLLOW_GAP*FOLLOW_GAP,f32::min)
 }
+/// Does a short step with two clear endpoints enter the open rectangle?
+/// Check the intervals on both local axes rather than just the midpoint,
+/// which misses shallow corner cuts. Tangential contact stays walkable.
+fn enters_car_rectangle(from:Point,to:Point)->bool {
+    let mut first=0.0f32;let mut last=1.0f32;
+    for (a,b,half) in [(from.0,to.0,1.20),(from.1,to.1,2.42)] {
+        if (a>=half&&b>=half)||(a<=-half&&b<=-half){return false;}
+        if a==b{continue;}
+        let p=(-half-a)/(b-a);let q=(half-a)/(b-a);
+        first=first.max(p.min(q));last=last.min(p.max(q));
+        if first>=last{return false;}
+    }
+    true
+}
 fn distance(a: Point, b: Point) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -923,10 +937,13 @@ impl World {
             if id&0x8000_0000==0 {
                 let Some(car)=self.traffic.vehicles.get(id as usize)else{return true};
                 if (car.x-to.0).abs()>3.5||(car.z-to.1).abs()>3.5{return true;}
-                let(s,c)=self.pedestrian_obstacles.private_heading(id as usize,car.heading);let gap=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);((x*c-z*s).abs()-1.20).max((x*s+z*c).abs()-2.42)};
-                let end=gap(to);let start=gap(from);
+                let(s,c)=self.pedestrian_obstacles.private_heading(id as usize,car.heading);
+                let local=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);(x*c-z*s,x*s+z*c)};
+                let a=local(from);let b=local(to);
+                let gap=|p:Point|(p.0.abs()-1.20).max(p.1.abs()-2.42);
+                let end=gap(b);let start=gap(a);
                 if end<0.0&&(start>=0.0||end<=start+0.00001){return false;}
-                if start>=0.0&&end>=0.0&&gap(midpoint)<0.0{return false;}
+                if start>=0.0&&end>=0.0&&enters_car_rectangle(a,b){return false;}
                 true
             }else{
                 let Some(car)=self.services.fleet.get((id&0x7fff_ffff) as usize)else{return true};
@@ -2567,6 +2584,31 @@ mod pedestrian_tests {
         w.index_pedestrians();
         assert!(!w.pedestrian_ahead(0,at,0.,(at.0,at.1+0.55),0.));
         assert!(!w.service_pedestrian_ahead(at,0.,(at.0,at.1+0.55),0.,3.4));
+    }
+
+    #[test]
+    fn pedestrian_step_cannot_clip_an_oriented_parked_car_corner() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let lot=w.place(PARKING,39,18,1,1.0).unwrap();
+        let id=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let (x,z)=(w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+        for yaw in [0.0f32,0.37,1.57,2.7] {
+            w.traffic.vehicles[id].heading=yaw;
+            w.index_pedestrians();
+            let (s,c)=yaw.sin_cos();
+            let pos=|a:f32,b:f32|(x+c*a+s*b,z-s*a+c*b);
+            let from=pos(1.17,2.49);let to=pos(1.27,2.19);
+            let midpoint=((from.0+to.0)*0.5,(from.1+to.1)*0.5);
+            let quarter=(from.0+(to.0-from.0)*0.25,from.1+(to.1-from.1)*0.25);
+            for p in [from,to,midpoint]{assert!(World::car_clearance(p,(x,z),yaw)>0.0);}
+            assert!(World::car_clearance(quarter,(x,z),yaw)<0.0);
+            assert!(!w.pedestrian_clear(from,to),"diagonal clips corner yaw={yaw}");
+            assert!(w.pedestrian_clear(pos(1.29,2.49),to),"clear detour");
+            assert!(w.pedestrian_clear(pos(1.18,2.40),pos(1.30,2.40)),"old overlap escapes");
+        }
     }
 
     #[test]

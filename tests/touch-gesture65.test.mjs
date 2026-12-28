@@ -62,3 +62,23 @@ test('Space activates a focused HUD button rather than being swallowed by the ca
  assert.equal(press('ArrowLeft',new Element('canvas')),true);
  assert.equal(controls.held('ArrowLeft'),true);
 });
+
+test('pinch applies the first movement even if the browser delivers only one touch move',()=>{
+ const {fire,camera}=fixture();
+ fire('pointerdown',1,100,100);
+ fire('pointerdown',2,200,100);
+ fire('pointermove',2,250,100);
+ assert.ok(Math.abs(camera.zoom-200*100/150)<1e-6,'first movement must change zoom');
+ fire('pointerup',2,250,100);
+ fire('pointerup',1,100,100);
+});
+test('three-finger transition and delayed lost capture retain the current two-finger baseline',()=>{
+ const {fire,camera}=fixture();
+ fire('pointerdown',1,100,100);
+ fire('pointerdown',2,200,100);
+ fire('pointerdown',3,150,200);
+ fire('pointerup',3,150,200);
+ fire('lostpointercapture',3,150,200);
+ fire('pointermove',2,250,100);
+ assert.ok(Math.abs(camera.zoom-200*100/150)<1e-6,'first move after returning to two contacts must zoom');
+});

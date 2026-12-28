@@ -66,3 +66,33 @@ test('light metadata updates for a replacement building even if its room mask is
  assert.notEqual(actual.meta[b.slot*4],before.meta[b.slot*4]);
  assert.equal(a.update(roster,world,flags),null);
 });
+
+test('changing lights in a compact city allocate only the metadata rows actually used',()=>{
+ const world=new Map(),flags=new Uint8Array(541),awake=[],asleep=[];
+ for(let slot=1;slot<=540;slot++){
+  const b=make(slot,1,5,2,2);world.set(slot,b);flags[slot]=1;
+  for(let j=0;j<10;j++){
+   awake.push(...packet(slot,slot*10+j,1,0,12));
+   asleep.push(...packet(slot,slot*10+j,1,0,1));
+  }
+ }
+ const active=Uint32Array.from(awake),sleep=Uint32Array.from(asleep),a=new RoomLights();
+ const initial=a.update(active,world,flags);assert.ok(initial);assert.equal(initial.metaRows,1);
+ const U=globalThis.Uint32Array;let full=0,row=0;
+ globalThis.Uint32Array=new Proxy(U,{construct(target,args){if(args[0]===65536*4)full++;if(args[0]===1024*4)row++;return Reflect.construct(target,args);}});
+ try{
+  const off=a.update(sleep,world,flags);assert.ok(off);assert.ok(off.words.every(n=>n===0));assert.equal(off.metaRows,1);
+  const restored=a.update(active,world,flags);assert.ok(restored);assert.deepEqual(restored.meta,initial.meta);assert.deepEqual(restored.words,initial.words);
+ }finally{globalThis.Uint32Array=U;}
+ assert.equal(full,0,'never allocate a full atlas for one row');assert.equal(row,2,'one packed row per changed update');
+});
+
+test('metadata row growth and shrink clear a formerly high building slot exactly',()=>{
+ const b=make(4,0,2,1,1),high=make(3073,0,2,1,1),flags=new Uint8Array(high.slot+1);flags[b.slot]=flags[high.slot]=1;
+ const a=new RoomLights(),world=new Map([[b.slot,b],[high.slot,high]]),lo=packet(b.slot,1,1,0,12),hi=packet(high.slot,2,1,0,12);
+ const low=a.update(Uint32Array.from(lo),world,flags);assert.equal(low.metaRows,1);
+ const both=a.update(Uint32Array.from([...lo,...hi]),world,flags);assert.equal(both.metaRows,4);assert.ok(both.meta[high.slot*4+3]);
+ const clear=a.update(Uint32Array.from(lo),world,flags);assert.equal(clear.metaRows,4);assert.ok(clear.meta.subarray(1024*4).every(n=>n===0));
+ assert.deepEqual(clear.meta.subarray(0,1024*4),low.meta);assert.deepEqual(clear.words,low.words);
+ assert.equal(a.update(Uint32Array.from(lo),world,flags),null);const restored=a.update(Uint32Array.from([...lo,...hi]),world,flags);assert.deepEqual(restored,both);
+});

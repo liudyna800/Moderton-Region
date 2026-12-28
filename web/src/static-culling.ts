@@ -1,4 +1,4 @@
-import { visible, type Mat4 } from './math';
+import { boxVisibility, type BoxVisibility, type Mat4 } from './math';
 import { mergeDrawRanges, type DrawRange } from './render-spans';
 
 /** A conservative radial bound around every actual model vertex. Rotation
@@ -54,11 +54,13 @@ export function streetSpans(data:Float32Array):Float32Array {
 
 /** Draw only ranges that can intersect the current frustum. Preserve the
  * exact original order, joining only offscreen gaps to bound draw cost. */
-function runs(vp:Mat4,spans:Float32Array,span:number,count:number):DrawRange[] {
+function runs(spans:Float32Array,span:number,count:number,testBox:BoxVisibility):DrawRange[] {
   const out:DrawRange[]=[];let last:DrawRange|undefined;
   for(let i=0;i<spans.length;i+=6){
     const x0=spans[i],y0=spans[i+1],z0=spans[i+2],x1=spans[i+3],y1=spans[i+4],z1=spans[i+5];
-    if(Number.isFinite(x0)&&Number.isFinite(y0)&&Number.isFinite(z0)&&Number.isFinite(x1)&&Number.isFinite(y1)&&Number.isFinite(z1)&&!visible(vp,x0,y0,z0,x1,y1,z1))continue;
+    // Bounds are Float32 values, so summing six finite coordinates cannot
+    // overflow a JS number. Any non-finite coordinate makes the sum non-finite.
+    if(Number.isFinite(x0+y0+z0+x1+y1+z1)&&!testBox(x0,y0,z0,x1,y1,z1))continue;
     const at=i/6*span,n=Math.min(span,count-at);
     if(last&&last.at+last.count===at)last.count+=n;
     else out.push(last={at,count:n});
@@ -67,5 +69,5 @@ function runs(vp:Mat4,spans:Float32Array,span:number,count:number):DrawRange[] {
   const submitted=out.reduce((n,r)=>n+r.count,0);
   return out.length>1&&submitted>count*.8?[{at:0,count}]:out;
 }
-export const visibleProps=(vp:Mat4,spans:Float32Array,count:number):DrawRange[]=>runs(vp,spans,PROP_SPAN,count);
-export const visibleStreets=(vp:Mat4,spans:Float32Array,count:number):DrawRange[]=>runs(vp,spans,STREET_SPAN,count);
+export const visibleProps=(vp:Mat4,spans:Float32Array,count:number,testBox=boxVisibility(vp)):DrawRange[]=>runs(spans,PROP_SPAN,count,testBox);
+export const visibleStreets=(vp:Mat4,spans:Float32Array,count:number,testBox=boxVisibility(vp)):DrawRange[]=>runs(spans,STREET_SPAN,count,testBox);

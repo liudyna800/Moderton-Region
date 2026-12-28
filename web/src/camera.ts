@@ -98,11 +98,17 @@ export class Camera {
       this.zoom=entry && this.zoom===entry.converted ? entry.previous : this.zoom / PIXEL_ZOOM_FACTOR;
       this.pixelZoomEntry=null;
     }
-    if (from === 'free' || from === 'person') { this.x = this.eye[0] + (from === 'free' ? this.dir[0] * 60 : 0); this.z = this.eye[2] + (from === 'free' ? this.dir[2] * 60 : 0); }
+    // Look and orbit angles can change between pointer events and rendering.
+    // Switching views must use the current angles, not the previous frame's dir.
+    if (from === 'free') {
+      const distance = Math.cos(this.lookPitch) * 60;
+      this.x = this.eye[0] + Math.sin(this.lookYaw) * distance;
+      this.z = this.eye[2] + Math.cos(this.lookYaw) * distance;
+    } else if (from === 'person') { this.x = this.eye[0]; this.z = this.eye[2]; }
     if (mode === 'free') {
       if (from === 'iso') {
-        this.eye = [this.x - this.dir[0] * Math.min(this.zoom, 300), 0, this.z - this.dir[2] * Math.min(this.zoom, 300)];
-        this.eye[1] = ground(this.x, this.z) - this.dir[1] * Math.min(this.zoom, 300);
+        const distance = Math.min(this.zoom, 300), horizontal = Math.cos(this.pitch) * distance;
+        this.eye = [this.x + Math.sin(this.yaw) * horizontal, ground(this.x, this.z) + Math.sin(this.pitch) * distance, this.z + Math.cos(this.yaw) * horizontal];
       } else this.eye = [this.x, ground(this.x, this.z) + 60, this.z + 80];
       const d = norm([this.x - this.eye[0], ground(this.x, this.z) - this.eye[1], this.z - this.eye[2]]);
       this.lookYaw = Math.atan2(d[0], d[2]);

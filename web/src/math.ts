@@ -54,3 +54,21 @@ export function visible(m: Mat4, x0: number, y0: number, z0: number, x1: number,
   }
   return true;
 }
+
+/** Snapshot the six clip planes once for a pass that checks many boxes.
+ * Use doubles: storing the sums in Float32 could change a boundary test. */
+export type BoxVisibility = (x0:number,y0:number,z0:number,x1:number,y1:number,z1:number)=>boolean;
+export function boxVisibility(m:Mat4):BoxVisibility {
+  const planes:number[]=[];
+  for(let p=0;p<6;p++){
+    const a=p>>1,s=p&1?-1:1;
+    planes.push(m[3]+s*m[a],m[7]+s*m[4+a],m[11]+s*m[8+a],m[15]+s*m[12+a]);
+  }
+  return (x0,y0,z0,x1,y1,z1)=>{
+    for(let i=0;i<24;i+=4){
+      const nx=planes[i],ny=planes[i+1],nz=planes[i+2],d=planes[i+3];
+      if(nx*(nx>0?x1:x0)+ny*(ny>0?y1:y0)+nz*(nz>0?z1:z0)+d<0)return false;
+    }
+    return true;
+  };
+}

@@ -12,7 +12,7 @@ const same=(a:ArrayLike<number>,b:ArrayLike<number>):boolean=>{if(a.length!==b.l
  * Each bit represents a real module, not a random window. No camera input. */
 export class RoomLights {
   private entries=new Map<number,Entry>();
-  private metadata=new Uint32Array(SLOTS*4);
+  private metadata=new Uint32Array(0);
   private data=new Uint32Array(0);
   private metaRows=0;
   update(roster:Uint32Array,buildings:ReadonlyMap<number,Building>, flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
@@ -61,7 +61,11 @@ export class RoomLights {
     const sorted=[...next].sort((a,b)=>a[0]-b[0]);
     const total=1+sorted.reduce((n,[,v])=>n+v.words.length,0);
     const data=new Uint32Array(Math.min(MAX_WORDS,Math.ceil(total/WIDTH)*WIDTH));
-    const meta=new Uint32Array(SLOTS*4);
+    // Only rows that may be uploaded or cleared need CPU backing. The
+    // GPU texture keeps its full slot capacity, but a normal city uses
+    // very few rows; each changed roster used to allocate 1 MiB here.
+    const highestRow=sorted.length?(sorted[sorted.length-1][0]>>>10)+1:0;
+    const meta=new Uint32Array(Math.max(this.metaRows,highestRow)*WIDTH*4);
     let at=1,rows=0;
     for(const [slot,{b,words}] of sorted){
       if(at+words.length>data.length)break;

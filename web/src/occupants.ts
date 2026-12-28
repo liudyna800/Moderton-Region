@@ -549,10 +549,12 @@ export class Occupants {
         const spot={...p.spot,x:from[0],y:from[1],z:from[2],use:'stand' as const,seated:false};if(this.taken.free(spot,id)&&this.traffic.at(id,...from)){nearby=k;nearDist=d;}
       }
       for(const [da,db] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]){
-        const x=a+da,z=b+db,key=x+':'+z;if(seen.has(key))continue;seen.add(key);
+        const x=a+da,z=b+db,key=x+':'+z;if(seen.has(key))continue;
         const to=world(x,z);
         if(i.cellAt(to[0],to[2])!==cell||!i.clearStanding(to[0],to[2],y)||!i.clearStanding((from[0]+to[0])/2,(from[2]+to[2])/2,y)||!this.traffic.free(id,from,to))continue;
-        nodes.push([x,z,k]);
+        // A blocked incoming edge is not a blocked destination: another
+        // neighbour can reach the same point around a cabinet or body.
+        seen.add(key);nodes.push([x,z,k]);
       }
     }
     // A standing destination sometimes occupies an isolated sliver behind
@@ -608,8 +610,8 @@ export class Occupants {
         return{path,fraction:q.fraction,offset:q.offset};
       }
       for(const[da,db]of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]){
-        const x=a+da,z=b+db,key=x+':'+z;if(seen.has(key))continue;seen.add(key);
-        if(clear(from,world(x,z)))nodes.push([x,z,k]);
+        const x=a+da,z=b+db,key=x+':'+z;if(seen.has(key))continue;
+        if(clear(from,world(x,z))){seen.add(key);nodes.push([x,z,k]);}
       }
     }
     return null;

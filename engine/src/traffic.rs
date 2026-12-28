@@ -300,15 +300,16 @@ impl World {
     }
 
     /// A bay reservation is not proof that the physical stall is vacant.
-    /// Older saves and cancelled trips can leave an unreserved vehicle
-    /// there. Use the same private-car collision envelope as manoeuvring.
-    fn parked_position_clear(&self,id:usize,at:Point,yaw:f32)->bool {
+    /// Older saves and cancelled trips can leave unreserved vehicles.
+    /// For trip planning, ignore cars currently travelling through the lot.
+    fn private_car_position_clear(&self,id:usize,at:Point,yaw:f32,stationary_only:bool)->bool {
         let Some(cell)=self.map.at(at.0,at.1)else{return false;};
         let (cx,cz)=self.map.xz(cell);
         let (s,c)=yaw.sin_cos();
         let clear=|other:usize|{
             if other==id{return true;}
             let Some(car)=self.traffic.vehicles.get(other)else{return true;};
+            if stationary_only&&car.driving(){return true;}
             if (car.x-at.0).abs()>5.0||(car.z-at.1).abs()>5.0{return true;}
             let (os,oc)=car.heading.sin_cos();
             ![-1.25f32,0.,1.25].into_iter().any(|k|
@@ -320,7 +321,13 @@ impl World {
                 if !self.traffic.locations.get(&k).into_iter().flatten().all(|&other|clear(other)){return false;}
             }
         }}
-        !self.service_at_car(at.0,at.1,yaw)
+        true
+    }
+
+    /// Immediate placement must also account for temporary obstacles.
+    fn parked_position_clear(&self,id:usize,at:Point,yaw:f32)->bool {
+        self.private_car_position_clear(id,at,yaw,false)
+            && !self.service_at_car(at.0,at.1,yaw)
             && self.nearby_people(usize::MAX,at,3.5).iter().all(|p|Self::car_clearance(p.p,at,yaw)>=0.)
     }
 
@@ -681,12 +688,17 @@ impl World {
             let mut searched = 0;
             for (walk, bay) in self.bays_within(goal, exclude, reach) {
                 let Some(end) = self.bay_road(bay) else { continue };
-                if end == road || self.roads.net.get(road) != self.roads.net.get(end) || !tried.insert(end) {
+                if end == road || self.roads.net.get(road) != self.roads.net.get(end) || tried.contains(&end) {
                     continue;
                 }
                 let (a,b) = (self.map.xz(road), self.map.xz(end));
                 let lower = walk + ((a.0-b.0).abs()+(a.1-b.1).abs()) as f32*CELL*0.35;
-                if best.as_ref().is_some_and(|(score,_,_)| lower > *score) { continue; }
+                if best.as_ref().is_some_and(|(score,_,_)| lower > *score) { tried.insert(end); continue; }
+                // Do not reject the whole entrance because one nominally free
+                // stall contains a stationary unregistered private car.
+                let Some((point,yaw,_))=self.bay_layout(bay) else {continue;};
+                if !self.private_car_position_clear(usize::MAX,point,yaw,true){continue;}
+                tried.insert(end);
                 searched += 1;
                 let Some(path) = self.roads.route(&self.map, road, end) else { continue };
                 let distance: f32 = path.windows(2).map(|w| {
@@ -2532,6 +2544,30 @@ mod pedestrian_tests {
         let v=&w.traffic.vehicles[next];
         assert_ne!(v.bay,Some(bay),"an unregistered stall is not physically vacant");
         assert!(distance(old,(v.x,v.z))>=2.9,"new car physically overlaps existing car");
+    }
+    #[test]
+    fn destination_parking_avoids_an_unreserved_stationary_car_in_same_lot() {
+        let(mut w,lot)=civilian_parking_fixture();
+        let goal=w.place(crate::catalog::kind::OFFICE,30,21,1,1.0).unwrap();
+        let start=w.map.idx(15,20).unwrap();
+        let (occupied,_)=w.choose_drive_bay(start,goal,None).unwrap();
+        assert_eq!(occupied.lot,lot);
+        let id=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let old=w.traffic.vehicles[id].bay.take().unwrap();
+        w.traffic.bays.remove(&old);
+        let (point,heading,_)=w.bay_layout(occupied).unwrap();
+        let previous=(w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+        w.track_vehicle(id,previous,point);
+        let car=&mut w.traffic.vehicles[id];
+        (car.x,car.z,car.heading)=(point.0,point.1,heading);
+        let (chosen,path)=w.choose_drive_bay(start,goal,None).expect("another physically free stall");
+        assert_eq!(chosen.lot,lot,"the same entrance still has usable stalls");
+        assert_ne!(chosen,occupied,"an unreserved physical car is not a vacant destination");
+        let (next,_,_)=w.bay_layout(chosen).unwrap();
+        assert!(distance(next,point)>=2.9);
+        assert_eq!((w.traffic.vehicles[id].x,w.traffic.vehicles[id].z),point);
+        assert_eq!(path.first().copied(),Some(start as u32));
+        assert_eq!(path.last().copied(),Some(w.b(lot).unwrap().access));
     }
     #[test]
     fn recovery_respects_unreserved_physical_car_and_does_not_move_it() {

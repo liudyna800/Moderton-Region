@@ -13,7 +13,7 @@ import { carriageway, KERB, lampAt, signalsAt, writeStreets } from './street';
 import { fireVents, smokeSources, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
-import { clamp, hash, lerp, lookTo, mul, ortho, rand, visible, type Mat4, type Vec3 } from './math';
+import { clamp, hash, lerp, lookTo, mul, ortho, rand, visible, boxVisibility, type Mat4, type Vec3 } from './math';
 import { MeshWriter } from './mesh';
 import { DoorMesh } from './door-mesh';
 import { meshSpans, visibleSpans,visibleStatic } from './render-spans';
@@ -1227,6 +1227,7 @@ export class Renderer {
       }
     };
     const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {
+      const inView=boxVisibility(vp);
       p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night).u('u_signalTick',this.words[0]);
       this.bindWorld(p);
       for (const { c, dist } of list) {
@@ -1236,7 +1237,7 @@ export class Renderer {
           if ((q.model===this.models.lamp||q.model===this.models.signal)&&dist>260)continue;
           p.i('u_wind', q.model===this.models.lamp||q.model===this.models.signal?0:1);
           const render=q.far && dist >= full ? q.far : q;
-          const runs=visibleProps(vp,q.spans,q.count);
+          const runs=visibleProps(vp,q.spans,q.count,inView);
           if(!runs.length)continue;
           const {model,vao}=render;
           gl.bindVertexArray(vao);
@@ -1298,8 +1299,9 @@ export class Renderer {
     const street = common(this.programs.street).m('u_vp', cam.vp).f('u_politics', this.politics);
     this.bindWorld(street); street.i('u_city', 7);
     gl.uniform3fv(street.loc('u_country'), this.countries);
+    const streetInView=boxVisibility(cam.vp);
     for (const { c, dist } of seen) if (c.street && dist < 300) {
-      const runs=visibleStreets(cam.vp,c.street.spans,c.street.count);
+      const runs=visibleStreets(cam.vp,c.street.spans,c.street.count,streetInView);
       if(!runs.length)continue;
       gl.bindVertexArray(c.street.vao);
       for(const run of runs){

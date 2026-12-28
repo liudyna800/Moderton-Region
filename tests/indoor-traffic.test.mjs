@@ -13,6 +13,7 @@ test('spatial sweep blocks walking through resting bodies, without blocking diff
  assert.equal(t.free(1,[0,0,0],[2,0,0]),false,'cannot pass through a standing resident between frames');
  assert.equal(t.free(1,[0,0,0],[.5,0,.7]),true,'a real sidestep exists');
  assert.equal(t.free(2,[1,0,0],[1,0,.8]),true,'resident on another floor is not a blocker');
+ assert.equal(t.free(1,[1,1.3,0],[1,2.6,0]),false,'vertical sweep catches a resident above, not only the initial height');
  t.move(2,.1,0,0);
  assert.equal(t.free(1,[0,0,0],[-.5,0,0]),true,'old overlap may disperse');
  assert.equal(t.free(1,[0,0,0],[.2,0,0]),false,'old overlap never deepens');
@@ -79,4 +80,40 @@ test('indoor chat timing is simulation-clock based, ordered and alternates speak
  assert.equal(g.talkTick,found);
  g.update(.1,found+36);assert.equal(g.talkTick,found+36);assert.equal(roles().get(100),128);assert.equal(roles().get(101),64);
  g.update(.1,found+288);assert.equal(g.chats(0).length,0);assert.equal(roles().get(100),0);
+});
+
+function opposingTraffic(b,stairs){
+ const i=Interior.of(b),g=new Occupants();
+ g.sync(b,Uint32Array.of(101,0,0,13,0,0,0,0,0,100,0,0,13,0,0,0,0,0),0);
+ let pair;
+ if(stairs){
+  const s0=i.standingSpots(i.landing,0),s1=i.standingSpots(i.landing,1);
+  pair=[s0[0],s1[0]];
+ }else{
+  for(const l of i.leaves(0,0)){
+   const [dx,dz]=l.side%2?[1,0]:[0,1],a=i.cellAt(l.x+dx*.5,l.z+dz*.5),c=i.cellAt(l.x-dx*.5,l.z-dz*.5);
+   if(a<0||c<0||a===c)continue;
+   const s0=i.standingSpots(a,0),s1=i.standingSpots(c,0);
+   if(s0.length&&s1.length&&i.route(s0[0],s1[0]).length){pair=[s0[0],s1[0]];break;}
+  }
+ }
+ assert.ok(pair?.every(Boolean),'real route between two standing spots');
+ const a=g.people.get(100),c=g.people.get(101);
+ for(const [p,s] of [[a,pair[0]],[c,pair[1]]])Object.assign(p,{spot:s,x:s.x,y:s.y,z:s.z,heading:s.heading});
+ for(const [p,s,id] of [[a,pair[1],100],[c,pair[0],101]])g.send(p,s,id);
+ let min=Infinity,maxStep=0;
+ for(let t=1;t<1300;t++){
+  const old=[a,c].map(p=>[p.x,p.y,p.z]);g.update(.1,t);
+  if(Math.abs(a.y-c.y)<1.2)min=Math.min(min,Math.hypot(a.x-c.x,a.z-c.z));
+  for(let k=0;k<2;k++){const p=[a,c][k],q=old[k];maxStep=Math.max(maxStep,Math.hypot(p.x-q[0],p.y-q[1],p.z-q[2]));}
+  if(!a.local&&!c.local)return {doneAt:t,min,maxStep};
+ }
+ console.log('blocked pair',stairs,[a,c].map(p=>({x:p.x,y:p.y,z:p.z,fraction:p.cursor?.fraction})));
+ return {doneAt:0,min,maxStep};
+}
+test('opposite local journeys through a door complete without clipping',()=>{
+ const r=opposingTraffic(building(1,2,2,3),false);console.log(r);assert.ok(r.doneAt&&r.min>.489&&r.maxStep<1);
+});
+test('opposite local journeys up and down the same staircase complete without clipping',()=>{
+ const r=opposingTraffic(building(1,2,2,3),true);console.log(r);assert.ok(r.doneAt&&r.min>.489&&r.maxStep<1);
 });

@@ -54,6 +54,10 @@ pub(crate) struct Admissions {
 }
 const ENTRY_GAP:u32=5;
 const EXIT_GAP:u32=9;
+// An incoming walker needs time to step aside before the outgoing body
+// reaches the single shared launch point outside the front door.
+const EXIT_APPROACH_GUARD:u32=16;
+const DOOR_BODY_GAP:f32=0.53;
 fn crowd_capacity(b:&Building)->u32 {
     // Conservative usable floor area, not the number of furniture anchors.
     (b.w as u32*b.d as u32*b.floors as u32*16).max(1)
@@ -288,7 +292,10 @@ impl World {
     fn prepare_admissions(&mut self) {
         if self.admissions.tick==Some(self.tick) {return;}
         self.admissions.tick=Some(self.tick);
-        self.admissions.door_next.retain(|_,until|*until>self.tick);
+        // This cache is reconstructed every tick. Exit reservations and real
+        // bodies are authoritative; a stale, unsaved cooldown cannot change
+        // the result after loading a game between two crossings.
+        self.admissions.door_next.clear();
         self.admissions.exit_slots.clear();
         // Door scheduling is derived from the saved journeys and recent
         // crossings. Reversing a journey upstairs is not a new entrance.
@@ -345,8 +352,51 @@ impl World {
             self.schedule(i,end);
             return false;
         }
+        // Time reservations alone are insufficient: a pedestrian stopped
+        // right outside the door must never be replaced by the departing
+        // resident. A parked/servicing vehicle can obstruct it as well.
+        if let Some(b)=self.b(h) {
+            let point=self.door_approach(b);
+            let blocked=self.door_body_blocked(i,point)||!self.pedestrian_clear(point,point);
+            if blocked{
+                let id=self.ph(i);
+                let Some(mut j)=self.indoor_journeys.get(&id).copied()else{return true;};
+                // Keep this resident at the head of the queue, rather than
+                // pushing them to the end of a long list on every conflict.
+                // Later due exits are still checked against the same door.
+                self.release_exit_slot(i);
+                let end=self.tick.saturating_add(3);
+                self.admissions.exit_slots.entry(h).or_default().insert((end,id));
+                j.from=j.progress(self.tick);j.start=self.tick;j.end=end;
+                self.indoor_journeys.insert(id,j);
+                self.schedule(i,end);
+                return false;
+            }
+        }
         self.admissions.door_next.insert(h,self.tick.saturating_add(EXIT_GAP));
         true
+    }
+    fn door_body_blocked(&self,i:usize,point:(f32,f32))->bool {
+        let Some(cell)=self.map.at(point.0,point.1)else{return true;};
+        let (cx,cz)=self.map.xz(cell);
+        // The pedestrian spatial index is prepared before due departures
+        // and receives each newly departed walker immediately.
+        for dz in -1..=1 { for dx in -1..=1 {
+            let Some(k)=self.map.idx(cx+dx,cz+dz)else{continue;};
+            if self.pedestrian_cells.get(&k).is_some_and(|people|people.iter().any(|&j|{
+                let p=&self.people[j as usize];
+                j as usize!=i && p.alive && p.ride==Ride::Foot
+                    && matches!(p.state,State::Moving|State::Possessed|State::Duty)
+                    && (p.x-point.0).hypot(p.z-point.1)<DOOR_BODY_GAP
+            })){return true;}
+        }}
+        false
+    }
+    fn index_departure(&mut self,i:usize){
+        let c=&self.people[i];
+        if c.alive&&c.ride==Ride::Foot&&matches!(c.state,State::Moving|State::Possessed|State::Duty){
+            if let Some(k)=self.map.at(c.x,c.z){self.pedestrian_cells.entry(k).or_default().push(i as u32);}
+        }
     }
     fn prepare_crowd(&mut self) {
         if self.admissions.incoming_tick==Some(self.tick) {return;}
@@ -417,11 +467,50 @@ impl World {
             self.allowed_destination(i,to,Act::Shelter)&&
             (self.people[i].home==to||(b.occupants as u32)<crowd_capacity(b)))
     }
+    fn exit_approaching(&mut self,h:Handle)->bool {
+        self.prepare_admissions();
+        self.admissions.exit_slots.get(&h).is_some_and(|slots|
+            slots.range((self.tick,0)..).next().is_some_and(|&(end,_)|end<=self.tick.saturating_add(EXIT_APPROACH_GUARD)))
+    }
     fn door_clear(&mut self,h:Handle)->bool {
         self.prepare_admissions();
-        self.admissions.door_next.get(&h).copied().unwrap_or(0)<=self.tick &&
-            !self.admissions.exit_slots.get(&h).is_some_and(|slots|
-                slots.range((self.tick,0)..).next().is_some_and(|&(end,_)|end<self.tick.saturating_add(ENTRY_GAP)))
+        self.admissions.door_next.get(&h).copied().unwrap_or(0)<=self.tick && !self.exit_approaching(h)
+    }
+
+    /// An inbound pedestrian who would otherwise stop on the doorstep
+    /// yields to departing occupants. They walk sideways onto the porch
+    /// instead of being moved to an artificial queue or pushed through a
+    /// wall. Do not repeatedly approach the central doorway on red.
+    fn yield_door(&mut self,i:usize,h:Handle,point:(f32,f32),speed:f32) {
+        let Some(b)=self.b(h)else{return;};
+        let (dx,dz)=DIRS[b.side as usize];
+        let n=(dx as f32,dz as f32);
+        let t=(-n.1,n.0);
+        let p=&self.people[i];let from=(p.x,p.z);
+        let lateral=(from.0-point.0)*t.0+(from.1-point.1)*t.1;
+        // Already far enough to the side of the outgoing path.
+        if lateral.abs()>1.20{return;}
+        let preferred=if lateral.abs()>0.10 { lateral.signum() } else if p.seed&1==0{1.0}else{-1.0};
+        let mut best=None;
+        for sign in [preferred,-preferred]{
+            let q=(point.0+t.0*1.55*sign+n.0*0.65,point.1+t.1*1.55*sign+n.1*0.65);
+            if self.pedestrian_surface(i,q,false)&&self.pedestrian_clear(q,q)&&!self.pedestrian_roadway(q){
+                let d=(q.0-from.0).hypot(q.1-from.1);
+                if d<0.03{return;}
+                let f=speed.min(d)/d;
+                let desired=(from.0+(q.0-from.0)*f,from.1+(q.1-from.1)*f);
+                if let Some(next)=self.pedestrian_step(i,desired,false).filter(|&next|next!=from){
+                    let side=(next.0-point.0)*t.0+(next.1-point.1)*t.1;
+                    if side.abs()>lateral.abs()+0.002
+                        || (next.0-point.0).hypot(next.1-point.1)>(from.0-point.0).hypot(from.1-point.1)+0.01{
+                        best=Some(next);break;
+                    }
+                }
+            }
+        }
+        if let Some(next)=best{
+            let p=&mut self.people[i];p.x=next.0;p.z=next.1;p.heading=(next.0-from.0).atan2(next.1-from.1);
+        }
     }
     fn start_entry(&mut self,i:usize,h:Handle) {
         self.prepare_admissions();
@@ -482,6 +571,9 @@ impl World {
         self.indoor_journeys.retain(|_,j|j.phase!=1 || j.end>self.tick);
         self.prune_talks();
         self.meet();
+        // Before the first scheduled exit: test the actual exterior occupancy,
+        // and register each new body so adjacent buildings cannot overlap it.
+        self.index_pedestrians();
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
         due.sort_unstable();
         due.dedup();
@@ -490,7 +582,8 @@ impl World {
             if !c.alive || c.state != State::Inside {
                 continue;
             }
-            if c.wake==self.tick && self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|matches!(j.phase,2|3)) && !self.finish_exit_slot(i as usize) {continue;}
+            let exiting=c.wake==self.tick&&self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|matches!(j.phase,2|3));
+            if exiting&&!self.finish_exit_slot(i as usize){continue;}
             let c=&self.people[i as usize];
             if c.wake == self.tick && self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|j.phase==3) {
                 self.exit_to_street(i as usize,true);
@@ -509,10 +602,8 @@ impl World {
                     self.wheel[slot].push(i);
                 }
             }
+            if exiting{self.index_departure(i as usize);}
         }
-        // Index after due arrivals/exits: freshly departed residents are
-        // physical neighbours in this same tick, not invisible for one step.
-        self.index_pedestrians();
         // Order of `movers` does not matter for correctness and stays deterministic.
         let mut k = 0;
         while k < self.movers.len() {
@@ -668,11 +759,17 @@ impl World {
             // walkers to clear a node from parallel lanes instead of forcing
             // them to occupy the exact same point. A zebra must still be
             // cleared onto the pavement before changing legs.
-            if self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&dist<0.7
+            if self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&(dist<0.7||self.crossing_anchor_passed(i,leg,(tx,tz)))
                 && (!self.pedestrian_roadway((x,z))||self.pedestrian_roadway((tx,tz))) {
                 self.people[i].leg+=1;self.people[i].waited=0;continue;
             }
-            if last && self.b(goal).is_some_and(|b|b.floors>0) && dist<1.15 && !self.door_clear(goal) {return;}
+            if last && self.b(goal).is_some_and(|b|b.floors>0) && dist<3.0 {
+                if self.exit_approaching(goal){
+                    self.yield_door(i,goal,(tx,tz),left);
+                    return;
+                }
+                if dist<1.15&&!self.door_clear(goal){return;}
+            }
             if dist > 1e-3 {
                 let take = left.min(dist);
                 // Nobody walks along a ruler: the line sways gently and settles at every corner.
@@ -713,11 +810,11 @@ impl World {
                     // can reconsider the path without changing position or
                     // orientation; never restart the route in a crossing.
                     if next==(x,z){
-                        if self.pedestrian_signal_open((x,z),desired)&&!self.pedestrian_roadway((x,z)){
+                        if self.pedestrian_signal_open((x,z),desired){
                             let waited=self.people[i].waited.saturating_add(1);
                             self.people[i].waited=waited;
-                            if waited>=220{
-                                self.people[i].waited=90;
+                            if waited>=220&&!self.pedestrian_roadway((x,z)){
+                                self.people[i].waited=120;
                                 self.repath(i);
                             }
                         }
@@ -731,9 +828,9 @@ impl World {
                         // progress, not a stuck walker. Never skip a crossing
                         // waypoint just because a car temporarily blocks it.
                         let progress=dist-(tx-nx).hypot(tz-nz);
-                        c.waited=if progress>0.04 {c.waited.saturating_sub(2)}else{c.waited.saturating_add(1)};
+                        c.waited=if progress>0.04 {c.waited.saturating_sub(1)}else{c.waited.saturating_add(1)};
                         let retry=c.waited>=180;
-                        if retry&&!self.pedestrian_roadway((nx,nz)){self.people[i].waited=0;self.repath(i);}
+                        if retry&&!self.pedestrian_roadway((nx,nz)){self.people[i].waited=120;self.repath(i);}
                         return;
                     }
                     self.people[i].waited = self.people[i].waited.saturating_sub(1);
@@ -802,9 +899,10 @@ impl World {
         let h = hash(c.seed ^ (cell as u32).wrapping_mul(2_654_435_761));
         let (a, b) = ((h & 255) as f32 / 255.0, (h >> 8 & 255) as f32 / 255.0);
         if self.map.road[cell] {
-            // A person's preferred lane is stable, but on ordinary roads
-            // spans most of the pavement. At zebra approaches (and legacy
-            // unexpanded long legs) keep the tested 4.65–4.97 m safe lane.
+            // Spread residents across the full walkable width of a zebra.
+            // The previous stripe was 0.32 m wide, smaller than two personal
+            // body radii. Everybody converged on the same centre point
+            // despite having two physically usable shoulder-to-shoulder lanes.
             let here=self.map.xz(cell);
             let adjacent=|k:usize|{
                 let there=self.map.xz(k);
@@ -813,7 +911,10 @@ impl World {
             };
             let narrow=crate::signals::signalized(&self.map,cell)||leg.checked_sub(1).is_some_and(|j|adjacent(c.path[j] as usize))||c.path.get(leg+1).is_some_and(|&j|adjacent(j as usize));
             let fraction=(hash(c.seed)&255) as f32/255.0;
-            let lane=if narrow{4.65+fraction*0.32}else{4.17+fraction*1.45};
+            // A 1.3 m span fits two distinct paths through a rounded
+            // kerb and leaves clearance for a body at either outer edge.
+            // The offset remains stable between consecutive stripe anchors.
+            let lane=if narrow{4.2+fraction*1.3}else{4.17+fraction*1.45};
             if leg>0&&leg+1<c.path.len(){
                 let here=self.map.xz(cell);
                 let incoming=sign_dir(self.map.xz(c.path[leg-1] as usize),here);
@@ -833,7 +934,9 @@ impl World {
         self.p(h).is_some_and(|p| matches!(p.state, State::Moving | State::Possessed)
             && p.ride == Ride::Foot && p.act != Act::Shelter && p.health > 0.0
             && !self.boarding_vehicle(h)
-            && (p.state==State::Possessed||self.pedestrian_chat_safe((p.x,p.z))))
+            && (p.state==State::Possessed || (self.pedestrian_chat_safe((p.x,p.z))
+                && !(p.goal!=0&&p.leg as usize>=p.path.len()&&self.b(p.goal).is_some_and(|b|b.floors>0))
+                && !self.map.at(p.x,p.z).is_some_and(|cell|self.map.building[cell].checked_sub(1).is_some_and(|slot|self.buildings.get(slot as usize).is_some_and(|b|b.floors>0))))))
     }
 
     pub(crate) fn valid_talk(&self, a: Handle, b: Handle, until: u32) -> bool {

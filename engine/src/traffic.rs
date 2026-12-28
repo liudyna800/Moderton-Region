@@ -78,6 +78,8 @@ enum Stage {
     Exit,
     Road,
     Park,
+    /// A stopped trip safely unloads before the empty car is recovered.
+    Abort,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,7 +118,7 @@ pub struct TrafficRules {
 
 impl Vehicle {
     pub fn driving(&self) -> bool {
-        self.trip.as_ref().is_some_and(|t| t.stage != Stage::Walk)
+        self.trip.as_ref().is_some_and(|t| !matches!(t.stage,Stage::Walk|Stage::Abort) && !(t.stage == Stage::Park && t.next >= t.turns.len()))
     }
 }
 
@@ -125,7 +127,7 @@ impl Vehicle {
 const PERSON_GAP:f32=0.50;
 const FOLLOW_GAP:f32=0.78;
 #[derive(Clone,Copy)]
-struct LocalPerson { id:usize, p:Point }
+struct LocalPerson { id:usize, p:Point, heading:f32, mobile:bool }
 fn gap2(a:Point,b:Point)->f32{(a.0-b.0).powi(2)+(a.1-b.1).powi(2)}
 fn clear_people(from:Point,to:Point,near:&[LocalPerson])->bool{
     let (dx,dz)=(to.0-from.0,to.1-from.1);
@@ -144,6 +146,31 @@ fn clear_people(from:Point,to:Point,near:&[LocalPerson])->bool{
         let t=(-dot/len2).clamp(0.0,1.0);
         (x+t*dx).powi(2)+(z+t*dz).powi(2)>=PERSON_GAP*PERSON_GAP-0.000001
     })
+}
+// A cluster loaded from an old save can be interpenetrating in several
+// directions. Requiring each individual old overlap to shrink on *every*
+// move makes a person surrounded by other people mathematically immobile.
+// Only for already-overlapping bodies, reduce total penetration energy,
+// and never create an overlap with somebody previously clear.
+fn separation_gain(from:Point,to:Point,near:&[LocalPerson])->Option<f32>{
+    let (dx,dz)=(to.0-from.0,to.1-from.1);
+    let length=dx*dx+dz*dz;
+    if length<1e-9{return None;}
+    let radius2=PERSON_GAP*PERSON_GAP;
+    let mut gain=0.0;
+    for n in near {
+        let (x,z)=(from.0-n.p.0,from.1-n.p.1);
+        let old=x*x+z*z;
+        let end=gap2(to,n.p);
+        if old>=radius2 {
+            let t=(-(x*dx+z*dz)/length).clamp(0.0,1.0);
+            if (x+t*dx).powi(2)+(z+t*dz).powi(2)<radius2-0.000001{return None;}
+        } else {
+            let before=radius2-old;let after=(radius2-end).max(0.0);
+            gain+=before*before-after*after;
+        }
+    }
+    (gain>0.000002).then_some(gain)
 }
 fn room_at(p:Point,near:&[LocalPerson])->f32{
     near.iter().map(|n|gap2(p,n.p)).fold(FOLLOW_GAP*FOLLOW_GAP,f32::min)
@@ -328,7 +355,17 @@ impl World {
             if let Some(t) = self.traffic.vehicles[id].trip.as_mut() {
                 t.passengers.retain(|&r| r != h);
             }
+            if self.people[i].state==State::Transit {
+                let car=&self.traffic.vehicles[id];
+                let point=(car.x,car.z);let heading=car.heading;
+                if !self.foot_exit_clear(i,(self.people[i].x,self.people[i].z)){
+                    let exit=self.disembark_point(i,point,heading,&[]);
+                    (self.people[i].x,self.people[i].z)=exit;
+                }
+                self.people[i].state=State::Moving;
+            }
             self.people[i].ride = Ride::Foot;
+            if self.people[i].state==State::Moving{self.register_foot_exit(i);}
         }
         if let Some(id) = self.traffic.drivers.remove(&h) {
             self.finish_drive(id, false);
@@ -713,6 +750,7 @@ impl World {
             c.goal = 0;
         }
         self.repath(i);
+        if self.people[i].state==State::Moving{self.register_foot_exit(i);}
         for h in t.passengers {
             self.traffic.riders.remove(&h);
             let passenger_exit=self.p(h).filter(|p|p.state==State::Transit).map(|_|self.disembark_point(slot(h),point,exit_heading,&exits));
@@ -722,6 +760,7 @@ impl World {
                 }
                 p.ride=Ride::Foot;p.leg=0;
                 self.repath(slot(h));
+                if self.people[slot(h)].state==State::Moving{self.register_foot_exit(slot(h));}
             }
         }
     }
@@ -739,6 +778,7 @@ impl World {
         let Some(cell)=self.map.at(to.0,to.1) else{return false};
         if self.map.is_water(cell)&&!self.map.road[cell]{return false;}
         let midpoint=((from.0+to.0)*0.5,(from.1+to.1)*0.5);
+        if !self.service_snapshot_clear(from,to) {return false;}
         let clear=|id:u32| {
             if id&0x8000_0000==0 {
                 let Some(car)=self.traffic.vehicles.get(id as usize)else{return true};
@@ -812,7 +852,7 @@ impl World {
             if j==i{return;}
             let Some(p)=self.people.get(j)else{return};
             if !p.alive||p.ride!=Ride::Foot||!matches!(p.state,State::Moving|State::Possessed|State::Duty){return;}
-            if gap2(from,(p.x,p.z))<limit{near.push(LocalPerson{id:j,p:(p.x,p.z)});}
+            if gap2(from,(p.x,p.z))<limit{near.push(LocalPerson{id:j,p:(p.x,p.z),heading:p.heading,mobile:p.state==State::Moving&&!self.talks.contains_key(&self.ph(j))});}
         };
         if self.pedestrian_obstacles.tick==Some(self.tick){
             // Index positions are from the beginning of this tick; allow
@@ -848,70 +888,132 @@ impl World {
         best.map(|v|v.1)
     }
 
-    /// One local steering pass for *every* foot step: collision with real
-    /// oriented vehicle bodies, swept person bodies, traffic signals and
-    /// walls. Head-on walkers prefer their own right, rather than mirroring
-    /// a random left/right decision and dancing around each other.
+    /// Break old overlapping clusters even when the route is momentarily
+    /// blocked or the desired step is a red-light wait. No teleports and no
+    /// new contacts: a bounded physical step must lower penetration energy.
+    fn separate_pedestrians(&self,i:usize,from:Point,len:f32,allow_lot:bool,near:&[LocalPerson])->Option<Point>{
+        let c=&self.people[i];
+        let base=(crate::rng::hash(c.seed^i as u32)%32) as f32*std::f32::consts::TAU/32.0;
+        let on_road=self.pedestrian_roadway(from);
+        let mut best=None::<(f32,Point)>;
+        for factor in [1.0f32,0.5,0.25]{
+            let step=len.min(0.20)*factor;
+            for k in 0..16{
+                let (s,q)=(base+k as f32*std::f32::consts::TAU/16.0).sin_cos();
+                let to=(from.0+s*step,from.1+q*step);
+                if !on_road&&self.pedestrian_roadway(to){continue;}
+                let Some(gain)=separation_gain(from,to,near)else{continue};
+                if !self.pedestrian_surface(i,to,allow_lot)||!self.pedestrian_clear(from,to)||!self.pedestrian_signal_open(from,to){continue;}
+                if best.is_none_or(|v|gain>v.0){best=Some((gain,to));}
+            }
+            if let Some((_,to))=best{return Some(to);}
+        }
+        None
+    }
+
+    /// Red-light waiters normally stand still. Only make room when somebody
+    /// already on the crossing is trying to reach the kerb beside us.
+    fn yield_to_crossing(&self,i:usize,from:Point,len:f32,allow_lot:bool,near:&[LocalPerson])->Option<Point>{
+        let crossing=near.iter().filter(|n|{
+            if !n.mobile||gap2(n.p,from)>1.4*1.4||!self.pedestrian_roadway(n.p){return false;}
+            let (s,c)=n.heading.sin_cos();
+            (from.0-n.p.0)*s+(from.1-n.p.1)*c>0.1
+        }).min_by(|a,b|gap2(a.p,from).total_cmp(&gap2(b.p,from)))?;
+        let (dx,dz)=(from.0-crossing.p.0,from.1-crossing.p.1);
+        let d=dx.hypot(dz).max(0.01);
+        let mut best=None::<(f32,Point)>;
+        for factor in [1.0f32,0.5] {
+            let step=len.min(0.19)*factor;
+            for k in 0..12 {
+                let (s,q)=(k as f32*std::f32::consts::TAU/12.).sin_cos();
+                let p=(from.0+s*step,from.1+q*step);
+                if gap2(p,crossing.p)<=gap2(from,crossing.p)+0.015
+                    || self.pedestrian_roadway(p)||!self.pedestrian_surface(i,p,allow_lot)||!self.pedestrian_clear(from,p)
+                    ||!clear_people(from,p,near)||!self.pedestrian_signal_open(from,p){continue;}
+                let score=(dx*s+dz*q)/d+room_at(p,near)/(FOLLOW_GAP*FOLLOW_GAP);
+                if best.is_none_or(|v|score>v.0){best=Some((score,p));}
+            }
+            if let Some((_,p))=best{return Some(p);}
+        }
+        None
+    }
+
+    /// One local steering pass for *every* foot step. Predict a head-on
+    /// encounter before reaching shoulder contact, keep a consistent side
+    /// through the encounter, and give a narrow passage to the lower-ID
+    /// walker rather than having both directions reverse every few ticks.
     pub(crate) fn pedestrian_step(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
         let c=&self.people[i];let from=(c.x,c.z);
         let (dx,dz)=(desired.0-from.0,desired.1-from.1);let len=dx.hypot(dz);
         if len<0.0001{return Some(from);}
-        // Main motion is at most half a metre/tick. A slightly larger ring
-        // also covers idle wander steps and soft lookahead.
-        let near=self.nearby_people(i,from,len+1.6);
+        let near=self.nearby_people(i,from,len+1.85);
+        let starting_room=room_at(from,&near);
+        let overlapping=starting_room<PERSON_GAP*PERSON_GAP-0.000001;
+        if overlapping{
+            if let Some(p)=self.separate_pedestrians(i,from,len,allow_lot,&near){return Some(p);}
+        }
         if !self.pedestrian_signal_open(from,desired){
             if self.pedestrian_roadway(from){return Some(self.pedestrian_retreat(i,from,len,allow_lot,&near).unwrap_or(from));}
-            return Some(from);
+            return Some(self.yield_to_crossing(i,from,len,allow_lot,&near).unwrap_or(from));
         }
         let terrain_clear=|p:Point|self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p)&&self.pedestrian_signal_open(from,p);
         let direct_terrain=self.pedestrian_surface(i,desired,allow_lot)&&self.pedestrian_clear(from,desired);
         let direct_person=clear_people(from,desired,&near);
-        // Empty street / park: keep the cheap straight-line path.
         if direct_terrain&&direct_person&&near.is_empty()&&c.waited==0{return Some(desired);}
-        let starting_room=room_at(from,&near);let direct_room=room_at(desired,&near);
+        let (ux,uz)=(dx/len,dz/len);
+        let meeting=near.iter().any(|n|{
+            let (nx,nz)=(n.p.0-from.0,n.p.1-from.1);
+            let forward=nx*ux+nz*uz;
+            if !(0.05..1.5).contains(&forward)||(nx*uz-nz*ux).abs()>0.62{return false;}
+            let (s,q)=n.heading.sin_cos();
+            !n.mobile||n.mobile&&(s*ux+q*uz)<0.45
+        });
+        let direct_room=room_at(desired,&near);
         let soft_block=direct_room<FOLLOW_GAP*FOLLOW_GAP-0.015&&direct_room<starting_room-0.012;
-        let ahead_direct=(desired.0+dx/len*0.55,desired.1+dz/len*0.55);
-        let direct_clear_ahead=||terrain_clear(ahead_direct)&&clear_people(desired,ahead_direct,&near);
-        if direct_terrain&&direct_person&&!soft_block&&(c.waited==0||len<0.06||direct_clear_ahead()){return Some(desired);}
-        let crowd_block=!direct_person||soft_block;
-        let overlapping=starting_room<PERSON_GAP*PERSON_GAP;
-        // In a genuinely single-width constriction only the higher-ID
-        // walker yields backwards; two neighbours never both retreat.
-        let extra_yield=c.waited>=90&&(self.tick/24+crate::rng::hash(c.seed)%3)%3==0;
-        let yield_back=near.iter().any(|n|n.id<i&&gap2(n.p,from)<1.3*1.3)||extra_yield;
+        let forward_clear=|p:Point|{
+            let ahead=(p.0+ux*0.62,p.1+uz*0.62);
+            clear_people(p,ahead,&near)&&self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead)
+        };
+        if direct_terrain&&direct_person&&!soft_block&&!meeting&&(c.waited<24||len<0.06||forward_clear(desired)){return Some(desired);}
+        let crowd_block=!direct_person||soft_block||meeting;
+        let yield_back=near.iter().any(|n|n.id<i&&gap2(n.p,from)<1.4*1.4)
+            ||near.iter().any(|n|!n.mobile&&gap2(n.p,from)<1.2*1.2);
         let sidewalk=!self.pedestrian_roadway(from)&&!self.pedestrian_roadway(desired);
-        // A deterministic universal right-hand passing preference. Vehicle
-        // avoidance still respects each person's established heading.
         let side=if crowd_block||c.seed&1==0{1.0}else{-1.0};
         let (hs,hc)=c.heading.sin_cos();
         let mut best=None::<(f32,Point)>;
-        // If the direct step is legal but needs more breathing room, score
-        // it as a candidate instead of instantly swerving left and right.
         if direct_terrain&&direct_person{
-            let score=1.55+(dx*hs+dz*hc)/len*0.85+1.15*direct_room/(FOLLOW_GAP*FOLLOW_GAP)
-                +if direct_clear_ahead(){0.9}else{0.0}-if soft_block{0.65}else{0.0};
+            let score=1.45+(dx*hs+dz*hc)/len*0.70+1.15*direct_room/(FOLLOW_GAP*FOLLOW_GAP)
+                +if forward_clear(desired){1.05}else{0.0}-if soft_block||meeting{0.85}else{0.0};
             best=Some((score,desired));
         }
-        for angle in [0.48f32,0.85,1.22,1.57,2.12,2.72,3.14]{for sign in [side,-side]{
-            let (s,q)=(angle*sign).sin_cos();
-            // Do not turn around simply because a line ahead has stopped.
-            // A previously overlapping pair can still escape backwards.
-            if crowd_block&&direct_terrain&&!overlapping&&!yield_back&&q< -0.15{continue;}
-            let (px,pz)=(dx*q-dz*s,dx*s+dz*q);
-            let p=(from.0+px,from.1+pz);
-            if !clear_people(from,p,&near)||!terrain_clear(p){continue;}
-            // Don't force a crowd off the sidewalk into moving road traffic.
-            if sidewalk&&crowd_block&&direct_terrain&&self.pedestrian_roadway(p){continue;}
-            let ahead=(p.0+px/len*0.72,p.1+pz/len*0.72);
-            let clear_ahead=clear_people(p,ahead,&near)&&self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead);
-            let room=room_at(p,&near)/(FOLLOW_GAP*FOLLOW_GAP);
-            let score=q*1.55+(px*hs+pz*hc)/len*0.85+1.15*room+if clear_ahead{0.9}else{0.0}
-                +if crowd_block&&sign>0.0{0.22}else{0.0}
-                -if sidewalk&&self.pedestrian_roadway(p){0.65}else{0.0};
-            if best.is_none_or(|old|score>old.0){best=Some((score,p));}
-        }}
+        for factor in [1.0f32,0.55,0.28]{
+            for angle in [0.40f32,0.68,0.94,1.22,1.57,1.96,2.35,2.72,3.14]{for sign in [side,-side]{
+                let (s,q)=(angle*sign).sin_cos();
+                // The higher-priority resident advances, the other resident
+                // moves aside or backs into a pocket. Both never retreat
+                // simply because they happened to share a timer.
+                if crowd_block&&direct_terrain&&!overlapping&&!yield_back&&q< -0.20{continue;}
+                let (px,pz)=((dx*q-dz*s)*factor,(dx*s+dz*q)*factor);
+                let p=(from.0+px,from.1+pz);
+                if !clear_people(from,p,&near)||!terrain_clear(p){continue;}
+                if sidewalk&&crowd_block&&direct_terrain&&self.pedestrian_roadway(p){continue;}
+                let ahead=(p.0+px/(len*factor)*0.52,p.1+pz/(len*factor)*0.52);
+                let clear_ahead=clear_people(p,ahead,&near)&&self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead);
+                let room=room_at(p,&near)/(FOLLOW_GAP*FOLLOW_GAP);
+                // Looking ahead along the *intended* route avoids oscillating
+                // from one sideways trial heading to another.
+                let score=q*1.45+(px*hs+pz*hc)/(len*factor)*0.70+1.15*room
+                    +if forward_clear(p){1.05}else{0.0}+if clear_ahead{0.35}else{0.0}
+                    +if crowd_block&&sign>0.0{if meeting{0.55}else{0.24}}else{0.0}
+                    +if c.waited>=36&&yield_back&&q<0.0{0.40*room}else{0.0}
+                    -if sidewalk&&self.pedestrian_roadway(p){0.85}else{0.0}
+                    -(1.0-factor)*0.95;
+                if best.is_none_or(|old|score>old.0){best=Some((score,p));}
+            }}
+            if best.is_some(){break;}
+        }
         if let Some((_,p))=best{
-            // Gentle following is preferable to touching the person just ahead.
             if crowd_block&&p==desired&&direct_room<0.61*0.61&&direct_room<starting_room{
                 for f in [0.5,0.25]{let q=(from.0+dx*f,from.1+dz*f);
                     if clear_people(from,q,&near)&&room_at(q,&near)>direct_room+0.008&&terrain_clear(q){return Some(q);}
@@ -920,8 +1022,6 @@ impl World {
             }
             return Some(p);
         }
-        // A temporary crowd stop is not a failed route and must not rotate
-        // the character or trigger a fresh route back through the crowd.
         if crowd_block||near.iter().any(|n|gap2(n.p,from)<1.0){Some(from)}else{None}
     }
 
@@ -930,35 +1030,101 @@ impl World {
         self.traffic.drivers.contains_key(&h)||self.traffic.riders.contains_key(&h)
     }
 
-    fn boarding_door(&self,i:usize,id:usize,from:Point)->Point{
+    fn boarding_door(&self,i:usize,id:usize,from:Point)->Option<Point>{
         let car=&self.traffic.vehicles[id];let (s,c)=car.heading.sin_cos();
         let driver=self.traffic.drivers.get(&self.ph(i))==Some(&id);
         let along=if driver{0.8}else{-0.8};
         let sides=[(car.x+c*1.27+s*along,car.z-s*1.27+c*along),(car.x-c*1.27+s*along,car.z+s*1.27+c*along)];
         // Stable nearest side; the driver uses a front door and riders use
         // rear doors. A boarding person changes to Transit and frees its spot.
-        sides.into_iter().filter(|&p|self.pedestrian_clear(p,p)).min_by(|&a,&b|distance(a,from).total_cmp(&distance(b,from))).unwrap_or(sides[0])
+        sides.into_iter().filter(|&p|self.pedestrian_surface(i,p,true)&&self.pedestrian_clear(p,p)).min_by(|&a,&b|distance(a,from).total_cmp(&distance(b,from)))
     }
 
-    fn disembark_point(&self,i:usize,point:Point,heading:f32,assigned:&[Point])->Point{
+    /// A newly visible resident was not in the foot index at tick start.
+    /// Register immediately before any other car/crew tries the same door.
+    pub(crate) fn register_foot_exit(&mut self,i:usize){
+        let p=&self.people[i];
+        if let Some(k)=self.map.at(p.x,p.z){
+            let ids=self.pedestrian_cells.entry(k).or_default();
+            if !ids.contains(&(i as u32)){ids.push(i as u32);}
+        }
+    }
+
+    /// Service crew and private passengers use the same live body/ground test.
+    pub(crate) fn foot_exit_clear(&self,i:usize,p:Point)->bool{
+        self.pedestrian_surface(i,p,true)&&self.pedestrian_clear(p,p)&&
+            self.nearby_people(i,p,1.0).iter().all(|n|gap2(p,n.p)>=PERSON_GAP*PERSON_GAP)
+    }
+
+    fn safe_disembark_point(&self,i:usize,point:Point,heading:f32,assigned:&[Point],wide:bool)->Option<Point>{
         let (s,c)=heading.sin_cos();
         let near=self.nearby_people(i,point,6.0);
         let goal=self.b(self.people[i].goal).map_or(point,|b|b.door);
         let mut best=None::<(f32,Point)>;
-        let mut fallback=None::<(f32,Point)>;
         for r in [1.34f32,1.94,2.54,3.14,3.74,4.34]{
+            if !wide&&r>1.94{break;}
             for along in [0.85f32,-0.85,0.0,1.7,-1.7,2.55,-2.55]{for side in [1.0f32,-1.0]{
                 let p=(point.0+c*r*side+s*along,point.1-s*r*side+c*along);
                 if !self.pedestrian_surface(i,p,true)||!self.pedestrian_clear(p,p){continue;}
                 let space=near.iter().map(|n|gap2(p,n.p)).chain(assigned.iter().map(|&q|gap2(p,q))).fold(f32::MAX,f32::min);
                 let score=distance(p,goal)+r*2.5+along.abs()*0.75;
-                if fallback.is_none_or(|old|space>old.0){fallback=Some((space,p));}
                 if space>=PERSON_GAP*PERSON_GAP&&best.is_none_or(|old|score<old.0){best=Some((score,p));}
             }}
             // Don't teleport farther than the first free ring of doors.
-            if let Some((_,p))=best{return p;}
+            if let Some((_,p))=best{return Some(p);}
         }
-        fallback.map_or((point.0+c*1.4,point.1-s*1.4),|old|old.1)
+        None
+    }
+
+    fn disembark_point(&self,i:usize,point:Point,heading:f32,assigned:&[Point])->Point{
+        // Only forced cancellations/legacy recovery use the expanded search.
+        self.safe_disembark_point(i,point,heading,assigned,true)
+            .unwrap_or_else(||(point.0+heading.cos()*1.4,point.1-heading.sin()*1.4))
+    }
+
+    /// Parking has finished, but people remain aboard until a real doorway
+    /// is clear. One per tick ensures new pedestrians are indexed before the
+    /// next person exits. On a full pavement the car releases the driveway,
+    /// not its passengers into the crowd.
+    fn unload_stopped(&mut self,id:usize,mut t:Trip,parked:bool)->bool{
+        if parked{self.traffic.vehicles[id].bay=Some(t.bay);}
+        self.release_parking(id);
+        self.release_crossing(t.driver);
+        self.release_lane(slot(t.driver));
+        let car=&self.traffic.vehicles[id];let point=(car.x,car.z);let heading=car.heading;
+        let mut removed=None;
+        for (k,&h) in t.passengers.iter().enumerate(){
+            if !self.p(h).is_some_and(|p|p.state==State::Transit){
+                removed=Some(k);break;
+            }
+            let i=slot(h);
+            if let Some(exit)=self.safe_disembark_point(i,point,heading,&[],!parked){
+                let p=&mut self.people[i];
+                p.state=State::Moving;p.ride=Ride::Foot;(p.x,p.z)=exit;p.path.clear();p.leg=0;p.waited=0;
+                self.repath(i);
+                self.register_foot_exit(i);
+                removed=Some(k);break;
+            }
+        }
+        if let Some(k)=removed{
+            self.traffic.riders.remove(&t.passengers.remove(k));
+            self.traffic.vehicles[id].trip=Some(t);
+            return true;
+        }
+        if t.passengers.is_empty()&&self.safe_disembark_point(slot(t.driver),point,heading,&[],!parked).is_some(){
+            self.traffic.vehicles[id].trip=Some(t);
+            self.finish_drive(id,parked);
+            return false;
+        }
+        self.traffic.vehicles[id].trip=Some(t);true
+    }
+
+    fn abort_trip(&mut self,id:usize,mut t:Trip)->bool{
+        if t.stage==Stage::Walk{
+            self.traffic.vehicles[id].trip=Some(t);self.finish_drive(id,false);return false;
+        }
+        t.stage=Stage::Abort;t.speed=0.0;t.wait=0;
+        self.unload_stopped(id,t,false)
     }
 
     fn walk_to_car(&mut self, i: usize, pickup: &[Point], id: usize) -> bool {
@@ -966,7 +1132,11 @@ impl World {
             let c = &self.people[i];
             let leg = c.leg as usize;
             let Some(&old_point) = pickup.get(leg) else { return true };
-            let point = if leg + 1 == pickup.len() { self.boarding_door(i,id,(c.x,c.z)) } else if distance((c.x,c.z),old_point)<8.0 {self.clear_walk_target(i,old_point,true)}else{old_point};
+            let point = if leg + 1 == pickup.len() {
+                let Some(p)=self.boarding_door(i,id,(c.x,c.z)) else {
+                    self.people[i].waited=self.people[i].waited.saturating_add(1);return false;
+                };p
+            } else if distance((c.x,c.z),old_point)<8.0 {self.clear_walk_target(i,old_point,true)}else{old_point};
             let (dx, dz) = (point.0 - c.x, point.1 - c.z);
             let d = dx.hypot(dz);
             let tolerance=if leg+1==pickup.len(){0.38}else{0.70};
@@ -982,6 +1152,10 @@ impl World {
                     c.heading=(next.0-from.0).atan2(next.1-from.1);
                     (c.x,c.z)=next;
                     if !signal_wait{c.waited=if distance(next,point)<d-0.04{c.waited.saturating_sub(1)}else{c.waited.saturating_add(1)};}
+                } else if !signal_wait {
+                    // A local crowd stop is Some(from), not None. The old
+                    // counter never advanced and pickups waited forever.
+                    c.waited=c.waited.saturating_add(1);
                 }
             } else if !signal_wait{self.people[i].waited=self.people[i].waited.saturating_add(1);}
             return false;
@@ -1028,7 +1202,7 @@ impl World {
         let Some(cell)=self.map.at(to.0,to.1) else{return false};let (cx,cz)=self.map.xz(cell);
         let gap=|p:Point,c:Point,a:f32|{let(s,q)=a.sin_cos();let(x,z)=(p.0-c.0,p.1-c.1);((x*q-z*s).abs()-1.55).max((x*s+z*q).abs()-half-0.32)};
         for dz in -1..=1{for dx in -1..=1{for &i in self.map.idx(cx+dx,cz+dz).and_then(|k|self.pedestrian_cells.get(&k)).into_iter().flatten(){
-            let c=&self.people[i as usize];if !c.alive||c.ride!=Ride::Foot||!matches!(c.state,State::Moving|State::Possessed){continue;}
+            let c=&self.people[i as usize];if !c.alive||c.ride!=Ride::Foot||!matches!(c.state,State::Moving|State::Possessed|State::Duty){continue;}
             let p=(c.x,c.z);if distance(p,to)>half+2.5{continue;}let end=gap(p,to,yaw);
             if end<0.0&&end<gap(p,from,heading)-0.0001{return true;}
         }}}false
@@ -1158,13 +1332,10 @@ impl World {
         let car = &self.traffic.vehicles[id];
         let at = (car.x, car.z);
         let heading = car.heading;
+        if t.stage==Stage::Abort{return self.unload_stopped(id,t,false);}
         let valid = self.b(t.goal).is_some() && self.bay_road(t.bay).is_some();
-        if !valid {
-            self.traffic.vehicles[id].trip = Some(t);
-            self.finish_drive(id, false);
-            return false;
-        }
-
+        if !valid {return self.abort_trip(id,t);}
+        if t.stage==Stage::Park&&t.next>=t.turns.len(){return self.unload_stopped(id,t,true);}
         if t.stage == Stage::Walk {
             let here = self.walk_to_car(i, &t.pickup, id);
             if !here && self.people[i].waited>=200 {self.traffic.vehicles[id].trip=Some(t);self.people[i].waited=0;self.finish_drive(id,false);return false;}
@@ -1251,9 +1422,7 @@ impl World {
                 self.traffic.vehicles[id].trip = Some(t);
                 return true;
             }
-            self.traffic.vehicles[id].trip = Some(t);
-            self.finish_drive(id, false);
-            return false;
+            return self.abort_trip(id,t);
         }
 
         let mut blocked = false;
@@ -1335,11 +1504,7 @@ impl World {
         if blocked {
             t.speed = 0.0;
             if !waiting_signal {t.wait=t.wait.saturating_add(1);}
-            if t.wait >= 600 {
-                self.traffic.vehicles[id].trip = Some(t);
-                self.finish_drive(id, false);
-                return false;
-            }
+            if t.wait >= 600 {return self.abort_trip(id,t);}
         } else {
             t.wait = 0;
             if step >= d {
@@ -1351,9 +1516,7 @@ impl World {
                                 if let Some((_, heading, _)) = self.bay_geometry(t.bay) {
                                     self.traffic.vehicles[id].heading = heading;
                                 }
-                                self.traffic.vehicles[id].trip = Some(t);
-                                self.finish_drive(id, true);
-                                return false;
+                                return self.unload_stopped(id,t,true);
                             }
                             self.release_parking(id);
                             t.stage = Stage::Road;
@@ -1366,7 +1529,7 @@ impl World {
                         t.turns = self.bay_geometry(t.bay).unwrap().2;
                         t.next = 0;
                     }
-                    Stage::Walk => unreachable!(),
+                    Stage::Walk|Stage::Abort => unreachable!(),
                 }
             }
         }
@@ -1621,6 +1784,78 @@ mod pedestrian_tests {
     use super::*;
 
     #[test]
+    fn stopped_trip_waits_for_clear_doors_and_unloads_separately_after_reload(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let work=w.place(crate::catalog::kind::OFFICE,39,21,1,1.0).unwrap();
+        let lot=w.place(PARKING,39,18,1,1.0).unwrap();
+        let a=w.spawn(1,25.,true,1).unwrap();let b=w.spawn(1,25.,true,2).unwrap();
+        let ah=w.ph(a);let bh=w.ph(b);
+        let id=w.add_vehicle(Owner::Citizen(ah),lot).unwrap();
+        let car=&w.traffic.vehicles[id];
+        let (x,z,yaw,bay)=(car.x,car.z,car.heading,car.bay.unwrap());let(s,c)=yaw.sin_cos();
+        for (i,state) in [(a,State::Moving),(b,State::Transit)]{
+            let p=&mut w.people[i];p.x=x;p.z=z;p.goal=work;p.ride=Ride::Car;p.state=state;
+        }
+        w.traffic.drivers.insert(ah,id);w.traffic.riders.insert(bh,id);
+        w.traffic.vehicles[id].trip=Some(Trip{driver:ah,from:0,goal:work,bay,passengers:vec![bh],delivery:false,
+            stage:Stage::Park,pickup:vec![],speed:0.,wait:0,turns:vec![],next:0});
+        let mut blocks=vec![];
+        for r in [1.34f32,1.94]{for along in [0.85f32,-0.85,0.0,1.7,-1.7,2.55,-2.55]{for side in [1.0f32,-1.0]{
+            let i=w.spawn(1,55.,true,3).unwrap();let p=&mut w.people[i];p.state=State::Moving;p.ride=Ride::Foot;
+            (p.x,p.z)=(x+c*r*side+s*along,z-s*r*side+c*along);blocks.push(i);
+        }}}
+        w.index_pedestrians();
+        for _ in 0..10{
+            assert!(w.advance_vehicle(a),"must wait when doors are occupied");
+            assert_eq!(w.people[b].state,State::Transit);
+            assert_eq!(w.people[a].ride,Ride::Car);
+            w.tick+=1;w.index_pedestrians();
+        }
+        for i in 0..w.people.len(){w.people[i].has_car=w.traffic.owned.contains_key(&w.ph(i));}
+        let saved=w.save();let mut w=World::load(&saved).unwrap();
+        assert!(saved==w.save(), "stopped trip save must roundtrip");
+        assert_eq!(w.active_car(ah),Some(id));assert_eq!(w.active_car(bh),Some(id));
+        assert_eq!(w.people[b].state,State::Transit);
+        assert!(w.traffic.vehicles[id].trip.is_some());
+        for (k,i) in blocks.into_iter().enumerate(){let p=&mut w.people[i];(p.x,p.z)=(100.0+k as f32,100.0);}
+        w.index_pedestrians();
+        assert!(w.advance_vehicle(a));
+        assert_eq!(w.people[b].state,State::Moving);
+        assert_eq!(w.people[b].ride,Ride::Foot);
+        let p=(w.people[b].x,w.people[b].z);
+        assert!(World::car_clearance(p,(x,z),yaw)>=0.);
+        // Second release in the same tick must still see the first passenger.
+        assert!(!w.advance_vehicle(a));
+        let q=(w.people[a].x,w.people[a].z);
+        assert!(distance(p,q)>=0.499,"overlap after dismount");
+        assert!(World::car_clearance(q,(x,z),yaw)>=0.);
+        assert!(w.traffic.vehicles[id].trip.is_none());
+        assert_eq!(w.population,30);
+    }
+    #[test]
+    fn standing_pickup_counts_blocked_ticks(){
+        let mut w=World::new(128,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let road=w.map.idx(10,10).unwrap();w.map.road[road]=true;
+        let a=w.spawn(1,25.,true,1).unwrap();
+        (w.people[a].x,w.people[a].z)=(100.,100.);
+        for k in 0..6{
+            let i=w.spawn(1,25.,true,2).unwrap();let angle=k as f32*std::f32::consts::TAU/6.;
+            (w.people[i].x,w.people[i].z)=(100.+angle.cos()*0.5,100.+angle.sin()*0.5);
+        }
+        for _ in 0..220{
+            w.index_pedestrians();
+            assert!(!w.walk_to_car(a,&[(110.,100.),(120.,100.)],0));w.tick+=1;
+        }
+        assert!(w.people[a].waited>=200,"blocked pickup must reach recovery timeout: {}",w.people[a].waited);
+        assert!(distance((w.people[a].x,w.people[a].z),(100.,100.))<0.05);
+    }
+
+    #[test]
     fn opposite_walkers_pass_on_separate_sides_without_body_intersections(){
         let mut w=World::new(128,7);
         w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
@@ -1652,8 +1887,174 @@ mod pedestrian_tests {
         assert!(turns.iter().sum::<u32>()<12,"pedestrian dance/backtracking {turns:?}");
     }
     #[test]
+    fn crossing_crowds_make_progress() {
+        let mut w=World::new(128,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let origin=(100.0f32,100.0f32);
+        // Stream of opposing and crossing trajectories, with narrow
+        // initial spacing. Citizens at the end leave the test area.
+        let mut walkers=vec![];
+        for d in 0..4 {
+            let (fx,fz)=[(1.,0.),(-1.,0.),(0.,1.),(0.,-1.)][d];
+            for n in 0..5 {
+                let i=w.spawn(1,25.,true,(d*5+n) as u32+1).unwrap();
+                let c=&mut w.people[i];
+                let start=8.+n as f32*0.78;
+                c.x=origin.0-fx*start+fz*0.15;
+                c.z=origin.1-fz*start-fx*0.15;
+                c.heading=fx.atan2(fz);
+                let target=(origin.0+fx*(8.+n as f32*0.78)+fz*0.15,origin.1+fz*(8.+n as f32*0.78)-fx*0.15);
+                walkers.push((i,target,false));
+            }
+        }
+        let mut gap=f32::MAX;let mut stopped=0u32;
+        for t in 0..700 {
+            w.index_pedestrians();
+            for (i,target,arrived) in &mut walkers {
+                if *arrived{continue;}
+                let c=&w.people[*i];let p=(c.x,c.z);let d=distance(p,*target);
+                if d<0.18{*arrived=true;w.people[*i].state=State::Inside;continue;}
+                let k=0.22f32.min(d)/d;
+                let desired=(p.0+(target.0-p.0)*k,p.1+(target.1-p.1)*k);
+                let step=w.pedestrian_step(*i,desired,false).unwrap_or(p);
+                let n=&mut w.people[*i];
+                if step==p{n.waited=n.waited.saturating_add(1);}else{
+                    n.heading=(step.0-p.0).atan2(step.1-p.1);(n.x,n.z)=step;
+                    n.waited=if distance(step,*target)<d-0.04{n.waited.saturating_sub(2)}else{n.waited.saturating_add(1)};
+                }
+                if n.waited>220 && t%100==0 {stopped+=1;}
+            }
+            for (n,(i,_,arrived)) in walkers.iter().enumerate(){if *arrived{continue;}for (j,_,done) in &walkers[n+1..]{if *done{continue;}gap=gap.min(distance((w.people[*i].x,w.people[*i].z),(w.people[*j].x,w.people[*j].z)));}}
+            if walkers.iter().all(|&(_,_,a)|a){break;}
+            w.tick+=1;
+        }
+        let arrived=walkers.iter().filter(|&&(_,_,a)|a).count();
+        eprintln!("CROSS arrived {arrived}/{} gap {gap} stopped {stopped}",walkers.len());
+        assert_eq!(arrived,walkers.len(),"crowd still blocked");
+        assert!(gap>=0.499,"body overlap {gap}");
+    }
+
+    #[test]
+    fn opposite_crowds_on_narrow_pavement() {
+        let mut w=World::new(128,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);
+        let (cx,cz)=w.map.center(w.map.idx(30,20).unwrap());
+        for x in 11..59 {
+            // A hard boundary on the norrow riverwalk.
+            let cell=w.map.idx(x,21).unwrap();w.map.kind[cell]=crate::map::terrain::SHALLOW;
+        }
+        let mut walkers=vec![];
+        let z=cz+4.2;
+        for d in [1.0f32,-1.0] {
+            for n in 0..8 {
+                let i=w.spawn(1,25.,true,n+1).unwrap();
+                let c=&mut w.people[i];c.x=cx-d*(5.+n as f32*0.65);c.z=z;c.heading=d.atan2(0.0);
+                walkers.push((i,(cx+d*(8.+n as f32*0.85),z),false));
+            }
+        }
+        let mut min_gap=f32::MAX;let mut worst=0u8;
+        for _ in 0..1100 {
+            w.index_pedestrians();
+            for (i,target,arrived) in &mut walkers {
+                if *arrived{continue;}
+                let c=&w.people[*i];let p=(c.x,c.z);let d=distance(p,*target);
+                if d<0.18{*arrived=true;w.people[*i].state=State::Inside;continue;}
+                let k=0.22f32.min(d)/d;
+                let desired=(p.0+(target.0-p.0)*k,p.1+(target.1-p.1)*k);
+                let step=w.pedestrian_step(*i,desired,false).unwrap_or(p);
+                let n=&mut w.people[*i];
+                if step==p{n.waited=n.waited.saturating_add(1);}else{
+                    n.heading=(step.0-p.0).atan2(step.1-p.1);(n.x,n.z)=step;
+                    n.waited=if distance(step,*target)<d-0.04{n.waited.saturating_sub(2)}else{n.waited.saturating_add(1)};
+                }
+                worst=worst.max(n.waited);
+            }
+            for (n,(i,_,arrived)) in walkers.iter().enumerate(){if *arrived{continue;}for (j,_,done) in &walkers[n+1..]{if *done{continue;}min_gap=min_gap.min(distance((w.people[*i].x,w.people[*i].z),(w.people[*j].x,w.people[*j].z)));}}
+            if walkers.iter().all(|&(_,_,a)|a){break;}
+            w.tick+=1;
+        }
+        let arrived=walkers.iter().filter(|&&(_,_,a)|a).count();
+        eprintln!("NARROW arrived {arrived}/{} gap {min_gap} worst waiting {worst}",walkers.len());
+        assert_eq!(arrived,walkers.len(),"crowd still blocked");
+        assert!(min_gap>=0.499,"body overlap {min_gap}");
+    }
+
+    #[test]
+    fn previously_interpenetrating_cluster_spreads_without_new_collisions() {
+        let mut w=World::new(128,9);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let mut ids=vec![];
+        // The central person overlaps bodies in four directions; no strict
+        // per-pair-monotonic full step is possible. The older solver froze.
+        for n in 0..12 {
+            let i=w.spawn(1,25.,true,n).unwrap();
+            let a=n as f32*std::f32::consts::TAU/12.;
+            let (s,c)=a.sin_cos();
+            w.people[i].x=100.+s*0.22;w.people[i].z=100.+c*0.22;w.people[i].heading=a;
+            ids.push((i,(100.+s*5.,100.+c*5.)));
+        }
+        let original:Vec<_>=ids.iter().map(|&(i,_)|(w.people[i].x,w.people[i].z)).collect();
+        for _ in 0..160 {
+            w.index_pedestrians();
+            for &(i,target) in &ids {
+                let p=(w.people[i].x,w.people[i].z);
+                let d=distance(p,target);if d<0.1{continue;}
+                let k=0.18f32.min(d)/d;
+                let desired=(p.0+(target.0-p.0)*k,p.1+(target.1-p.1)*k);
+                let before:Vec<_>=ids.iter().filter(|&&(j,_)|j!=i).map(|&(j,_)|(w.people[j].x,w.people[j].z)).collect();
+                let q=w.pedestrian_step(i,desired,false).unwrap_or(p);
+                assert!(distance(p,q)<=0.181,"movement teleported");
+                for old in before {
+                    assert!(distance(p,old)<0.499||distance(q,old)>=0.499,"newly overlapped a clear pedestrian");
+                }
+                let c=&mut w.people[i];if p!=q{c.heading=(q.0-p.0).atan2(q.1-p.1);(c.x,c.z)=q;}
+            }
+            w.tick+=1;
+        }
+        for (k,&(i,target)) in ids.iter().enumerate(){
+            let p=(w.people[i].x,w.people[i].z);
+            assert!(distance(p,target)<0.2,"a legacy overlapped resident never resumed walking: original {:?}, now {:?}, target {:?}",original[k],p,target);
+            for &(j,_) in &ids[k+1..] {assert!(distance(p,(w.people[j].x,w.people[j].z))>=0.499);}
+        }
+    }
+
+    #[test]
+    fn red_light_waiter_yields_on_pavement_to_person_clearing_crossing() {
+        let mut w=World::new(128,10);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(20,16,20,24);w.draw_road(16,20,24,20);
+        let (cx,cz)=w.map.center(w.map.idx(20,20).unwrap());
+        // Find a pavement-to-road boundary along the far end of a zebra.
+        let mut found=None;
+        for n in 0..36{
+            let x=-5.1+n as f32*0.05;
+            let p=(cx+x,cz+4.8);let q=(p.0+0.19,p.1);
+            if !w.pedestrian_roadway(p)&&w.pedestrian_roadway(q){found=Some((p,q));break;}
+        }
+        let (p,q)=found.expect("crossing boundary");
+        while w.pedestrian_signal_open(p,q){w.tick+=1;}
+        let i=w.spawn(1,25.,true,1).unwrap();
+        w.people[i].x=p.0;w.people[i].z=p.1;
+        w.index_pedestrians();
+        assert_eq!(w.pedestrian_step(i,q,false),Some(p),"normal red wait");
+        let j=w.spawn(1,25.,true,2).unwrap();
+        w.people[j].x=q.0+0.42;w.people[j].z=q.1;w.people[j].heading=-std::f32::consts::FRAC_PI_2;
+        assert!(w.pedestrian_roadway((w.people[j].x,w.people[j].z)));
+        w.index_pedestrians();
+        let next=w.pedestrian_step(i,q,false).unwrap();
+        assert_ne!(next,p,"red waiter made no room for crossing exit");
+        assert!(!w.pedestrian_roadway(next),"red waiter entered roadway");
+        assert!(distance(next,(w.people[j].x,w.people[j].z))>distance(p,(w.people[j].x,w.people[j].z)));
+    }
+
+    #[test]
     fn swept_people_collision_and_legacy_overlap_escape(){
-        let n=[LocalPerson{id:1,p:(0.0,0.0)}];
+        let n=[LocalPerson{id:1,p:(0.0,0.0),heading:0.,mobile:false}];
         assert!(!clear_people((-0.8,0.0),(0.8,0.0),&n),"cannot tunnel through in one long step");
         assert!(!clear_people((0.4,0.0),(0.2,0.0),&n),"legacy overlap must not deepen");
         assert!(clear_people((0.4,0.0),(0.55,0.0),&n),"old overlap can escape");

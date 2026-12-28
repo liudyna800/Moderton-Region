@@ -24,7 +24,7 @@ function restingPose(p:Person):number {
   return STAND;
 }
 
-export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;waiting?:number;detour?:IndoorPoint[];retry?:number}; fresh?:boolean }
+export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;waiting?:number;detour?:IndoorPoint[];retry?:number;yield?:{id:number;start:number;heading:number;pocket?:boolean;side:number}; blocked?:number}; fresh?:boolean }
 
 /** People inside the building the camera is in: the core says who and why, this finds them a place and walks them there. */
 export class Occupants {
@@ -151,6 +151,7 @@ export class Occupants {
           else if(!j.phase){const next=this.choose(id,act,0,info,j.floor);if(next)this.send(p,next,id);}
         }
         if(j.phase) {
+          if(was&&was!==j.phase&&p.cursor){p.cursor.yield=undefined;p.cursor.blocked=undefined;}
           if(!was || !p.route.length || changed) {
             const route=!was && j.phase!==1 && p.path.length ? this.doorRouteAt(p) : this.doorRoute(p.spot);
             if(route.length&&route!==p.route){p.route=route;p.cursor={route,fraction:j.phase===1?j.from:1,tick,offset:0};}
@@ -340,6 +341,85 @@ export class Occupants {
     }
     return null;
   }
+  /** A stable right-of-way token for an opposing walker. A resident already
+   * occupying a door wins over someone waiting for the doorway. Otherwise
+   * the same pair always chooses the same winner; no per-frame coin flip. */
+  private yieldPair(id:number,other:number,leaf?:Leaf):void {
+    const p=this.people.get(id),q=this.people.get(other),a=p?.cursor,b=q?.cursor;
+    if(!p||!q||!a||!b||(!q.local&&!q.journey.phase))return;
+    const ap=sampleRoute(a.route,a.fraction,p.journey.phase>1);
+    const bp=sampleRoute(b.route,b.fraction,q.journey.phase>1);
+    const opposed=Math.cos(ap.heading-bp.heading)<-.15;
+    // A trailing resident simply queues. Crossing/approaching traffic yields
+    // only when both want the same space, never to every nearby bystander.
+    if(!opposed&&!(b.blocked===id&&Math.cos(ap.heading-bp.heading)<.5))return;
+    const owner=leaf?this.doorOwners.get(leaf):undefined;
+    const winner=owner===id||owner===other?owner:Math.min(id,other);
+    const loser=winner===id?other:id;
+    const l=this.people.get(loser)!,lc=l.cursor!;
+    const ls=sampleRoute(lc.route,lc.fraction,l.journey.phase>1);
+    let leader=winner;
+    for(let depth=0;depth<8;depth++){
+      const next=this.people.get(leader)?.cursor?.yield?.id;
+      if(next===undefined)break;
+      if(next===loser)return;
+      leader=next;
+    }
+    if(!lc.yield)lc.yield={id:winner,start:this.atTick,heading:ls.heading,side:1};
+  }
+
+  /** Walk back along the very same route to a passing place. A yielding
+   * resident moves at ordinary step speed and occupies real space throughout;
+   * doors, floor heights and stair rails cannot be skipped by a timeout. */
+  private yieldStep(id:number,p:Person,route:IndoorPoint[],reverse:boolean,tick:number,budget:number):ReturnType<typeof sampleRoute>|null {
+    const i=this.inside!,c=p.cursor!,y=c.yield;if(!y)return null;
+    const other=this.people.get(y.id),otherCursor=other?.cursor;
+    const release=()=>{
+      c.yield=undefined;c.blocked=undefined;
+    };
+    if(!other||!otherCursor||(!other.local&&!other.journey.phase)){release();return null;}
+    const sep=Math.hypot(other.x-p.x,other.y-p.y,other.z-p.z);
+    const along=(other.x-p.x)*Math.sin(y.heading)+(other.z-p.z)*Math.cos(y.heading);
+    // The walker has actually passed the waiting body, not merely moved
+    // farther away while that body retreated.
+    if((along<-.76&&sep>.86)||sep>5.5||tick-y.start>300){release();return null;}
+    const sample=sampleRoute(route,c.fraction,reverse),from=this.point(p);
+    if(budget<.001)return {...sample,point:from,waiting:false};
+    const cell=i.cellAt(p.x,p.z),floor=Math.round((p.y-i.b.y)/FLOOR);
+    const flat=cell>=0&&cell!==i.stairs&&Math.abs(p.y-i.b.y-floor*FLOOR)<.16;
+    const inDoor=sample.leaf&&Math.hypot(p.x-sample.leaf.x,p.z-sample.leaf.z)<.85;
+    const sideStep=Math.min(.18,budget);
+    if(y.pocket&&otherCursor.blocked!==id)return {...sample,point:from,waiting:false};
+    if(flat&&!inDoor&&!y.pocket){
+      for(const side of [y.side,-y.side]){
+        const off=c.offset+side*sideStep;
+        if(Math.abs(off)>.9)continue;
+        // Sidestep on valid floor beside the current route sample. Stay
+        // on the same side until it is genuinely impossible.
+        const x=p.x+Math.cos(sample.heading)*side*sideStep,z=p.z-Math.sin(sample.heading)*side*sideStep;
+        if(i.cellAt(x,z)!==cell||!i.clearStanding(x,z,p.y)||!this.traffic.free(id,from,[x,p.y,z]))continue;
+        this.traffic.move(id,x,p.y,z);c.offset=off;y.side=side;y.pocket=Math.abs(off)>.64;
+        return {...sample,point:this.point(p),heading:Math.atan2(x-from[0],z-from[2]),waiting:false};
+      }
+    }
+    y.pocket=false;
+    const length=Math.max(.001,routeLength(route));
+    const f=Math.max(0,Math.min(1,c.fraction+(reverse?1:-1)*Math.min(.18,budget)/length));
+    const back=sampleRoute(route,f,!reverse),q=back.point;
+    const distance=Math.hypot(q[0]-p.x,q[1]-p.y,q[2]-p.z);
+    if(distance<=budget+.03&&this.traffic.free(id,from,q)){
+      c.fraction=f;c.offset=0;this.traffic.move(id,...q);return {...back,waiting:false};
+    }
+    // If a previous lateral step left us off the centreline, rejoin it
+    // gradually rather than jumping sideways to the retreat waypoint.
+    if(flat&&distance>.001){
+      const t=Math.min(1,sideStep/distance),x=p.x+(q[0]-p.x)*t,z=p.z+(q[2]-p.z)*t;
+      if(i.cellAt(x,z)===cell&&i.clearStanding(x,z,p.y)&&this.traffic.free(id,from,[x,p.y,z])){
+        this.traffic.move(id,x,p.y,z);c.offset*=1-t;return {...sample,point:this.point(p),heading:Math.atan2(x-from[0],z-from[2]),waiting:false};
+      }
+    }
+    return {...sample,point:this.point(p),waiting:false};
+  }
   /** Near a waypoint, steer to one stable side of the walking line. Never
    * choose a random angle every frame or cross a wall to escape a neighbour. */
   private navigate(id:number,p:Person,route:IndoorPoint[],target:number,reverse:boolean,tick:number):{sample:ReturnType<typeof sampleRoute>;moving:boolean;done:boolean}{
@@ -352,6 +432,8 @@ export class Occupants {
     // Catch up gently if a doorway or a stationary resident caused a delay.
     const nominal=p.journey.phase?length*Math.abs((p.journey.phase===1?1:0)-p.journey.from)/Math.max(1,p.journey.end-p.journey.start):.15;
     let budget=Math.min(3.5,delta*Math.max(.13,nominal*1.35));
+    if(c.yield){const from=this.point(p),q=this.yieldStep(id,p,route,reverse,tick,budget);if(q)return {sample:q,moving:Math.hypot(p.x-from[0],p.y-from[1],p.z-from[2])>.005,done:false};}
+    c.blocked=undefined;
     if(!reverse&&!p.journey.phase&&c.detour?.length&&delta>0){
       const q=c.detour[0],d=Math.hypot(q[0]-p.x,q[1]-p.y,q[2]-p.z),t=d>.001?Math.min(1,budget/d):1;
       const to:IndoorPoint=[p.x+(q[0]-p.x)*t,p.y+(q[1]-p.y)*t,p.z+(q[2]-p.z)*t];
@@ -373,7 +455,7 @@ export class Occupants {
       const lane=!next.leaf&&cell>=0&&cell!==i.stairs&&Math.abs(by-i.b.y-floor*FLOOR)<.15&&f>.0001&&f<.9999;
       const natural=lane?((hash(id)%101)/100-.5)*.48*(next.lateral??0):0;
       const offsets=lane?[natural,0,preference*.48,-preference*.48,preference*.72,-preference*.72]:[0];
-      let accepted=false;
+      let accepted=false,blocker:number|undefined=blockedDoor?owner:undefined;
       if(!blockedDoor)for(const wanted of offsets){
         // Lateral adjustments are only on the actual walkable floor. The
         // base route still goes through the exact door and stair waypoints.
@@ -382,7 +464,7 @@ export class Occupants {
         if(Math.abs(offset)>.015&&(!lane||i.cellAt(x,z)!==cell||!i.clearStanding(x,z,by)))continue;
         const from=this.point(p),distance=Math.hypot(x-p.x,by-p.y,z-p.z);
         if(distance>Math.max(.015,budget+.08))continue;
-        if(!this.traffic.free(id,from,[x,by,z]))continue;
+        const hit=this.traffic.blocker(id,from,[x,by,z]);if(hit!==undefined){blocker=hit;continue;}
         if(next.leaf)this.doorOwners.set(next.leaf,id);
         this.traffic.move(id,x,by,z);
         moving||=distance>.005&&!next.waiting;
@@ -394,6 +476,7 @@ export class Occupants {
         if(arc<.0001&&Math.abs(c.offset-natural)<.025)break;
         continue;
       }
+      if(blocker!==undefined){c.blocked=blocker;this.yieldPair(id,blocker,next.leaf||sample.leaf);if(c.yield)break;}
       // The last approach to a reserved chair or free standing anchor can
       // bypass a blocked centre waypoint, but still must physically walk to it.
       if(!reverse&&1-c.fraction<1.6/length&&i.cellAt(p.x,p.z)===p.spot.cell&&Math.abs(p.y-p.spot.y)<.22){
@@ -466,6 +549,18 @@ export class Occupants {
         for(const d of [.55,-.55,.78,-.78]){
           const x=point[0]+Math.cos(heading)*d,z=point[2]-Math.sin(heading)*d;
           if(i.cellAt(x,z)===cell&&i.clearStanding(x,z,point[1])&&this.traffic.at(id,x,point[1],z)){this.traffic.move(id,x,point[1],z);if(c)c.offset=d;break;}
+        }
+      }
+      // A camera streaming an already active stair/door journey may initially
+      // sample an occupied segment. Before this new model has ever been
+      // rendered, find a free previous point on its real route. Existing
+      // models never use this placement recovery and continue moving normally.
+      if(c&&!this.traffic.at(id,p.x,p.y,p.z)){
+        const dir=p.journey.phase>1?1:-1,length=Math.max(.001,routeLength(c.route));
+        for(let n=1;n<=Math.min(128,Math.ceil(length/.55));n++){
+          const f=Math.max(0,Math.min(1,c.fraction+dir*n*.55/length)),q=sampleRoute(c.route,f,p.journey.phase>1);
+          if(this.traffic.at(id,...q.point)){c.fraction=f;c.offset=0;this.traffic.move(id,...q.point);break;}
+          if(f===0||f===1)break;
         }
       }
     }

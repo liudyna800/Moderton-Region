@@ -42,7 +42,7 @@ export class IndoorTraffic {
   }
   /** Swept personal space, not merely the final point. Existing overlaps from
    * an old save may disperse, but new movement cannot deepen an overlap. */
-  free(id:number,from:IndoorPoint,to:IndoorPoint,gap=.49):boolean{
+  blocker(id:number,from:IndoorPoint,to:IndoorPoint,gap=.49):number|undefined{
     const [x,y,z]=from,[tx,ty,tz]=to,dx=tx-x,dz=tz-z,l=dx*dx+dz*dz,r2=gap*gap;
     const minx=bin(Math.min(x,tx)-gap),maxx=bin(Math.max(x,tx)+gap);
     const minz=bin(Math.min(z,tz)-gap),maxz=bin(Math.max(z,tz)+gap);
@@ -51,13 +51,22 @@ export class IndoorTraffic {
       for(const other of ids){
         if(other===id)continue;const p=this.bodies.get(other)!;
         const ox=x-p.x,oz=z-p.z,ex=tx-p.x,ez=tz-p.z;
-        const t=l>1e-9?Math.max(0,Math.min(1,-(ox*dx+oz*dz)/l)):0;
-        if(Math.abs(p.y-(y+(ty-y)*t))>=1.2)continue;
+        // Limit the planar sweep to the part where human heights overlap.
+        // A vertical/diagonal stair step can enter that range after t=0.
+        const dy=ty-y;let first=0,last=1;
+        if(Math.abs(dy)<1e-9){if(Math.abs(p.y-y)>=1.2)continue;}
+        else{
+          const t0=(p.y-1.2-y)/dy,t1=(p.y+1.2-y)/dy;
+          first=Math.max(0,Math.min(t0,t1));last=Math.min(1,Math.max(t0,t1));
+          if(first>=last)continue;
+        }
+        const t=l>1e-9?Math.max(first,Math.min(last,-(ox*dx+oz*dz)/l)):first;
         const dist=(ox+dx*t)**2+(oz+dz*t)**2,initial=ox*ox+oz*oz,end=ex*ex+ez*ez;
-        if(dist<r2-1e-6&&!(initial<r2&&end>initial+1e-7&&t<.03))return false;
+        if(dist<r2-1e-6&&!(initial<r2&&end>initial+1e-7&&first===0&&t<.03))return other;
       }
     }
-    return true;
+    return undefined;
   }
+  free(id:number,from:IndoorPoint,to:IndoorPoint,gap=.49):boolean{return this.blocker(id,from,to,gap)===undefined;}
   at(id:number,x:number,y:number,z:number,gap=.49):boolean{return this.free(id,[x,y,z],[x,y,z],gap);}
 }

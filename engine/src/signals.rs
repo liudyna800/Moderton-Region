@@ -78,10 +78,43 @@ impl World {
         self.map.at(p.0,p.1).is_some_and(|cell|carriageway(&self.map,cell,p))
     }
 
+    /// The midpoint of a zebra is a plane to cross, not an exact
+    /// appointment location. A person who sidesteps a neighbour can continue
+    /// forwards instead of walking backwards to touch that point.
+    pub(crate) fn crossing_anchor_passed(&self,i:usize,leg:usize,target:(f32,f32))->bool{
+        let p=&self.people[i];
+        if leg==0||leg+1>=p.path.len(){return false;}
+        let cell=p.path[leg] as usize;
+        if !signalized(&self.map,cell)||self.map.at(target.0,target.1)!=Some(cell)
+            ||!carriageway(&self.map,cell,target){return false;}
+        let here=self.map.xz(cell);
+        let prev=self.map.xz(p.path[leg-1] as usize);
+        let next=self.map.xz(p.path[leg+1] as usize);
+        let incoming=((here.0-prev.0).signum(),(here.1-prev.1).signum());
+        let outgoing=((next.0-here.0).signum(),(next.1-here.1).signum());
+        if incoming!=outgoing||incoming.0.abs()+incoming.1.abs()!=1{return false;}
+        let (dx,dz)=(p.x-target.0,p.z-target.1);
+        let (u,v)=(incoming.0 as f32,incoming.1 as f32);
+        let forward=dx*u+dz*v;
+        let shoulder=dx*v-dz*u;
+        (-0.04..=6.0).contains(&forward)&&shoulder.abs()<=1.45
+    }
+
     /// A conversation must not hold up a crosswalk or its waiting area.
     /// Walkers can still socialize elsewhere on ordinary pavements and lawns.
     pub(crate) fn pedestrian_chat_safe(&self,p:(f32,f32))->bool{
-        self.map.at(p.0,p.1).is_none_or(|cell|!self.map.road[cell]||(!signalized(&self.map,cell)&&!carriageway(&self.map,cell,p)))
+        let Some(cell)=self.map.at(p.0,p.1)else{return true};
+        if !self.map.road[cell]{return true;}
+        if signalized(&self.map,cell)||carriageway(&self.map,cell,p){return false;}
+        // The first few metres of pavement outside every arm are the queue
+        // and exit area of the crossing. Conversations there used to block
+        // the only free ways out even when the crossing itself was clear.
+        let (cx,cz)=self.map.center(cell);
+        let (dx,dz)=(p.0-cx,p.1-cz);
+        for (dir,v) in [(0,-dz),(1,dx),(2,dz),(3,-dx)] {
+            if v>3.0&&self.map.step(cell,dir).is_some_and(|next|signalized(&self.map,next)){return false;}
+        }
+        true
     }
 
     /// Stop a walker only before stepping off the pavement of a signalized

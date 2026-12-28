@@ -197,3 +197,60 @@ fn canceled_exit_releases_its_door_reservation_same_tick(){
     let j=near_door(&mut w,from);w.people[j].home=to;w.put_inside(j,from,Act::Home,5000);w.go(j,to,Act::Home);
     assert_eq!(w.indoor_journeys[&w.ph(j)].end,due);
 }
+
+#[test]
+fn incoming_queue_yields_door_and_departures_wait_for_actual_bodies(){
+    let mut w=town();let h=home(&mut w,20);let to=home(&mut w,28);
+    w.b_mut(h).unwrap().floors=1;
+    let point=w.door_approach(w.b(h).unwrap());
+    let side=w.b(h).unwrap().side as usize;
+    let (nx,nz)=moderton_engine::map::DIRS[side];
+    let tangent=(-nz as f32,nx as f32);
+    let mut leaving=vec![];
+    for _ in 0..5{
+        let i=near_door(&mut w,h);w.people[i].home=to;
+        w.put_inside(i,h,Act::Home,5000);w.go(i,to,Act::Home);
+        leaving.push(i);
+    }
+    let due=w.indoor_journeys[&w.ph(leaving[0])].end;
+    // Legacy saves can already have a walker on the threshold at the
+    // very moment the first outbound resident is scheduled to appear.
+    while w.tick+1<due{w.tick+=1;w.update_people();}
+    let mut arriving=vec![];
+    for (side,out) in [(0.,0.),(0.82,0.6),(-0.82,0.6),(1.65,0.6),(-1.65,0.6)]{
+        let i=near_door(&mut w,h);w.people[i].home=h;
+        move_to_door(&mut w,i,h,Act::Home);
+        w.people[i].x=point.0+tangent.0*side+nx as f32*out;
+        w.people[i].z=point.1+tangent.1*side+nz as f32*out;
+        arriving.push(i);
+    }
+    w.tick+=1;w.update_people();
+    assert_eq!(w.people[leaving[0]].state,State::Inside,"the outbound person must not materialize over the incoming pedestrian");
+    assert_eq!(w.b(h).unwrap().occupants,5);
+    let mut departed=std::collections::BTreeSet::new();
+    let mut entered=std::collections::BTreeSet::new();
+    let population=w.population;
+    let ids:Vec<_>=leaving.iter().chain(&arriving).copied().collect();
+    for t in 0..500{
+        let mut before=BTreeMap::new();
+        for &i in &ids{if w.people[i].state==State::Moving{before.insert(i,(w.people[i].x,w.people[i].z));}}
+        if t==15{let save=w.save();w=World::load(&save).unwrap();assert_eq!(save,w.save());}
+        w.tick+=1;w.update_people();
+        for &i in &leaving{if w.people[i].state!=State::Inside||w.people[i].place!=h{departed.insert(i);}}
+        for &i in &arriving{if w.people[i].state==State::Inside&&w.people[i].place==h{entered.insert(i);}}
+        let walkers:Vec<_>=ids.iter().copied().filter(|&i|w.people[i].state==State::Moving).collect();
+        for (n,&i) in walkers.iter().enumerate(){
+            let p=&w.people[i];
+            if let Some(&(x,z))=before.get(&i){assert!((p.x-x).hypot(p.z-z)<=0.45,"walker jumps in a single tick");}
+            for &j in &walkers[n+1..]{
+                let q=&w.people[j];
+                assert!((p.x-q.x).hypot(p.z-q.z)>=0.49,"people overlap: {i} and {j}, tick {}",w.tick);
+            }
+        }
+        if departed.len()==leaving.len()&&entered.len()==arriving.len(){break;}
+    }
+    assert_eq!(departed.len(),leaving.len(),"all departing residents must leave the building");
+    assert_eq!(entered.len(),arriving.len(),"the queued arrivals must still get through");
+    assert_eq!(w.population,population);
+    assert_eq!(w.b(h).unwrap().occupants,arriving.len() as u32 as u16);
+}

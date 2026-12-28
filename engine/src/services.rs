@@ -79,6 +79,9 @@ const OUTSIDE: u16 = u16::MAX;
 const SHIFT: u32 = 3000;
 /// Ticks in a jam before a vehicle may crawl past the others.
 const SQUEEZE: u16 = 200;
+/// Initial crew disembark stage. Uses the existing saved step byte.
+const EXITING_CAB:u8=u8::MAX;
+const ABANDON_CAB:u8=u8::MAX-1;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Waste {
@@ -222,6 +225,8 @@ pub struct Dispatch {
     claims: BTreeSet<(Handle, u16)>,
     #[serde(skip)]
     pub cars: Vec<Car>,
+    #[serde(skip)]
+    walking_fleet:bool,
     /// Crossings taken by a service vehicle: road cell -> trip.
     #[serde(skip)]
     crossings: BTreeMap<usize, u32>,
@@ -740,7 +745,7 @@ impl World {
     pub fn restore_crews(&mut self) {
         let mut fleet = std::mem::take(&mut self.services.fleet);
         for t in &mut fleet {
-            for w in t.crew.iter_mut().filter(|_| t.phase == Work) {
+            for w in t.crew.iter_mut().filter(|_| t.phase == Work && !matches!(t.step,EXITING_CAB|ABANDON_CAB)) {
                 if w.step >= CLIMB || t.duty == Repair {
                     (w.step, w.carry) = (0, 0);
                     self.hide(w.who, false);
@@ -1420,6 +1425,23 @@ impl World {
             next < 1.95 && next + 0.001 < gap(from, heading)
         })
     }
+    /// update_services temporarily owns the fleet. The same live car survey
+    /// must remain solid to crew who walk during that update (including their
+    /// own truck), otherwise the empty fleet lets them walk through the cab.
+    pub(crate) fn service_snapshot_clear(&self,from:(f32,f32),to:(f32,f32))->bool{
+        if !self.services.walking_fleet{return true;}
+        let mid=((from.0+to.0)*0.5,(from.1+to.1)*0.5);
+        self.services.cars.iter().take_while(|c|c.id!=0).all(|c|{
+            if (c.x-to.0).abs()>6.5||(c.z-to.1).abs()>6.5{return true;}
+            let gap=|p:(f32,f32)| {
+                let(x,z)=(p.0-c.x,p.1-c.z);
+                ((x*c.cos-z*c.sin).abs()-1.55).max((x*c.sin+z*c.cos).abs()-c.half-0.32)
+            };
+            let start=gap(from);let end=gap(to);
+            !(end<0.0&&(start>=0.0||end<=start+0.00001)||start>=0.0&&end>=0.0&&gap(mid)<0.0)
+        })
+    }
+
     /// Everything on wheels, service vehicles first.
     fn survey(&mut self, fleet: &[Trip]) {
         let mut cars = std::mem::take(&mut self.services.cars);
@@ -1466,6 +1488,20 @@ impl World {
         let c=&mut self.people[i];c.heading=(next.0-from.0).atan2(next.1-from.1);(c.x,c.z)=next;
         (next.0-to.0).hypot(next.1-to.1)<0.04
     }
+    fn cab_door(&self,t:&Trip,who:Handle,exit:bool)->Option<(f32,f32)>{
+        let p=self.p(who)?;let i=slot(who);let(s,c)=t.yaw.sin_cos();
+        let mut best=None::<(f32,(f32,f32))>;
+        for along in [1.4f32,0.7,0.0,-0.7,-1.4]{
+            for side in [-1.73f32,1.73] {
+                let q=(t.x+s*along+c*side,t.z+c*along-s*side);
+                if if exit{!self.foot_exit_clear(i,q)}else{!self.pedestrian_surface(i,q,true)||!self.pedestrian_clear(q,q)}{continue;}
+                let score=if exit{(q.0-t.aim.0).hypot(q.1-t.aim.1)+along.abs()*0.15}else{(q.0-p.x).hypot(q.1-p.z)};
+                if best.is_none_or(|old|score<old.0){best=Some((score,q));}
+            }
+        }
+        best.map(|(_,q)|q)
+    }
+
     fn face(&mut self, who: Handle, to: (f32, f32)) {
         if let Some(c) = self.p_mut(who) {
             c.heading = (to.0 - c.x).atan2(to.1 - c.z);
@@ -1918,14 +1954,28 @@ impl World {
     /// False once the trip is over.
     fn advance_trip(&mut self, t: &mut Trip) -> bool {
         t.crew.retain(|w| self.p(w.who).is_some_and(|c| matches!(c.state, State::Duty | State::Transit)));
-        if t.crew.is_empty() || self.b(t.base).is_none() {
-            self.abandon(t);
-            return false;
+        if t.crew.is_empty() {
+            if !self.release_medic_patient(t){t.phase=Work;t.step=ABANDON_CAB;return true;}
+            self.abandon(t);return false;
         }
-        if matches!(t.phase, Out | Back) && t.wait >= 1400 {
-            // Release a blocked crew and return unfinished work to the dispatch queue.
-            self.abandon(t);
-            return false;
+        if self.b(t.base).is_none()&&!(t.phase==Work&&t.step==ABANDON_CAB){
+            t.phase=Work;t.step=ABANDON_CAB;t.timer=0;t.v=0.0;return true;
+        }
+        // The consecutive wait counter can be reset by intermittent short
+        // movements. Use the saved phase clock as an additional route-length
+        // budget so a locally jammed crew cannot spend an entire day driving.
+        // Genuine long-distance roads retain time proportional to their length.
+        if matches!(t.phase,Out|Back) {
+            let exceeded=if t.timer>=5400{
+                let length:f32=t.way.windows(2).map(|p|(p[0].0-p[1].0).hypot(p[0].1-p[1].1)).sum();
+                t.timer as f32 >= (length/Self::speed(t.duty).max(0.6)*2.5+2400.0).max(5400.0)
+            }else{false};
+            if t.wait>=1400||exceeded{
+                // A stopped van still has bodies in its cab. Unload via real
+                // free doors before abandoning, not a stack at its centre.
+                t.phase=Work;t.step=ABANDON_CAB;t.timer=0;t.v=0.0;
+                return true;
+            }
         }
         t.timer += 1;
         let fast = Self::speed(t.duty);
@@ -1952,9 +2002,10 @@ impl World {
                     if rest < 45.0 && !self.park(t, &s) {
                         if self.steer(t, fast) {
                             t.v = 0.0;
-                            t.timer = if t.wait == 0 { 0 } else { t.timer };
-                            t.wait = t.wait.max(1) + 5;
-                            if t.timer > 400 {
+                            // The phase clock must remain monotonic even while
+                            // searching for a kerb. The local wait is separate.
+                            t.wait=t.wait.max(1).saturating_add(5);
+                            if t.wait>400 {
                                 // No room in the whole street: home, and another try later.
                                 if let Some(r) = self.nearest_road(t.x, t.z) {
                                     t.road = r as u32;
@@ -1966,19 +2017,34 @@ impl World {
                     }
                 }
                 if self.steer(t, fast) && t.step == 1 {
-                    (t.phase, t.timer, t.step, t.v) = (Work, 0, 0, 0.0);
-                    let (sin, cos) = t.yaw.sin_cos();
-                    for (k, w) in t.crew.iter().enumerate() {
-                        // Doors on both sides of the cab.
-                        let (side, along) = (if k % 2 == 0 { 1.5 } else { -1.5 }, 1.6 - k as f32 * 0.5);
-                        if let Some(c) = self.p_mut(w.who) {
-                            (c.x, c.z) = (t.x + sin * along + cos * side, t.z + cos * along - sin * side);
-                            c.state = State::Duty;
-                        }
-                    }
+                    (t.phase,t.timer,t.step,t.v)=(Work,0,EXITING_CAB,0.0);
                 }
             }
             Work => {
+                if matches!(t.step,EXITING_CAB|ABANDON_CAB){
+                    let abort=t.step==ABANDON_CAB;
+                    // Leave one at a time via a free door, never through
+                    // another citizen or into a blocking vehicle.
+                    let mut aboard=false;
+                    for w in &t.crew{
+                        if !self.p(w.who).is_some_and(|p|p.state==State::Transit){continue;}
+                        aboard=true;
+                        if let Some(q)=self.cab_door(t,w.who,true){
+                            let p=&mut self.people[slot(w.who)];
+                            (p.x,p.z)=q;p.state=State::Duty;p.ride=Ride::Foot;p.waited=0;
+                            self.register_foot_exit(slot(w.who));
+                            break;
+                        }
+                    }
+                    if !aboard{
+                        if abort{
+                            if !self.release_medic_patient(t){return true;}
+                            self.abandon(t);return false;
+                        }
+                        t.step=0;t.timer=0;
+                    }else if !abort&&t.timer>600{t.phase=Board;t.timer=0;t.step=0;}
+                    return true;
+                }
                 if self.work(t, &s) {
                     (t.phase, t.timer) = (Board, 0);
                 }
@@ -1988,21 +2054,24 @@ impl World {
                 for k in 0..t.crew.len() {
                     let who = t.crew[k].who;
                     if self.p(who).is_some_and(|c| c.state == State::Duty) {
-                        let side = if k % 2 == 0 { 1.4 } else { -1.4 };
-                        let (sin, cos) = t.yaw.sin_cos();
-                        let door = (t.x + sin * 1.5 + cos * side, t.z + cos * 1.5 - sin * side);
-                        if self.walk(who, door) {
-                            self.hide(who, true);
-                        } else {
-                            all = false;
-                        }
+                        if let Some(door)=self.cab_door(t,who,false){
+                            if self.walk(who,door){self.hide(who,true);}else{all=false;}
+                        }else{all=false;}
                     }
                 }
-                if all || t.timer > 400 {
-                    for k in 0..t.crew.len() {
-                        self.hide(t.crew[k].who, true);
-                        (t.crew[k].step, t.crew[k].carry) = (0, 0);
+                if all || t.timer>600 {
+                    // Timed-out crew stay at their actual real position and
+                    // resume their own routine. They are never teleported
+                    // through a traffic jam into a departing truck.
+                    t.crew.retain(|w|{
+                        if self.p(w.who).is_some_and(|p|p.state==State::Transit){true}
+                        else{self.set_free(w.who);false}
+                    });
+                    if t.crew.is_empty(){
+                        if !self.release_medic_patient(t){t.phase=Work;t.step=ABANDON_CAB;return true;}
+                        self.abandon(t);return false;
                     }
+                    for w in &mut t.crew{(w.step,w.carry)=(0,0);}
                     self.drive_back(t);
                 }
             }
@@ -2109,6 +2178,18 @@ impl World {
         t.load = load;
     }
 
+    /// An interrupted ambulance trip must leave the actual patient at a
+    /// free physical doorway. They remain available for another ambulance.
+    fn release_medic_patient(&mut self,t:&mut Trip)->bool{
+        if t.duty!=Medic||t.load==0||!self.p(t.target).is_some_and(|p|p.state==State::Transit){return true;}
+        let Some(q)=self.cab_door(t,t.target,true)else{return false;};
+        let i=slot(t.target);let p=&mut self.people[i];
+        (p.x,p.z)=q;p.ride=Ride::Foot;p.goal=0;p.path.clear();p.leg=0;p.wake=self.tick.saturating_add(4000);
+        p.state=if p.health>=0.55{State::Moving}else{State::Hurt};
+        self.register_foot_exit(i);
+        t.load=0;true
+    }
+
     fn abandon(&mut self, t: &mut Trip) {
         for w in std::mem::take(&mut t.crew) {
             self.set_free(w.who);
@@ -2134,6 +2215,7 @@ impl World {
         self.survey(&fleet);
         let positions: BTreeMap<_, _> = self.services.cars.iter().enumerate().take_while(|(_, c)| c.id != 0)
             .map(|(i, c)| (c.id, i)).collect();
+        self.services.walking_fleet=true;
         fleet.retain_mut(|t| {
             let keep = self.advance_trip(t);
             if let Some(&i) = positions.get(&t.id) {
@@ -2153,6 +2235,7 @@ impl World {
             }
             keep
         });
+        self.services.walking_fleet=false;
         self.services.poses.clear();
         for t in &fleet {
             for w in &t.crew {
@@ -2285,6 +2368,55 @@ pub fn open_window(glass: u8, scar: u8) -> bool {
 #[cfg(test)]
 mod sidewalk_tests {
     use super::*;
+    #[test]
+    fn crew_still_sees_van_while_service_fleet_is_borrowed(){
+        let mut w=World::new(64,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let cell=w.map.idx(25,27).unwrap();
+        let (x,z)=w.map.center(cell);
+        w.services.fleet.push(Trip{id:99,duty:Repair,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,
+            aim:(x,z),way:vec![],next:0,x,z,yaw:0.,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0});
+        w.index_pedestrians();
+        let fleet=std::mem::take(&mut w.services.fleet);
+        w.survey(&fleet);
+        w.services.walking_fleet=true;
+        let from=(x+1.65,z);let to=(x+1.45,z);
+        assert!(!w.pedestrian_clear(from,to),"crew cannot enter its own solid cab");
+        assert!(w.pedestrian_clear(to,from),"a legacy overlap can escape");
+        assert!(w.pedestrian_clear(from,from),"a legal door remains reachable");
+    }
+    #[test]
+    fn jammed_ambulance_unloads_crew_and_actual_patient_safely_after_reload(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let base=w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let crew=w.spawn(1,25.,true,1).unwrap();let patient=w.spawn(1,25.,true,2).unwrap();
+        let who=w.ph(crew);let target=w.ph(patient);
+        let cell=w.map.idx(30,20).unwrap();let (x,z)=w.map.center(cell);
+        for i in [crew,patient]{
+            let p=&mut w.people[i];p.state=State::Transit;p.ride=Ride::Foot;(p.x,p.z)=(x,z);p.has_car=false;
+        }
+        w.people[patient].health=0.2;w.tick+=1;
+        w.services.fleet.push(Trip{id:99,duty:Medic,phase:Out,base,target,crew:vec![Hand{who,..Hand::default()}],road:cell as u32,
+            aim:(x,z+2.),way:vec![(x,z),(x,z+2.)],next:1,x,z,yaw:0.,bay:0,load:1,timer:5400,step:0,rounds:0,v:0.,wait:0});
+        w.index_pedestrians();w.update_services();
+        assert_eq!(w.services.fleet[0].step,ABANDON_CAB);
+        assert_eq!(w.people[patient].state,State::Transit);
+        // The saved abort phase is authoritative; restoring it cannot
+        // teleport the remaining crew or invent another patient.
+        let save=w.save();let mut w=World::load(&save).unwrap();
+        assert_eq!(w.services.fleet[0].step,ABANDON_CAB);
+        for _ in 0..5{w.tick+=1;w.index_pedestrians();w.update_services();}
+        assert!(w.services.fleet.is_empty());
+        assert_eq!(w.people[crew].state,State::Moving);
+        assert_eq!(w.people[patient].state,State::Hurt);
+        let p=&w.people[crew];let q=&w.people[patient];
+        assert!((p.x-q.x).hypot(p.z-q.z)>=0.499);
+        assert!((p.x-x).hypot(p.z-z)>1.65&&(q.x-x).hypot(q.z-z)>1.65);
+        assert_eq!(w.population,2);
+    }
     #[test]
     fn maintenance_truck_obeys_red_then_proceeds_without_abandoning_trip(){
         use crate::signals::{signal_phase,SIGNAL_CYCLE};

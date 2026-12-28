@@ -3,6 +3,7 @@ import { Fleet, serviceModels } from './fleet';
 import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
 import { RoomLights } from './room-lights';
+import { CitizenMotion } from './citizen-motion';
 import { SOUND } from './protocol';
 import { carriageway, KERB, lampAt, signalsAt, writeStreets } from './street';
 import { fireVents, smokeSources, type Building } from './buildings';
@@ -99,6 +100,11 @@ export class Renderer {
   private roomLights = new RoomLights();
   private readonly shadowTex: WebGLTexture; private readonly shadowFbo: WebGLFramebuffer;
   private readonly agentVbo: WebGLBuffer; private readonly propVbo: WebGLBuffer;
+  private readonly motionVbo:WebGLBuffer;
+  private readonly occupantMotionVbo:WebGLBuffer;
+  private readonly citizenMotion=new CitizenMotion();
+  private frameTicks=0;
+  private get poseTime():number{return ((this.words[0]%3600000)+this.alpha*this.frameTicks)/10;}
   private readonly grids: { vao: WebGLVertexArrayObject; count: number }[] = [];
   private readonly quad: WebGLVertexArrayObject; private readonly empty: WebGLVertexArrayObject;
   private readonly writer = new MeshWriter();
@@ -143,6 +149,7 @@ export class Renderer {
       this.models[name] = { vao: this.empty, count: m.count, data, vbo };
     }
     this.agentVbo = gl.createBuffer()!;
+    this.motionVbo=gl.createBuffer()!;this.occupantMotionVbo=gl.createBuffer()!;
     this.propVbo = gl.createBuffer()!;
 
     this.shadowTex = gl.createTexture()!;
@@ -204,7 +211,7 @@ export class Renderer {
     for (const c of this.chunks) this.freeChunk(c);
     for (const t of [this.cellTex, this.heightTex, this.flagTex, this.territory, this.roomMeta, this.roomBits]) if (t) gl.deleteTexture(t);
     this.fleet.apply(new Float32Array(0));
-    this.words = new Uint32Array(HEADER); this.floats = new Float32Array(this.words.buffer);
+    this.words = new Uint32Array(HEADER); this.floats = new Float32Array(this.words.buffer);this.citizenMotion.clear();this.frameTicks=0;
     this.flags = new Uint8Array(0);
     this.flashes.fill(0); this.flashLife.fill(0);
     this.size = size;
@@ -263,7 +270,7 @@ export class Renderer {
   apply(f: Frame): void {
     const gl = this.gl;
     this.fleet.apply(f.fleet);
-    this.words = f.words;
+    this.words = f.words;this.frameTicks=f.ticks;
     this.floats = new Float32Array(f.words.buffer);
     this.hour = this.floats[2];
     if (f.chunks) this.applyChunks(f.chunks);
@@ -281,6 +288,7 @@ export class Renderer {
     const agents = this.words[4] + this.words[5] + this.words[6] + this.words[7];
     gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
     gl.bufferData(gl.ARRAY_BUFFER, this.words, gl.STREAM_DRAW, HEADER, agents * AGENT_WORDS);
+    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);gl.bufferData(gl.ARRAY_BUFFER,this.citizenMotion.update(this.words,this.alpha),gl.STREAM_DRAW);
   }
 
   private applyChunks(data: Uint32Array): void {
@@ -592,7 +600,7 @@ export class Renderer {
     if (!o.count) return;
     const inside = o instanceof Occupants, powered = inside ? (this.flags[o.place] ?? 0) & 1 : 0;
     const model=this.models[simplified?'personFar':'person'];
-    p.use().m('u_vp', vp).f('u_big', inside ? 1 : this.big).f('u_alpha', 0).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night).i('u_class', simplified?1:0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
+    p.use().m('u_vp', vp).f('u_big', inside ? 1 : this.big).f('u_alpha', 0).f('u_clock', this.clock).f('u_poseTime',this.poseTime).i('u_motionMode',inside?2:0).u('u_hide', hide).f('u_nightV', this.night).i('u_class', simplified?1:0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
     let vao=this.occupantVaos.get(simplified);
     if (!vao) {
       this.occupantVbo ??= gl.createBuffer()!;
@@ -608,6 +616,8 @@ export class Renderer {
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
     gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
+    if(inside){gl.bindBuffer(gl.ARRAY_BUFFER,this.occupantMotionVbo);gl.bufferData(gl.ARRAY_BUFFER,o.motion,gl.STREAM_DRAW,0,o.count*4);gl.enableVertexAttribArray(6);gl.vertexAttribDivisor(6,1);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,0);}
+    else gl.disableVertexAttribArray(6);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, o.count);
     this.hud.draws++; this.hud.triangles += (model.count / 3) * o.count;
   }
@@ -813,7 +823,7 @@ export class Renderer {
 
   private drawAgents(p: Program, vp: Mat4, hide: number, classes: number[]): void {
     const gl = this.gl;
-    p.use().m('u_vp', vp).f('u_big', this.big).f('u_alpha', this.alpha).f('u_clock', this.clock).u('u_hide', hide).f('u_nightV', this.night);
+    p.use().m('u_vp', vp).f('u_big', this.big).f('u_alpha', this.alpha).f('u_clock', this.clock).f('u_poseTime',this.poseTime).i('u_motionMode',1).u('u_hide', hide).f('u_nightV', this.night);
     this.bindWorld(p);
     gl.uniform3fv(p.loc('u_uniform'), this.uniforms);
     gl.vertexAttrib1f(5, -999);
@@ -828,7 +838,7 @@ export class Renderer {
           this.agentVaos.set(names[k], (vao = gl.createVertexArray()!));
           gl.bindVertexArray(vao);
           this.modelAttribs(model.vbo);
-          for (const a of [3, 4]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
+          for (const a of [3, 4, 6]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
         }
         gl.bindVertexArray(vao);
         this.agentPointers(offset);
@@ -844,6 +854,7 @@ export class Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, s, first * s);
     gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, s, first * s + 16);
+    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,first*16);
   }
 
   /** Projectiles and debris: few enough to interpolate on the CPU. */

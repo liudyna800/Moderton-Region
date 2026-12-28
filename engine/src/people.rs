@@ -39,7 +39,7 @@ impl Default for Routine {
     fn default()->Self {Self{day:-1,done:0,prepared:false,dishes:false,washed_at:0,bathed_at:0}}
 }
 const AM_WASH:u16=1; const PM_WASH:u16=2; const BATH:u16=4; const CLEAN:u16=8;
-const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=128; const WALKED:u16=256;
+const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=128; const WALKED:u16=256; const PHONE:u16=512;
 
 /// Transient admission index. Reconstructed from the real residents and their
 /// journeys after loading, so no new save fields or hidden populations exist.
@@ -549,7 +549,7 @@ impl World {
             if dist > 1e-3 {
                 let take = left.min(dist);
                 // Nobody walks along a ruler: the line sways gently and settles at every corner.
-                let sway = if on_road && dist > 3.0 && self.people[i].ride == Ride::Foot {
+                let sway = if on_road && dist > 3.0 && self.people[i].ride == Ride::Foot && self.map.at(x,z).is_some_and(|cell|!self.map.road[cell]) {
                     let c = &self.people[i];
                     {
                         // A parabola close enough to a sine, for thousands of walkers.
@@ -578,7 +578,7 @@ impl World {
                     let desired = (nx, nz);
                     let Some(next) = self.pedestrian_step(i, desired, !on_road).and_then(|next| if last || self.people[i].act==Act::Shelter {self.crowd_step(i,next,!on_road)} else {Some(next)}) else {
                         let c = &mut self.people[i]; c.waited = c.waited.saturating_add(1);
-                        if c.waited >= 150 { c.waited = 0; self.repath(i); }
+                        if c.waited >= 180 && !self.pedestrian_roadway((x,z)) { self.people[i].waited = 0; self.repath(i); }
                         return;
                     };
                     // A red signal is an ordinary wait, not a failed route.
@@ -587,10 +587,13 @@ impl World {
                     let moved = (nx-x).hypot(nz-z);
                     if (nx-desired.0).hypot(nz-desired.1) > 0.001 {
                         let c = &mut self.people[i]; (c.x,c.z) = (nx,nz); c.heading = (nx-x).atan2(nz-z);
-                        // Detours must not consume the original waypoint. If it is covered by a parked car,
-                        // safely move on to the next road leg instead of circling the same point forever.
-                        c.waited = c.waited.saturating_add(1);
-                        if on_road && dist < 3.0 && c.waited > 40 && leg+1 < c.path.len() { c.leg += 1; c.waited = 0; }
+                        // A sidestep that actually approaches the target is
+                        // progress, not a stuck walker. Never skip a crossing
+                        // waypoint just because a car temporarily blocks it.
+                        let progress=dist-(tx-nx).hypot(tz-nz);
+                        c.waited=if progress>0.04 {c.waited.saturating_sub(2)}else{c.waited.saturating_add(1)};
+                        let retry=c.waited>=180;
+                        if retry&&!self.pedestrian_roadway((nx,nz)){self.people[i].waited=0;self.repath(i);}
                         return;
                     }
                     self.people[i].waited = self.people[i].waited.saturating_sub(1);
@@ -634,7 +637,20 @@ impl World {
         let h = hash(c.seed ^ (cell as u32).wrapping_mul(2_654_435_761));
         let (a, b) = ((h & 255) as f32 / 255.0, (h >> 8 & 255) as f32 / 255.0);
         if self.map.road[cell] {
-            return self.corner(&c.path, leg, 4.2 + a);
+            // Stay on an individual, stable sidewalk line. Varying it at
+            // every corner formerly led walkers into rounded kerbs, traffic
+            // or the nose of a stopped vehicle. 4.65–4.97 m lies inside the zebra.
+            let lane=4.65+(hash(c.seed)&255) as f32/255.0*0.32;
+            if leg>0&&leg+1<c.path.len(){
+                let here=self.map.xz(cell);
+                let incoming=sign_dir(self.map.xz(c.path[leg-1] as usize),here);
+                let outgoing=sign_dir(here,self.map.xz(c.path[leg+1] as usize));
+                if incoming==(-outgoing.0,-outgoing.1){
+                    let (x,z)=self.map.center(cell);
+                    return (x-incoming.1*lane,z+incoming.0*lane);
+                }
+            }
+            return self.corner(&c.path,leg,lane);
         }
         let (x, z) = self.map.center(cell);
         (x + (a - 0.5) * 8.0, z + (b - 0.5) * 8.0)
@@ -642,7 +658,8 @@ impl World {
 
     fn can_talk(&self, h: Handle) -> bool {
         self.p(h).is_some_and(|p| matches!(p.state, State::Moving | State::Possessed)
-            && p.ride == Ride::Foot && p.act != Act::Shelter && p.health > 0.0)
+            && p.ride == Ride::Foot && p.act != Act::Shelter && p.health > 0.0
+            && (p.state==State::Possessed||self.pedestrian_chat_safe((p.x,p.z))))
     }
 
     pub(crate) fn valid_talk(&self, a: Handle, b: Handle, until: u32) -> bool {
@@ -698,11 +715,10 @@ impl World {
                 continue;
             }
             let Some(cell) = self.map.at(c.x, c.z) else { continue };
-            // Nobody chats in the middle of the carriageway.
-            let (mx, mz) = self.map.center(cell);
-            if self.map.road[cell] && (c.x - mx).abs().max((c.z - mz).abs()) < 3.8 {
-                continue;
-            }
+            // The old centre-only check missed the arms and corners of
+            // signalized crossings. Pairs repeatedly chatted by the kerb
+            // during every green phase and could remain there all day.
+            if !self.pedestrian_chat_safe((c.x,c.z)){continue;}
             let Some(j) = seen.insert(cell, i) else { continue };
             let p = &self.people[j];
             let gap = (p.x - c.x).hypot(p.z - c.z);
@@ -762,7 +778,7 @@ impl World {
                 }
             }
             let from=(c.x,c.z);
-            if let Some(next)=self.pedestrian_step(i,(nx,nz),true) {
+            if let Some(next)=self.pedestrian_step(i,(nx,nz),true).filter(|&p|p!=from) {
                 let c=&mut self.people[i]; c.heading=(next.0-from.0).atan2(next.1-from.1); (c.x,c.z)=next;
             }
         }
@@ -889,7 +905,7 @@ impl World {
         let (nx, nz) = (c.x + dx, c.z + dz);
         if self.map.at(nx, nz).is_some_and(|k| !self.map.is_water(k) && self.map.building[k] == 0) {
             let from=(c.x,c.z);
-            if let Some(next)=self.pedestrian_step(i,(nx,nz),false) { let c=&mut self.people[i]; c.heading=(next.0-from.0).atan2(next.1-from.1); (c.x,c.z)=next; }
+            if let Some(next)=self.pedestrian_step(i,(nx,nz),false).filter(|&p|p!=from) { let c=&mut self.people[i]; c.heading=(next.0-from.0).atan2(next.1-from.1); (c.x,c.z)=next; }
         }
     }
 
@@ -916,7 +932,7 @@ impl World {
                 }
             }
             let mut ticks=self.duration(i,act);
-            if matches!(act,Act::Cook|Act::Wash|Act::Bathe|Act::Clean|Act::Dishes|Act::Read|Act::Relax|Act::Laundry|Act::Plants) {
+            if matches!(act,Act::Cook|Act::Wash|Act::Bathe|Act::Clean|Act::Dishes|Act::Read|Act::Relax|Act::Laundry|Act::Plants|Act::Phone) {
                 ticks+=self.b(place).map_or(25,|b|24+(b.w as u32+b.d as u32)*8);
             }
             let end=self.indoor_journeys.get(&self.ph(i)).filter(|j|j.phase==1).map_or(self.tick,|j|j.end.max(self.tick));
@@ -997,7 +1013,7 @@ impl World {
 
     /// Steps out of the front door on the errand chosen upstairs.
     fn depart(&mut self, i: usize) {
-        const ACTS: [Act; 22] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build, Act::Visit,Act::Cook,Act::Wash,Act::Bathe,Act::Clean,Act::Dishes,Act::Read,Act::Relax,Act::Laundry,Act::Plants,Act::Walk];
+        const ACTS: [Act; 23] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build, Act::Visit,Act::Cook,Act::Wash,Act::Bathe,Act::Clean,Act::Dishes,Act::Read,Act::Relax,Act::Laundry,Act::Plants,Act::Walk,Act::Phone];
         let (to, act) = (self.people[i].goal, ACTS[self.people[i].leg as usize % ACTS.len()]);
         if self.b(to).is_some() {
             self.go(i, to, act);
@@ -1055,6 +1071,7 @@ impl World {
             Act::Laundry => 0.3,
             Act::Plants => 0.15,
             Act::Walk => 1.2 + (c.seed % 9) as f32 * 0.09,
+            Act::Phone => 0.28+(c.seed%5) as f32*0.045,
         };
         (hours * h) as u32
     }
@@ -1124,6 +1141,7 @@ impl World {
             Act::Laundry => {self.diary(i).done|=LAUNDRY;}
             Act::Plants => {self.diary(i).done|=PLANTS;}
             Act::Walk => {self.diary(i).done|=WALKED;}
+            Act::Phone => {self.diary(i).done|=PHONE;self.people[i].joy=(self.people[i].joy+0.055).min(1.0);}
 
             Act::Shop if self.b(place).is_some_and(|b| self.def(b).style == crate::traffic::DEALER) => self.buy_vehicle(i, place),
             Act::Shop => {
@@ -1417,6 +1435,7 @@ impl World {
                 else if age>=14.0 && head && seed%3==self.day() as u32%3 && r.done&LAUNDRY==0 {Some(Act::Laundry)}
                 else if age>=8.0 && seed%3==0 && r.done&PLANTS==0 {Some(Act::Plants)}
                 else if age>=6.0 && r.done&READ==0 && (seed%3!=0 || joy<0.65) && hour>=14.0 {Some(Act::Read)}
+                else if age>=10.0 && seed%5!=0 && r.done&PHONE==0 && hour>=13.0 {Some(Act::Phone)}
                 else if r.done&RELAX==0 && hour>=17.0 {Some(Act::Relax)}
                 else {None};
             if let Some(act)=task {return self.go(i,home,act);}

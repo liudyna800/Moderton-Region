@@ -13,10 +13,11 @@ fn a_city_has_real_home_routines_and_foot_walks_and_keeps_them_in_saves(){
    if p.act==Act::Walk && p.state==State::Moving{assert_eq!(p.ride,Ride::Foot);}
   }
  }
- for act in [Act::Cook,Act::Wash,Act::Bathe,Act::Clean,Act::Dishes,Act::Read,Act::Relax,Act::Laundry,Act::Plants,Act::Walk]{
+ for act in [Act::Cook,Act::Wash,Act::Bathe,Act::Clean,Act::Dishes,Act::Read,Act::Relax,Act::Laundry,Act::Plants,Act::Walk,Act::Phone]{
   assert!(seen.contains(&(act as u8)),"missing {:?}",act);
  }
  assert!(w.routines.iter().any(|r|r.washed_at>0&&r.bathed_at>0));
+ assert!(w.routines.iter().any(|r|r.done&512!=0),"actual phone sessions complete and update the diary");
  let loaded=World::load(&w.save()).unwrap();
  assert_eq!(w.routines,loaded.routines);
  assert_eq!(w.population,loaded.population);

@@ -1,4 +1,5 @@
 import { SIGNAL_GLSL } from './signals';
+import { GESTURES_GLSL } from './gestures';
 import { CELL } from './protocol';
 import { KERB, ROAD, ROUND } from './street';
 /** World data shared by every 3D material. */
@@ -402,53 +403,119 @@ void main(){vec3 n=normalize(v_n);vec3 a=pow(v_c,vec3(2.2));o=vec4(finish(lit(a,
 /** People and vehicles, animated entirely on the GPU between two simulation frames. */
 export const AGENT_VS = `
 layout(location=0) in vec3 a_p;layout(location=1) in vec3 a_n;layout(location=2) in vec2 a_tag;
-layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;layout(location=5) in float a_y;uniform float u_lamp,u_big;
-uniform mat4 u_vp;uniform float u_alpha,u_clock;uniform int u_class;uniform uint u_hide;uniform float u_nightV;uniform vec3 u_uniform[64];
+layout(location=3) in vec4 a_move;layout(location=4) in uvec2 a_info;layout(location=5) in float a_y;layout(location=6) in vec4 a_motion;uniform float u_lamp,u_big;
+uniform mat4 u_vp;uniform float u_alpha,u_clock,u_poseTime;uniform int u_class,u_motionMode;uniform uint u_hide;uniform float u_nightV;uniform vec3 u_uniform[64];
 out vec3 v_p;out vec3 v_n;out vec3 v_c;flat out float v_glow;
-${WORLD}
+${WORLD}${GESTURES_GLSL}
 float r1(uint s,uint k){uint h=(s+k*97u)*0x9E3779B1u;h^=h>>15;h*=0x85EBCA77u;h^=h>>13;return float(h&1023u)/1023.;}
 void rx(inout vec3 p,inout vec3 n,float y,float z,float a){float c=cos(a),s=sin(a);p.yz-=vec2(y,z);p.yz=vec2(p.y*c-p.z*s,p.y*s+p.z*c)+vec2(y,z);n.yz=vec2(n.y*c-n.z*s,n.y*s+n.z*c);}
+void rz(inout vec3 p,inout vec3 n,float x,float y,float a){float c=cos(a),s=sin(a);p.xy-=vec2(x,y);p.xy=vec2(p.x*c-p.y*s,p.x*s+p.y*c)+vec2(x,y);n.xy=vec2(n.x*c-n.y*s,n.x*s+n.y*c);}
 void main(){
  uint i=a_info.y,seed=(i>>12)&4095u;int anim=int((i>>8)&15u);uint ctry=(i>>24)&63u;
  bool child=(i&0x40000000u)!=0u,fem=(i&0x80000000u)!=0u;
  if(a_info.x==u_hide){gl_Position=vec4(2,2,2,1);return;}
  vec2 w=mix(a_move.xy,a_move.zw,u_alpha);
- float ang=float(i&255u)/256.*6.2831853;vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5),limb=int(a_tag.y+.5);
+ float ang=float(i&255u)/256.*6.2831853;if(u_class<2&&u_motionMode!=0)ang=u_motionMode==1?mix(a_motion.x,a_motion.y,u_alpha):a_motion.x;vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5),limb=int(a_tag.y+.5);
  bool indoors=a_y>-900.;float y=indoors?a_y:ground(w)+kerb(w);v_glow=0.;
  bool army=anim==3||anim==6,duty=anim>=8&&anim<12,held=anim==12,down=anim==4||anim==5||held;
  if(u_class<2){
   v_glow=indoors?u_lamp:u_big>1.?.55:0.;
-  float moved=distance(a_move.xy,a_move.zw);bool walk=moved>.004&&!down;
+  float moved=distance(a_move.xy,a_move.zw);
+  float gait=step(.004,moved);
+  if(u_motionMode!=0){uint packedGait=uint(a_motion.z+.5);gait=mix(float(packedGait&255u)/255.,float(packedGait>>8u&255u)/255.,u_motionMode==1?u_alpha:1.);}
+  if(down||anim==7||anim==14||anim==15)gait=0.;
+  bool walk=gait>.015&&!down;
   float run=anim==2?1.:0.,sp=(run>0.?11.:7.4)*(child?1.2:1.)*(.94+.12*r1(seed,7u));
   float stand=u_clock*.7+float(seed)*1.7,talk=anim==13?1.:0.;
-  // Stationary home tasks are driven by the real simulation activity, not
-  // a second character model. Door opening shares the reaching pose.
-  int task=indoors?int(ctry):-1;
+  int task=indoors?int(ctry&31u):-1;
   bool hands=indoors&&anim==14,cleaning=indoors&&anim==15,eating=indoors&&anim==7&&task==3,reading=indoors&&anim==7&&task==17;
+  bool civil=!army&&!duty;
+  bool usingPhone=indoors&&task==22&&(anim==7||anim==0)&&!walk;
+  bool busy=!civil||down||hands||cleaning||eating||reading||talk>0.||run>0.||(indoors&&(task==2||task==6||task==8));
+  vec3 action=u_class==0?chooseGesture(seed,u_poseTime,false,indoors,child,busy,usingPhone):vec3(0.);
+  // Long idle gestures dissolve when the resident begins walking. Looks and
+  // nods remain available on the move without stopping the route.
+  if(action.x!=1.&&action.x!=4.&&action.x!=12.)action.y*=1.-smoothstep(.04,.70,gait);
+  if(action.y<.001)action.x=0.;
+  int act=int(action.x+.5);float amount=action.y,progress=action.z;
+  // Real joy/energy from the core influence expressions. Indoor task bits
+  // retain the existing activity plus a low-joy flag.
+  uint mood=indoors&&u_motionMode==2?uint(a_motion.y+.5):ctry;
+  float joy=indoors&&u_motionMode!=2?((ctry&32u)!=0u?.23:.76):float(mood&7u)/7.;
+  float energy=indoors&&u_motionMode!=2?(task==1?.2:.74):float(mood>>3u&7u)/7.;
   float gesture=sin(u_clock*(task==13||task==16?7.:4.)+float(seed)*.17);
   float reach=hands?(task==13?-.92-.35*gesture:task==14?-1.3-.15*gesture:-1.0-.25*gesture):cleaning?-.8-.42*gesture:eating?-1.3-.35*gesture:reading?-1.05:0.;
-  // Pieces of clothing that only some people wear.
-  bool civil=!army&&!duty;
-  if(slot==11&&(!fem||!civil||r1(seed,11u)<.3)||slot==12&&(!fem||!civil||anim==7||down||r1(seed,12u)<.62)||slot==13&&(!civil||r1(seed,13u)<.5)||slot==14&&(!civil||r1(seed,14u)<(child?.45:.84)||anim==7||down)||slot==16&&(!civil||r1(seed,15u)<.86)){gl_Position=vec4(2,2,2,1);return;}
-  float ph=u_clock*sp+float(seed);float s=walk?sin(ph):0.,amp=run>0.?.85:.55;
+  bool phoneShown=act==2&&amount>.24;
+  bool droplet=slot==22;
+  if(((slot==20||slot==21)&&!phoneShown)||(droplet&&(act!=11||progress<.49||progress>.84))||
+     slot==11&&(!fem||!civil||r1(seed,11u)<.3)||slot==12&&(!fem||!civil||anim==7||down||r1(seed,12u)<.62)||slot==13&&(!civil||r1(seed,13u)<.5)||slot==14&&(!civil||r1(seed,14u)<(child?.45:.84)||anim==7||down)||slot==16&&(!civil||r1(seed,15u)<.86)){gl_Position=vec4(2,2,2,1);return;}
+  float stride=6.2831853/(child?(run>0.?1.12:.83):(run>0.?1.62:1.18));
+  float ph=u_motionMode==1?a_motion.w+min(moved,1.4)*stride*u_alpha:u_motionMode==2?a_motion.w:u_clock*sp+float(seed);
+  float s=sin(ph)*gait,amp=run>0.?.85:.55;
   if(limb==10){if(!army){gl_Position=vec4(2,2,2,1);return;}rx(p,n,1.25,.1,anim==3?0.:.7);}
   if(slot<4||slot>10)p.xz*=limb==0?mix(.92,fem?1.05:1.16,r1(seed,16u)):1.;
   if(fem&&limb==0&&slot==2&&p.y>1.3)p.x*=.92;
   if(u_class==0){
-   if(limb==8||limb==9){float g=limb==8?1.:-1.;rx(p,n,.5,0.,walk?.08+max(0.,cos(ph)*g)*(.85+run*.75)+max(0.,-s*g)*.12:.03);}
+   // Jointed gait with distance-based cadence and ease-in/out of motion.
+   if(limb==8||limb==9){float g=limb==8?1.:-1.;rx(p,n,.5,0.,.03+gait*(.05+max(0.,cos(ph)*g)*(.85+run*.75)+max(0.,-sin(ph)*g)*.12));}
    if(slot==12&&walk)p.z+=(p.x>0.?-s:s)*amp*(1.-p.y)*.55*(abs(p.x)+.06)*3.;
    if(anim==7&&(limb==8||limb==9))rx(p,n,.5,0.,1.5);
    if(anim==7&&limb>=6&&limb<=9)rx(p,n,.9,0.,-1.5);
-   if(limb>=6&&limb<=9){rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);}
-   if(limb==4||limb==5)rx(p,n,1.14,0.,(hands||cleaning||eating||reading)?reach:anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.95-.5*sin(stand*4.1+float(limb)*2.2):-.22-run*1.25-(walk?max(0.,(limb==4?-s:s))*.3:0.));
-   if(limb>=2&&limb<=5){float k=(limb%2==0?-s:s);rx(p,n,1.4,0.,(hands||cleaning||eating||reading)?-.35-.16*gesture*(limb%2==0?1.:-1.):army||anim==11?-.55:anim==9?-.4:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.22*sin(stand*3.3+float(limb)*1.9):walk?k*-amp*(.62+run*.35):.03*sin(stand+float(limb)*2.6));}
-   // Shoulders turn against the hips, the head looks around.
-   if(anim!=7&&!down){float tw=walk?s*(limb==0&&p.y<1.03?-.07:.1)*(1.+run):talk*.08*sin(stand*1.7);if(limb>5)tw=0.;if(limb==1)tw=walk?sin(stand)*.12:.42*sin(stand*.6)*smoothstep(-.2,.6,sin(stand*.37));float a=cos(tw),b=sin(tw);p.xz=vec2(p.x*a+p.z*b,p.z*a-p.x*b);n.xz=vec2(n.x*a+n.z*b,n.z*a-n.x*b);}
-   if(limb==1&&talk>0.)rx(p,n,1.5,0.,.09*sin(stand*5.));
-   if((anim==10||cleaning)&&limb<6)rx(p,n,.9,0.,cleaning?.22+.14*gesture:.38);
+   if(limb>=6&&limb<=9)rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);
+   if(limb>=2&&limb<=5){
+    bool right=limb==3||limb==5;
+    float elbow=(hands||cleaning||eating||reading)?reach:anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.95-.5*sin(stand*4.1+float(limb)*2.2):-.22-run*1.25-max(0.,(right?s:-s))*.3;
+    float shoulder=(hands||cleaning||eating||reading)?-.35-.16*gesture*(right?-1.:1.):army||anim==11?-.55:anim==9?-1.15:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.22*sin(stand*3.3+float(limb)*1.9): (right?-s:s)*amp*(.62+run*.35)+.03*sin(stand+float(limb)*2.6)*(1.-gait);
+    float roll=0.;
+    if(act==2){elbow=mix(elbow,right?-1.36:-1.27+.13*sin(u_poseTime*7.),amount);shoulder=mix(shoulder,right?-.53:-.48,amount);roll=(right?-.34:.72)*amount;}
+    if(act==3&&right){elbow=mix(elbow,-.60-.35*sin(progress*21.),amount);shoulder=mix(shoulder,-2.0,amount);roll=(-.5+.22*sin(progress*21.))*amount;}
+    if(act==5){elbow=mix(elbow,-1.2,amount);shoulder=mix(shoulder,-.38,amount);roll=(right?.65:-.65)*amount;}
+    if(act==6&&right){elbow=mix(elbow,-1.66+.15*sin(progress*19.),amount);shoulder=mix(shoulder,-1.5,amount);roll=.48*amount;}
+    if(act==7){elbow=mix(elbow,-.18,amount);shoulder=mix(shoulder,-2.74,amount);roll=(right?-.28:.28)*amount;}
+    if((act==8||act==9)&&right){elbow=mix(elbow,-1.8,amount);shoulder=mix(shoulder,-1.01,amount);roll=.4*amount;}
+    if(act==10&&!right){elbow=mix(elbow,-1.35,amount);shoulder=mix(shoulder,-.62,amount);roll=.56*amount;}
+    if(talk>0.)roll+=(right?.18:-.18)*sin(stand*2.);
+    if(limb>=4)rx(p,n,1.14,0.,elbow);
+    rx(p,n,1.4,0.,shoulder);
+    if(abs(roll)>.001)rz(p,n,right?.222:-.222,1.4,roll);
+   }
+   // True facial changes affect the actual eyes, lips and brow geometry.
+   if(limb==1&&!down){
+    float blinkT=mod(u_poseTime+float(seed)*.173,3.5+r1(seed,8u)*2.8);
+    float blink=1.-smoothstep(.025,.115,abs(blinkT-.2));
+    if(slot==17||slot==18)p.y=1.676+(p.y-1.676)*mix(1.,.10,blink);
+    float happy=clamp((joy-.4)*1.6,0.,1.),sad=clamp((.48-joy)*1.8,0.,1.);
+    float smile=clamp(happy*.65+float(act==3||act==4)*amount*.45+talk*.22-sad*.8,-1.,1.);
+    if(slot==15){
+      float opening=.85+talk*(.8+.7*abs(sin(u_poseTime*8.))) + (act==8?amount*5.2:act==9?amount*2.:0.);
+      p.y=1.592+(p.y-1.592)*opening+.016*smile*abs(p.x)/.022;
+    }
+    if(slot==19)p.y+=.012*sad*(1.-abs(p.x)/.053)+.013*amount*float(act==5||act==3)-.008*(1.-energy);
+   }
+   // Body and head yaw are independent. Head movement is bounded and
+   // smooth, including sitting, talking, checking a phone or looking about.
+   if(!down&&!droplet){
+    float tw=walk?s*(limb==0&&p.y<1.03?-.07:.1)*(1.+run):talk*.08*sin(stand*1.7);
+    if(limb>5)tw=0.;
+    if(limb==1){
+      tw=.10*sin(stand*.75)+.10*sin(stand*.31);
+      if(act==1)tw+=.88*amount*sin(progress*6.283);
+      if(act==2)tw=mix(tw,.22,amount);if(act==10)tw=mix(tw,-.3,amount);
+      if(act==12)tw+=.48*amount*sin(progress*19.);
+      if(talk>0.)tw+=.12*sin(stand*2.7);
+      float pitch=(act==2||act==10)?.43*amount:act==4?.26*amount*sin(progress*16.):act==8?-.34*amount:act==9||act==11?.31*amount:0.;
+      rx(p,n,1.51,0.,pitch+.075*talk*sin(stand*5.));
+    }
+    float a=cos(tw),b=sin(tw);p.xz=vec2(p.x*a+p.z*b,p.z*a-p.x*b);n.xz=vec2(n.x*a+n.z*b,n.z*a-n.x*b);
+   }
+   if((anim==10||cleaning||act==11)&&limb<6)rx(p,n,.9,0.,cleaning?.22+.14*gesture:act==11?.22*amount:.38);
   }else if(limb==6||limb==7)rx(p,n,.9,0.,(limb==6?s:-s)*-amp);
-  p.y+=walk?abs(cos(ph))*(.026+run*.03)-.01:p.y>1.?sin(u_clock*1.6+float(seed))*.004:0.;if(walk)p.x+=s*-.014*p.y;else if(anim==0&&limb<6)p.x+=sin(stand*.5)*.014*p.y;
-  if(run>0.)rx(p,n,.9,0.,limb<6||limb>9?.2:0.);
+  if(droplet){float t=clamp((progress-.49)/.35,0.,1.);p+=vec3(.035,1.55*(1.-t*t)+.015,.16+t*.87);}
+  else{
+   p.y+=walk?gait*(abs(cos(ph))*(.026+run*.03)-.01):p.y>1.?sin(u_clock*1.6+float(seed))*.004:0.;
+   if(walk)p.x+=s*-.014*p.y;else if(anim==0&&limb<6)p.x+=sin(stand*.5)*.014*p.y;
+   if(run>0.)rx(p,n,.9,0.,limb<6||limb>9?.2*gait:0.);
+  }
   float h=child?.68:(fem?.94:1.)*(.96+r1(seed,9u)*.09);p*=h;
   if(child&&limb==1)p.xz*=1.12;
   p*=u_big;
@@ -467,7 +534,8 @@ void main(){
    hair=d==0?vec3(.85,.68,.08):d>3&&d!=9?vec3(.92,.9,.82):d==3?vec3(.05,.07,.15):hair;
    if(slot==1&&d!=1&&d!=2&&d!=9){p.xz*=1.14;p.y+=.02;}
    if((d==0||d>3&&d!=9)&&slot==2&&a_p.y>1.13&&a_p.y<1.24)top=vec3(.85,.87,.6);}
-  v_c=slot==0?skin:slot==1||slot==11?hair:slot==12?mix(tr,top.zxy,.55)*.9:slot==13?mix(top.yzx*.55,vec3(.12,.14,.18),r1(seed,17u)):slot==14||slot==16?.14+.5*r1(seed,18u)*(.5+.5*cos(t*1.7+vec3(0,2.1,4.2))):slot==15?skin*vec3(.78,.5,.48):slot==10?vec3(.88):slot==2?top:slot==3?tr:slot==4?vec3(.15,.12,.1):slot==5?vec3(.08):vec3(.2);
+  v_c=slot==0?skin:slot==1||slot==11?hair:slot==12?mix(tr,top.zxy,.55)*.9:slot==13?mix(top.yzx*.55,vec3(.12,.14,.18),r1(seed,17u)):slot==14||slot==16?.14+.5*r1(seed,18u)*(.5+.5*cos(t*1.7+vec3(0,2.1,4.2))):slot==15?skin*vec3(.78,.5,.48):slot==10||slot==18?vec3(.88):slot==17?vec3(.045,.04,.035):slot==19?hair:slot==20?vec3(.08,.10,.12):slot==21?vec3(.38,.67,.88):slot==22?vec3(.74,.81,.86):slot==2?top:slot==3?tr:slot==4?vec3(.15,.12,.1):slot==5?vec3(.08):vec3(.2);
+  if(slot==21)v_glow=.48;
  }else if(u_class==2){
   float t=r1(seed,3u);v_c=slot==2?(t<.25?vec3(.86):t<.45?vec3(.13,.14,.16):t<.6?vec3(.5,.53,.56):t<.72?vec3(.62,.13,.11):t<.84?vec3(.14,.27,.5):t<.93?vec3(.24,.38,.27):vec3(.8,.6,.2)):slot==5?vec3(.07):slot==6?vec3(.10,.13,.16):slot==7?vec3(1.,.95,.8):vec3(.7,.06,.04);
   if(slot==7&&anim!=0)v_glow=u_nightV*5.;if(slot==8&&anim!=0)v_glow=u_nightV*2.;

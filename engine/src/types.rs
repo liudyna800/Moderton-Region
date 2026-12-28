@@ -90,6 +90,7 @@ pub enum Act {
     Laundry,
     Plants,
     Walk,
+    Phone,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

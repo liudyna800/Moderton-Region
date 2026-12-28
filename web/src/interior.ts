@@ -973,7 +973,7 @@ export class Interior {
       const levels=own?[own[0]]:this.b.style===0&&flat?Array.from({length:top+1},(_,y)=>y):[clamp(floor,0,top)];
       const wanted:Partial<Record<number,RoomKind[]>>={
         0:['living','bedroom','hall','kitchen'],1:['bedroom','bunks','ward'],2:['office','boss','control','machines','shop','kitchen','garage','class','barn','reception','storage'],3:['kitchen','dining','canteen','living'],4:['shop','dining','storage'],5:['dining','living','canteen','meeting','shop'],6:['class','office'],7:['ward','bedroom','surgery'],8:['hall','corridor','reception','storage'],9:['office','machines','garage','storage'],10:['hall','storage'],11:['living','dining','bedroom','hall'],
-        12:['kitchen'],13:['bath','kitchen'],14:['bath'],15:['living','kitchen','bedroom','bath','hall'],16:['kitchen','bath'],17:['living','bedroom','office','class'],18:['living','bedroom','hall'],19:['bath','kitchen'],20:['living','hall','corridor'],21:['hall','corridor'],22:['hall','corridor']
+        12:['kitchen'],13:['bath','kitchen'],14:['bath'],15:['living','kitchen','bedroom','bath','hall'],16:['kitchen','bath'],17:['living','bedroom','office','class'],18:['living','bedroom','hall'],19:['bath','kitchen'],20:['living','hall','corridor'],21:['hall','corridor'],22:['living','bedroom','hall'],23:['hall','corridor']
       };
       let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
       if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>r.cells.some(c=>this.present(c,y)))}));

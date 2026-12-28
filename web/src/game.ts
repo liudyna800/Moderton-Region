@@ -19,7 +19,7 @@ const safe = (s: unknown): string => String(s ?? '—').replace(/[&<>"]/g, (c) =
 
 const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов', 'Автозавод', 'Автосалон', 'Парковка'];
 let motorKinds = [27, 28, 29];
-const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях', Cook:'готовит еду', Wash:'умывается', Bathe:'моется', Clean:'убирает дома', Dishes:'моет посуду', Read:'читает', Relax:'отдыхает дома', Laundry:'стирает бельё', Plants:'ухаживает за растениями', Walk:'гуляет пешком' };
+const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях', Cook:'готовит еду', Wash:'умывается', Bathe:'моется', Clean:'убирает дома', Dishes:'моет посуду', Read:'читает', Relax:'отдыхает дома', Laundry:'стирает бельё', Plants:'ухаживает за растениями', Walk:'гуляет пешком', Phone:'сидит в телефоне' };
 const AIMS: Record<string, string> = { home: 'найти жильё', play: 'играть с друзьями', school: 'закончить школу', rest: 'спокойная старость', job: 'найти работу', car: 'купить машину', love: 'найти любовь', child: 'завести ребёнка', money: 'накопить денег', skill: 'стать мастером', friends: 'чаще видеть друзей' };
 const PARKS = ['Парк с фонтаном', 'Детская площадка', 'Спортплощадка', 'Парк с прудом', 'Цветочный сквер'];
 const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'президент', Soldier: 'солдат' };
@@ -362,7 +362,7 @@ const known = new Map<number, Promise<any>>();
 const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id).catch((e) => { known.delete(id); throw e; }))); } return p; };
 const scripts = new Map<string, { lines: Line[]; from: number }>();
 let listening = false, bubbleEpoch = 0;
-const canSpeak = (p: any): boolean => !!p && p.health > 0 && !['Corpse','Hurt','Transit'].includes(p.state) && !['Sleep','Shelter','Bathe','Wash','Cook','Clean','Laundry','Dishes'].includes(p.act);
+const canSpeak = (p: any): boolean => !!p && p.health > 0 && !['Corpse','Hurt','Transit'].includes(p.state) && !['Sleep','Shelter','Bathe','Wash','Cook','Clean','Laundry','Dishes','Phone'].includes(p.act);
 function invalidateBubbles(): void { bubbleEpoch++; bubbles.replaceChildren(); }
 
 async function listen(): Promise<void> {

@@ -61,8 +61,10 @@ impl World {
                 _ => 1,
             };
             // People on duty wear the clothes of their trade instead of a flag.
+            let emotion = ((c.joy.clamp(0.0,1.0)*7.0).round() as u32) | ((c.energy.clamp(0.0,1.0)*7.0).round() as u32)<<3;
             let country = match c.state {
                 State::Duty => self.services.poses.get(&(i as u32)).map_or(0, |p| p.1 as u32),
+                State::Moving | State::Possessed | State::Hurt | State::Corpse if c.ride==Ride::Foot => emotion,
                 _ => self.country_of(c.city).unwrap_or(0) as u32 & 63,
             };
             let turn = (c.heading / std::f32::consts::TAU).rem_euclid(1.0);
@@ -168,7 +170,8 @@ impl World {
             if lit {out.extend([slot(place) as u32,h,flat | (floor as u32)<<12 | (act as u32)<<20 | phase<<26]);}
             if shown {
                 let c=&self.people[i];
-                let info=(c.seed&0xfff)<<12 | ((self.age(c)<14.0) as u32)<<30 | flat | (!c.male as u32)<<31;
+                let emotion = ((c.joy.clamp(0.0,1.0)*7.0).round() as u32) | ((c.energy.clamp(0.0,1.0)*7.0).round() as u32)<<3;
+                let info=(c.seed&0xfff)<<12 | emotion<<24 | ((self.age(c)<14.0) as u32)<<30 | flat | (!c.male as u32)<<31;
                 guests.extend([h,act as u32,info,slot(place) as u32+1,phase,start,end,bits(from),floor as u32]);
             }
         }

@@ -34,7 +34,7 @@ pub fn signalized(map:&Map,cell:usize)->bool {map.road[cell]&&map.road_mask(cell
 
 // Same pavement shape as web/src/street.ts. No waiting once a person is
 // already in the road: an amber/red transition must not strand them there.
-fn carriageway(map:&Map,cell:usize,point:(f32,f32))->bool{
+pub(crate) fn carriageway(map:&Map,cell:usize,point:(f32,f32))->bool{
     if !map.road[cell]{return false;}
     let (cx,cz)=map.center(cell);
     let (x,z)=(point.0-cx,point.1-cz);
@@ -73,12 +73,25 @@ impl World {
         vehicle_signal(signal_phase(self.tick,x,z),east_west)==Signal::Green
     }
 
+    /// True on any actual carriageway, including the outer arms of a crossing.
+    pub(crate) fn pedestrian_roadway(&self,p:(f32,f32))->bool{
+        self.map.at(p.0,p.1).is_some_and(|cell|carriageway(&self.map,cell,p))
+    }
+
+    /// A conversation must not hold up a crosswalk or its waiting area.
+    /// Walkers can still socialize elsewhere on ordinary pavements and lawns.
+    pub(crate) fn pedestrian_chat_safe(&self,p:(f32,f32))->bool{
+        self.map.at(p.0,p.1).is_none_or(|cell|!self.map.road[cell]||(!signalized(&self.map,cell)&&!carriageway(&self.map,cell,p)))
+    }
+
     /// Stop a walker only before stepping off the pavement of a signalized
     /// junction. People in the carriageway can always finish crossing.
     pub fn pedestrian_signal_open(&self,from:(f32,f32),to:(f32,f32))->bool{
         let Some(cell)=self.map.at(to.0,to.1) else{return true;};
         if !signalized(&self.map,cell)||!carriageway(&self.map,cell,to){return true;}
-        if self.map.at(from.0,from.1).is_some_and(|old|carriageway(&self.map,old,from)){return true;}
+        // Only somebody already crossing this particular junction can
+        // finish on red. Being on another road does not grant a new crossing.
+        if self.map.at(from.0,from.1)==Some(cell)&&carriageway(&self.map,cell,from){return true;}
         let (x,z)=self.map.xz(cell);
         pedestrian_signal(signal_phase(self.tick,x,z))==Signal::Green
     }

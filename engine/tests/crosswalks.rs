@@ -1,0 +1,115 @@
+use moderton_engine::{
+    catalog::kind,
+    map::terrain,
+    signals::{signal_phase, SIGNAL_CYCLE},
+    traffic::{Owner,Vehicle},
+    types::{Act,State,Ride},
+    world::World,
+};
+
+fn city()->(World,usize,u32,u32){
+    let mut w=World::new(128,42);
+    w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.0);
+    let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+    w.cfg.auto_growth=false;w.cfg.auto_war=false;
+    w.draw_road(10,20,60,20);w.draw_road(30,10,30,30);w.roads.rebuild(&w.map);
+    let cell=w.map.idx(30,20).unwrap();
+    let home=w.place(kind::HOUSE,21,21,1,1.0).unwrap();
+    let job=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    (w,cell,home,job)
+}
+fn phase(w:&mut World,k:usize,t:u32){
+    let(x,z)=w.map.xz(k);let old=signal_phase(w.tick,x,z);
+    w.tick+=(SIGNAL_CYCLE+t-old)%SIGNAL_CYCLE;
+}
+fn walker(w:&mut World,home:u32,job:u32)->usize{
+    let i=w.spawn(1,25.0,true,1).unwrap();
+    w.people[i].has_car=false;
+    w.people[i].seed=1;w.people[i].home=home;
+    w.put_inside(i,home,Act::Home,5000);
+    w.go(i,job,Act::Work);
+    i
+}
+fn step(w:&mut World){w.update_people();w.tick+=1;}
+
+#[test]
+fn real_walker_waits_on_red_and_crosses_on_green_without_resetting_its_route(){
+    let(mut w,k,home,job)=city();
+    let(cx,cz)=w.map.center(k);let i=walker(&mut w,home,job);
+    for _ in 0..1200{
+        if w.people[i].state==State::Moving&&w.people[i].x>cx-10.0{break;}
+        step(&mut w);
+    }
+    assert!(w.people[i].x<cx-6.0,"approach before crossing");
+    phase(&mut w,k,0);
+    for _ in 0..75{step(&mut w);}
+    let old=w.people[i].x;
+    let leg=w.people[i].leg;
+    assert!((cx-4.8..cx-3.55).contains(&old),"red stop on kerb: dx={}",old-cx);
+    assert!((w.people[i].z-cz-4.8).abs()<0.3,"aligned with zebra");
+    for _ in 0..80{step(&mut w);}
+    assert!((w.people[i].x-old).abs()<0.01,"still waiting at red");
+    assert_eq!(w.people[i].leg,leg);
+    assert_eq!(w.people[i].waited,0,"red isn't a failed route");
+    phase(&mut w,k,210);
+    let mut last=old;
+    for _ in 0..100{
+        step(&mut w);let x=w.people[i].x;
+        assert!(x>=last-0.001,"walk must not reverse/oscillate");
+        last=x;
+    }
+    assert!(last>cx+6.0,"crossed on the first green");
+    for _ in 0..1500{if w.people[i].state==State::Inside&&w.people[i].place==job{break;}step(&mut w);}
+    assert_eq!(w.people[i].place,job);
+}
+
+#[test]
+fn repeated_conversations_cannot_hold_pedestrians_at_a_crossing(){
+    let(mut w,k,home,job)=city();let(cx,cz)=w.map.center(k);
+    let a=walker(&mut w,home,job);let b=walker(&mut w,home,job);
+    // Reconstruct two legacy-save walkers stopped side by side at the curb.
+    let path=vec![w.map.idx(21,20).unwrap() as u32,w.map.idx(39,20).unwrap() as u32];
+    for(i,z) in [(a,cz+4.72),(b,cz+5.12)]{
+        w.leave(i);
+        w.people[i].state=State::Moving;
+        w.people[i].ride=Ride::Foot;
+        w.people[i].goal=job;w.people[i].act=Act::Work;
+        w.people[i].path=path.clone();w.people[i].leg=1;
+        w.people[i].x=cx-4.0;w.people[i].z=z;
+        if !w.movers.contains(&(i as u32)){w.movers.push(i as u32);}
+    }
+    let (ah,bh)=(w.ph(a),w.ph(b));
+    phase(&mut w,k,210);
+    assert!(!w.greet(ah,bh,280),"don't start new chats in crossing");
+    w.talks.insert(ah,(bh,w.tick,w.tick+280));
+    w.talks.insert(bh,(ah,w.tick,w.tick+280));
+    for _ in 0..105{step(&mut w);}
+    assert!(!w.talks.contains_key(&ah)&&!w.talks.contains_key(&bh));
+    assert!(w.people[a].x>cx+6.0&&w.people[b].x>cx+6.0,"both resumed without missing green");
+}
+
+#[test]
+fn blocked_zebra_avoids_the_car_body_and_eventually_finishes_crossing(){
+    let(mut w,k,home,job)=city();let(cx,cz)=w.map.center(k);
+    let i=walker(&mut w,home,job);
+    // Reproduce a vehicle's nose protruding into the crossing.
+    let (carx,carz)=(cx-1.8,cz+6.75);
+    w.traffic.vehicles.push(Vehicle{owner:Owner::City(1),x:carx,z:carz,heading:0.0,bay:None,trip:None,shown:(0.0,0.0,0)});
+    for _ in 0..1200{if w.people[i].state==State::Moving&&w.people[i].x>cx-8.0{break;}step(&mut w);}
+    phase(&mut w,k,210);
+    let mut reached=false;
+    for _ in 0..1100{
+        step(&mut w);
+        let p=&w.people[i];
+        assert!(World::car_clearance((p.x,p.z),(carx,carz),0.0)>=-0.001,"pedestrian passed into car body at {},{}",p.x,p.z);
+        if p.x>cx+6.5{reached=true;break;}
+    }
+    assert!(reached,"stalled at {},{} leg={} waited={}",w.people[i].x-cx,w.people[i].z-cz,w.people[i].leg,w.people[i].waited);
+}
+
+#[test]
+fn being_on_another_street_does_not_permit_entering_a_red_crossing(){
+    let(mut w,k,_,_)=city();let(cx,cz)=w.map.center(k);phase(&mut w,k,0);
+    assert!(!w.pedestrian_signal_open((cx,cz-6.1),(cx,cz-5.9)));
+    assert!(w.pedestrian_signal_open((cx,cz-5.9),(cx,cz-5.7)),"already across curb, continue");
+}

@@ -5,11 +5,12 @@ import { hash } from './math';
 import { OCCUPANT_WORDS } from './protocol';
 import { journeyFraction, sampleRoute, withDoorStops, routeLength, type Journey, type IndoorPoint } from './indoor-motion';
 import { SpotReservations } from './crowd';
+import { turnToward, strideFactor, wrapAngle, packGait } from './citizen-motion';
 
-const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Visit, Cook, Wash, Bathe, Clean, Dishes, Read, Relax, Laundry, Plants, Walk, Leave }
+const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Visit, Cook, Wash, Bathe, Clean, Dishes, Read, Relax, Laundry, Plants, Walk, Phone, Leave }
 const WANTS: Record<number, Use[]> = {
   [Act.Home]: ['sit', 'eat', 'work'], [Act.Sleep]: ['sleep', 'sit'], [Act.Work]: ['work', 'stand'], [Act.Eat]: ['eat', 'sit'], [Act.Shop]: ['browse', 'eat', 'stand'],
-  [Act.Cook]: ['cook','work'], [Act.Wash]: ['wash','dishes'], [Act.Bathe]: ['bathe','wash'], [Act.Clean]: ['clean','stand'], [Act.Dishes]: ['dishes','wash'], [Act.Read]: ['read','sit','study'], [Act.Relax]: ['relax','sit'], [Act.Laundry]: ['laundry','wash'], [Act.Plants]: ['plants','clean'],
+  [Act.Cook]: ['cook','work'], [Act.Wash]: ['wash','dishes'], [Act.Bathe]: ['bathe','wash'], [Act.Clean]: ['clean','stand'], [Act.Dishes]: ['dishes','wash'], [Act.Read]: ['read','sit','study'], [Act.Relax]: ['relax','sit'], [Act.Laundry]: ['laundry','wash'], [Act.Plants]: ['plants','clean'], [Act.Phone]: ['relax','sit','read','stand'],
   [Act.Leisure]: ['eat', 'sit', 'browse'], [Act.Study]: ['study', 'sit'], [Act.Heal]: ['sleep', 'sit'], [Act.Shelter]: ['stand', 'sit'], [Act.Repair]: ['stand', 'work'], [Act.Visit]: ['sit', 'eat', 'stand'],
 };
 const WALK = 1, SLEEP = 5, SIT = 7, STAND = 0, HANDS = 14, CLEANING = 15;
@@ -22,13 +23,14 @@ function restingPose(p:Person):number {
   return STAND;
 }
 
-export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number }
+export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number }
 
 /** People inside the building the camera is in: the core says who and why, this finds them a place and walks them there. */
 export class Occupants {
   readonly people = new Map<number, Person>();
   /** Instance data for the renderer: x, z, x, z, id, info, y. */
   words = new Uint32Array(7 * 32);
+  motion=new Float32Array(4*32);
   private floats = new Float32Array(this.words.buffer);
   count = 0;
   private slot = -1;
@@ -47,7 +49,7 @@ export class Occupants {
     const i = this.inside, rooms = new Map<string, number[]>(), out: [number, number, number][] = [];
     if (!i) return out;
     for (const [id, p] of this.people) {
-      if (p.journey.phase || p.path.length || [Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry].includes(p.act)) continue;
+      if (p.journey.phase || p.path.length || [Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone].includes(p.act)) continue;
       const room = i.room(p.spot.cell, p.spot.floor);
       if (!room) continue;
       const key = `${p.spot.floor}:${room.id}`;
@@ -105,7 +107,7 @@ export class Occupants {
         p={x:spot.x,y:spot.y,z:spot.z,heading:spot.heading,pose:STAND,info,act,spot,path:[],journey:j,route:[],seen:this.stamp};
         this.people.set(id,p);
         this.taken.reserve(id,spot);
-        if(j.phase) p.route=this.doorRoute(spot);
+        if(j.phase){p.route=this.doorRoute(spot);if(p.route.length)p.heading=sampleRoute(p.route,journeyFraction(j,tick),j.phase!==1).heading;}
       } else {
         const was=p.journey.phase;
         if(p.local&&tick>=p.local.end){p.local=undefined;p.path=[];[p.x,p.y,p.z]=[p.spot.x,p.spot.y,p.spot.z];}
@@ -135,7 +137,7 @@ export class Occupants {
       if(j.phase && !p.route.length)p.route=this.doorRoute(p.spot);
       if(j.phase && p.route.length)p.path=[p.route[j.phase===1?p.route.length-1:0]];
     }
-    if(this.people.size*7>this.words.length){this.words=new Uint32Array(Math.max(this.people.size*7,this.words.length*2));this.floats=new Float32Array(this.words.buffer);}
+    if(this.people.size*7>this.words.length){this.words=new Uint32Array(Math.max(this.people.size*7,this.words.length*2));this.floats=new Float32Array(this.words.buffer);this.motion=new Float32Array(Math.floor(this.words.length/7)*4);}
     if(immediate)this.update(0,tick,true);
   }
 
@@ -264,6 +266,7 @@ export class Occupants {
     this.count = 0;this.atTick=tick;this.doorDemand.clear();
     for (const [id,p] of this.people) {
       if(!showAll&&!p.journey.phase)continue;
+      const oldHeading=p.heading,oldX=p.x,oldZ=p.z;
       let walking=false,waiting=false,opening=false;
       if(p.journey.phase&&p.route.length){
         const sample=sampleRoute(p.route,journeyFraction(p.journey,tick),p.journey.phase!==1);
@@ -276,12 +279,20 @@ export class Occupants {
         if(t>=1){p.local=undefined;p.path=[];}else walking=true;
       }
       if(!walking)p.heading=p.spot.heading;
+      // Route samples retain exact positions and door timing; only the model
+      // rotates gradually toward its route tangent and blends its gait.
+      p.heading=turnToward(oldHeading,p.heading,_dt);
+      const gait=walking&&!waiting?1:0;
+      p.gait=(p.gait??gait)+Math.max(-_dt*4,Math.min(_dt*5,gait-(p.gait??gait)));
+      const moved=Math.min(1,Math.hypot(p.x-oldX,p.z-oldZ));
+      p.stride=wrapAngle((p.stride??((p.info>>>12)&4095)/4096*6.2831853)+(_dt>0?moved*strideFactor(!!(p.info&0x40000000),false):0));
       p.pose=opening?HANDS:walking&&!waiting?WALK:walking?STAND:restingPose(p);
       if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
       if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
-      const o=this.count++*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;
+      const index=this.count++,o=index*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;
       this.floats[o]=p.x;this.floats[o+1]=p.z;this.floats[o+2]=p.x+Math.sin(p.heading)*step;this.floats[o+3]=p.z+Math.cos(p.heading)*step;
-      this.words[o+4]=id;this.words[o+5]=(p.info&0xc0fff000)|((p.act&63)<<24)|turn|p.pose<<8;this.floats[o+6]=p.y;
+      this.words[o+4]=id;const emotion=p.info>>>24&63;this.words[o+5]=(p.info&0xc0fff000)|((p.act&31|((emotion&7)<3?32:0))<<24)|turn|p.pose<<8;this.floats[o+6]=p.y;
+      const j=index*4;this.motion[j]=p.heading;this.motion[j+1]=emotion;this.motion[j+2]=packGait(p.gait,p.gait);this.motion[j+3]=p.stride;
     }
   }
 }

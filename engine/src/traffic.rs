@@ -714,31 +714,54 @@ impl World {
             || allow_lot && (c.state==State::Duty || self.def(b).style==PARKING || c.goal!=0 && slot(c.goal)==lot as usize-1)
     }
 
-    /// Choose a stable nearby point when the original pavement waypoint is inside a vehicle.
+    /// A blocked sidewalk waypoint gets a deterministic replacement on the
+    /// same pavement. Do not change the alternative based on the walker's
+    /// current position every tick: that created oscillating goals.
     pub(crate) fn clear_walk_target(&self,i:usize,target:Point,allow_lot:bool)->Point {
         if self.pedestrian_clear(target,target){return target;}
-        let c=&self.people[i];let from=(c.x,c.z);
-        let base=(target.0-c.x).atan2(target.1-c.z);
-        let side=if c.seed&1==0 {1.0}else{-1.0};
+        let c=&self.people[i];
+        let h=crate::rng::hash(c.seed^target.0.to_bits()^target.1.to_bits());
+        let base=(h&7) as f32*std::f32::consts::FRAC_PI_4;
+        let sidewalk=!self.pedestrian_roadway(target);
         for r in [1.0f32,1.8,2.7,3.6,4.8,6.0] {
-            let mut best=None::<(f32,Point)>;
-            for k in 0..8 {let a=base+side*k as f32*std::f32::consts::FRAC_PI_4;let (s,q)=a.sin_cos();let p=(target.0+s*r,target.1+q*r);
-                if self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(p,p){let score=distance(p,from);if best.is_none_or(|old|score<old.0){best=Some((score,p));}}
+            for k in 0..8{
+                let a=base+k as f32*std::f32::consts::FRAC_PI_4;let (s,q)=a.sin_cos();let p=(target.0+s*r,target.1+q*r);
+                if sidewalk&&(self.pedestrian_roadway(p)||self.pedestrian_roadway(((p.0+target.0)*0.5,(p.1+target.1)*0.5))){continue;}
+                if self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(p,p){return p;}
             }
-            if let Some((_,p))=best{return p;}
         }
         target
+    }
+
+    /// A walker stranded in an adjacent road when a signal changes must
+    /// leave the traffic lane, not wait in it or enter the next junction.
+    fn pedestrian_retreat(&self,i:usize,from:Point,len:f32,allow_lot:bool)->Option<Point>{
+        let cell=self.map.at(from.0,from.1)?;
+        let (x,z)=self.map.center(cell);
+        let targets=[(x-4.8,from.1),(x+4.8,from.1),(from.0,z-4.8),(from.0,z+4.8),(x-5.55,z-5.55),(x-5.55,z+5.55),(x+5.55,z-5.55),(x+5.55,z+5.55)];
+        let mut best=None::<(f32,Point)>;
+        for goal in targets{
+            if self.pedestrian_roadway(goal)||!self.pedestrian_surface(i,goal,allow_lot){continue;}
+            let d=distance(from,goal);if d<0.001{continue;}
+            let t=len.min(d)/d;let p=(from.0+(goal.0-from.0)*t,from.1+(goal.1-from.1)*t);
+            if self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p)&&self.pedestrian_signal_open(from,p)&&best.is_none_or(|old|d<old.0){best=Some((d,p));}
+        }
+        best.map(|v|v.1)
     }
 
     /// Local steering prefers forward progress and remembers heading, rather than flipping at every kerb.
     pub(crate) fn pedestrian_step(&self, i: usize, desired: Point, allow_lot: bool) -> Option<Point> {
         let c = &self.people[i];let from=(c.x,c.z);
-        if !self.pedestrian_signal_open(from,desired) { return Some(from); }
+        if !self.pedestrian_signal_open(from,desired) {
+            if self.pedestrian_roadway(from){return Some(self.pedestrian_retreat(i,from,distance(from,desired),allow_lot).unwrap_or(from));}
+            return Some(from);
+        }
         if self.traffic.vehicles.is_empty() && self.service_cells.is_empty() && self.pedestrian_surface(i,desired,allow_lot) { return Some(desired); }
         let (dx,dz)=(desired.0-c.x,desired.1-c.z);let len=dx.hypot(dz);
         if len<0.0001{return Some(from);}
         let legal=|p:Point|self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p)&&self.pedestrian_signal_open(from,p);
-        if self.pedestrian_surface(i,desired,allow_lot)&&self.pedestrian_clear(from,desired){return Some(desired);}
+        let direct=self.pedestrian_surface(i,desired,allow_lot)&&self.pedestrian_clear(from,desired);
+        if direct&&(c.waited==0||len<0.06||legal((desired.0+dx/len*0.55,desired.1+dz/len*0.55))){return Some(desired);}
         // A service truck and a passing car can block both sides. The alternative should
         // continue along a clear edge or across the empty apron, not bounce into the body.
         let side=if c.seed&1==0 {1.0}else{-1.0};
@@ -747,12 +770,12 @@ impl World {
             for sign in [side,-side] {let(s,q)=(offset*sign).sin_cos();let(px,pz)=(dx*q-dz*s,dx*s+dz*q);let p=(c.x+px,c.z+pz);
                 if !legal(p){continue;}
                 let ahead=(p.0+px/len*0.85,p.1+pz/len*0.85);
-                let clear_ahead=self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead);
-                let score=q*1.4+(px*hs+pz*hc)/len*0.65+if clear_ahead{1.2}else{0.0};
+                let clear_ahead=self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead);
+                let score=q*1.4+(px*hs+pz*hc)/len*1.05+if clear_ahead{1.2}else{0.0};
                 if best.is_none_or(|old|score>old.0){best=Some((score,p));}
             }
         }
-        best.map(|v|v.1)
+        best.map(|v|v.1).or_else(||direct.then_some(desired))
     }
 
     /// Keep a personal bubble in crowded arrivals using the existing local
@@ -802,13 +825,14 @@ impl World {
             let from = (c.x, c.z);
             let desired = (c.x + dx / d * 0.28f32.min(d), c.z + dz / d * 0.28f32.min(d));
             // The normal signal wait must not be mistaken for a failed pickup.
-            if !self.pedestrian_signal_open(from,desired){return false;}
+            let signal_wait=!self.pedestrian_signal_open(from,desired);
+            if signal_wait&&!self.pedestrian_roadway(from){return false;}
             if let Some(next) = self.pedestrian_step(i, desired, true) {
                 let c = &mut self.people[i];
-                c.heading = (next.0-from.0).atan2(next.1-from.1);
+                if next!=from{c.heading = (next.0-from.0).atan2(next.1-from.1);}
                 (c.x, c.z) = next;
-                c.waited=if distance(next,point)<d-0.08 {c.waited.saturating_sub(1)}else{c.waited.saturating_add(1)};
-            } else {self.people[i].waited=self.people[i].waited.saturating_add(1);}
+                if !signal_wait {c.waited=if distance(next,point)<d-0.08 {c.waited.saturating_sub(1)}else{c.waited.saturating_add(1)};}
+            } else if !signal_wait{self.people[i].waited=self.people[i].waited.saturating_add(1);}
             return false;
         }
     }

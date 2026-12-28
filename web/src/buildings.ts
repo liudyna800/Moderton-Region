@@ -299,6 +299,15 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     const i=clamp(Math.floor((x-x0)/sx),0,nx-1), j=clamp(Math.floor((z-z0)/sz),0,nz-1);
     return has(i,floors-1,j) && !inside?.slab(j*nx+i,floors);
   };
+  // Roof fixtures occupy a rectangle, not just their origin point.
+  const roofedArea = (ax:number,az:number,bx:number,bz:number):boolean => {
+    if(ax<x0||az<z0||bx>x1||bz>z1||bx<=ax||bz<=az)return false;
+    const firstX=Math.floor((ax-x0)/sx), lastX=Math.ceil((bx-x0-1e-5)/sx)-1;
+    const firstZ=Math.floor((az-z0)/sz), lastZ=Math.ceil((bz-z0-1e-5)/sz)-1;
+    for(let j=firstZ;j<=lastZ;j++)for(let i=firstX;i<=lastX;i++)
+      if(!has(i,floors-1,j)||inside?.slab(j*nx+i,floors))return false;
+    return true;
+  };
   // Keep the undamaged parts of a pitched roof on either side of the ridge.
   function pitchedRoof(endX:number,endZ:number,rise:number,color:number):void {
     if (!roofDamage || !inside) {
@@ -346,7 +355,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const units = (n: number): void => {
     for (let k = 0; k < n; k++) {
       const x = x0 + 1.5 + rand(b.seed + k * 7) * (x1 - x0 - 4), z = z0 + 1.5 + rand(b.seed + k * 13) * (z1 - z0 - 4);
-      if (roofed(x, z)) m.box(x, top, z, x + 1.4, top + 0.9, z + 1.1, STEEL, Mat.Metal);
+      if (roofedArea(x,z,x+1.4,z+1.1)) m.box(x, top, z, x + 1.4, top + 0.9, z + 1.1, STEEL, Mat.Metal);
     }
   };
 
@@ -611,14 +620,14 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     case 0: {
       if (solid) {
         pitchedRoof(x1,z1,theme?.rise??2.1,theme?.roof??TILE[h % TILE.length]);
-        if (roofed(x0+1.2,z0+1.4)) m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
+        if (roofedArea(x0+1.2,z0+1.4,x0+1.9,z0+2.1)) m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
       }
       porch(1.1, 2.1);
       break;
     }
     case 1: case 2: {
       parapet(m, b, at, floors, x0, z0, sx, sz, top, theme?.trim??wall);
-      if (roofed(cx - 2, cz - 2)) m.box(cx - 3, top, cz - 3, cx, top + 2.4, cz - 0.5, CONCRETE, Mat.Concrete);
+      if (roofedArea(cx-3,cz-3,cx,cz-.5)) m.box(cx - 3, top, cz - 3, cx, top + 2.4, cz - 0.5, CONCRETE, Mat.Concrete);
       balconies(m, has, b, nx, nz, floors, x0, z0, sx, sz, y0);
       units(3);
       porch(1.8, 2.3);

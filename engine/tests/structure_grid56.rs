@@ -45,3 +45,17 @@ fn disconnected_diagonal_cannot_wrap_rows_and_remove_neighbor(){
     assert_eq!(d.hp,vec![0,17,0,0, 0,128,0,0]);
     assert!(w.buildings[i].alive);
 }
+
+#[test]
+fn malformed_module_array_is_not_mutated_during_visual_cleanup(){
+    let (mut w,i)=game_building(DUPLEX);
+    let d=w.buildings[i].damage.as_mut().unwrap();
+    d.glass.pop();
+    let before=d.hp.clone();
+    let glass=d.glass.clone();
+    assert!(!w.settle_structure(i));
+    let d=w.buildings[i].damage.as_ref().unwrap();
+    assert_eq!(d.hp,before);
+    assert_eq!(d.glass,glass);
+    assert!(w.buildings[i].alive);
+}

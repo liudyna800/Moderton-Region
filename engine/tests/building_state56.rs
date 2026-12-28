@@ -96,3 +96,45 @@ fn reload_discards_only_invalid_or_clean_buildings_from_saved_queue() {
     let loaded = World::load(&w.save()).unwrap();
     assert_eq!(loaded.unstable.into_iter().collect::<Vec<_>>(), vec![slot(pending) as u32]);
 }
+
+#[test]
+fn absent_group_in_legacy_saved_grid_is_requeued_without_rearming_local_defects() {
+    let (mut w, stable, pending, _) = fixture();
+    let local = w.place(POINT_TOWER, 36, 21, 0, 1.0).unwrap();
+    let stale = w.place(POINT_TOWER, 48, 21, 0, 1.0).unwrap();
+    let empty = w.place(POINT_TOWER, 60, 21, 0, 1.0).unwrap();
+    for h in [local, stale, empty] {
+        let g = w.b(h).unwrap().grid();
+        let layer = g.nx*g.nz;
+        let n = layer*g.floors;
+        let mut hp = vec![255; n];
+        match h {
+            // Ordinary local room omission must remain stable.
+            h if h == local => hp[layer*2] = 0,
+            // Saved game grid with an isolated upper display group.
+            h if h == stale => hp[layer*2..layer*3].fill(0),
+            // Fully empty grid with an accidentally retained building handle.
+            _ => hp.fill(0),
+        }
+        w.b_mut(h).unwrap().damage = Some(Box::new(Damage {
+            whole: n as u32 * 255, hp, glass: vec![0;n], glaze: 0,
+        }));
+    }
+    // Old settled save lacks the queue entries for the inconsistent groups.
+    let old = w.save();
+    let loaded = World::load(&old).unwrap();
+    assert!(loaded.unstable.contains(&(slot(stale) as u32)));
+    assert!(loaded.unstable.contains(&(slot(empty) as u32)));
+    assert!(loaded.unstable.contains(&(slot(pending) as u32)));
+    assert!(!loaded.unstable.contains(&(slot(stable) as u32)));
+    assert!(!loaded.unstable.contains(&(slot(local) as u32)));
+    // Migration queues maintenance; it does not silently edit saved tile data.
+    for h in [stable, pending, local, stale, empty] {
+        assert_eq!(
+            loaded.b(h).unwrap().damage.as_ref().unwrap().hp,
+            w.b(h).unwrap().damage.as_ref().unwrap().hp
+        );
+    }
+    let migrated = loaded.save();
+    assert_eq!(World::load(&migrated).unwrap().save(), migrated);
+}

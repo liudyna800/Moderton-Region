@@ -688,10 +688,14 @@ export class Interior {
   }
 
   private run(): number { return this.stairSide % 2 ? this.sx : this.sz; }
+  /** A staircase joins two actual room tiles, not just two planned ones. */
+  private stairFlight(y:number):boolean {
+    return y>=0&&y<this.top&&this.present(this.stairs,y)&&this.present(this.stairs,y+1);
+  }
   /** Two flights around a middle rail: up on the left, turn at the back, up on the right. */
   private steps(f: Floor, y: number): void {
     const s = this.stairSide, c = this.stairs, run = this.run(), half = (s % 2 ? this.sz : this.sx) / 2 - WALL, n = 8, flight = run - LANDING - FIRST_STEP;
-    if (y < this.top) {
+    if (this.stairFlight(y)) {
       for (let k = 0; k < n; k++) {
         const v0 = FIRST_STEP + (k * flight) / n, v1 = v0 + flight / n + 0.02, h = ((k + 1) * 1.5) / n;
         this.put(f, c, y, s, -half, -0.05, v0, v1, Math.max(0, h - 0.26), h, C.concrete);
@@ -1415,6 +1419,16 @@ export class Interior {
 
   // ---- moving about ---------------------------------------------------------------------------------
 
+  /** Check the point against the same surviving polygon used for the
+   * visible slab. The missing strip is not a walkable invisible floor. */
+  private onFloor(c:number,y:number,x:number,z:number):boolean {
+    if(!this.present(c,y))return false;
+    const slab=this.slab(c,y);
+    if(slab!==2&&slab!==3)return true;
+    const [cx,cz]=this.centre(c),seed=hash(this.b.seed+c*31+y);
+    return slab===3?carries(this.sx,this.sz,this.edges(c,y),seed,x-cx,z-cz)
+      :!slabOpening(seed,this.sx,this.sz,x-cx,z-cz);
+  }
   /** Height of the floor or the stairs under a point close to `y`, or null. */
   support(x: number, z: number, y: number): number | null {
     const c = this.cellAt(x, z), rel = y - this.b.y;
@@ -1426,7 +1440,7 @@ export class Interior {
       let best: number | null = null;
       for (let k = 0; k < this.top; k++) {
         const s = k * FLOOR + (u < 0 ? h : FLOOR - h);
-        if (Math.abs(s - rel) < STEP_UP && (best === null || Math.abs(s - rel) < Math.abs(best - rel)) && this.present(c, k)) best = s;
+        if (Math.abs(s - rel) < STEP_UP && (best === null || Math.abs(s - rel) < Math.abs(best - rel)) && this.stairFlight(k)) best = s;
       }
       return best === null ? null : this.b.y + best;
     }
@@ -1434,6 +1448,7 @@ export class Interior {
     if (this.present(c,k) && this.slab(c,k)) {
       let level=k;
       while (this.holed(c,level) && slabOpening(hash(this.b.seed+c*31+level),this.sx,this.sz,x-mx,z-mz)) level--;
+      if(this.slab(c,level)===3&&!this.onFloor(c,level,x,z))return null;
       const sag=this.slab(c,level)===1 ? .29*deflection((x-mx)*2/this.sx,(z-mz)*2/this.sz) : 0;
       return this.b.y + level*FLOOR - sag;
     }
@@ -1475,7 +1490,7 @@ export class Interior {
         const n = this.next(c, s), e = this.edge(f, c, y, s);
         if ((e === 0 || (e === 2 && this.wallDamage(c,y,s)!=='bow') || this.wallDamage(c,y,s)==='fall') && n !== this.stairs && c !== this.stairs && this.present(n, y)) visit(y * this.layer + n);
       }
-      if (c === this.landing) for (const d of [-1, 1]) if (y + d >= 0 && y + d <= this.top && this.present(this.stairs, Math.min(y, y + d))) visit((y + d) * this.layer + c);
+      if (c === this.landing) for (const d of [-1, 1]) if (y + d >= 0 && y + d <= this.top && this.stairFlight(Math.min(y, y + d))) visit((y + d) * this.layer + c);
     }
     if (!back.has(goal)){this.routes.set(routeKey,[]);return [];}
     const nodes: number[] = [];
@@ -1503,7 +1518,7 @@ export class Interior {
   spotsOnFloor(y:number):Spot[]{
     if(y<0||y>this.top&&y!==0)return [];
     let known=this.spotFloors.get(y);
-    if(!known){const all=this.floor(y).spots.filter(p=>this.present(p.cell,y)&&!this.holed(p.cell,y));const calm=all.filter(p=>this.mess(p.cell,y)<2);known=calm.length?calm:all;this.spotFloors.set(y,known);}
+    if(!known){const all=this.floor(y).spots.filter(p=>this.present(p.cell,y)&&!this.holed(p.cell,y)&&this.onFloor(p.cell,y,p.x,p.z));const calm=all.filter(p=>this.mess(p.cell,y)<2);known=calm.length?calm:all;this.spotFloors.set(y,known);}
     return known;
   }
   private readonly localSolids=new Map<number,Solid[]>();
@@ -1516,7 +1531,7 @@ export class Interior {
   /** Cheap local collision check for animation lanes, using the same real furniture. */
   clearStanding(x:number,z:number,y:number):boolean{
     const c=this.cellAt(x,z),floor=Math.round((y-this.b.y)/FLOOR);
-    if(c<0||!this.present(c,floor)||c===this.stairs||this.holed(c,floor))return false;
+    if(c<0||c===this.stairs||this.holed(c,floor)||!this.onFloor(c,floor,x,z))return false;
     return !this.solidsAt(c,floor).some(s=>x>s.x0-RADIUS&&x<s.x1+RADIUS&&z>s.z0-RADIUS&&z<s.z1+RADIUS);
   }
   private readonly standing=new Map<number,Spot[]>();
@@ -1545,7 +1560,7 @@ export class Interior {
   }
   /** Every place someone can be at, on all floors that can be reached. */
   spots(): Spot[] {
-    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots.filter(p=>!this.holed(p.cell,y)));
+    if (!this.all) { this.all = []; for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) this.all.push(...this.floor(y).spots.filter(p=>!this.holed(p.cell,y)&&this.onFloor(p.cell,y,p.x,p.z)));
       const calm = this.all.filter((s) => this.mess(s.cell, s.floor) < 2);
       if (calm.length) this.all = calm; }
     return this.all;
@@ -1620,7 +1635,7 @@ export class Interior {
       m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, this.land(c, y, x, z) + 0.025, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
       m.box(x - w, 0, z - w * 0.7, x + w, big && this.glazed(y, open[k % open.length]) ? 0.015 : h, z + w * 0.7, big && this.glazed(y, open[k % open.length]) ? rgb(0xa9c4c9) : big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
     }
-    if (SUSPENDED.has(kind) && level > 1 && !this.slab(c,y+1)) {
+    if (SUSPENDED.has(kind) && level > 1 && !this.slab(c,y+1) && (this.present(c,y+1)||!this.planned(c,y+1))) {
       const top = floor + 2.84, nx = Math.max(3, Math.round(this.sx / 0.9)), nz = Math.max(3, Math.round(this.sz / 0.9)), w = this.sx / nx, d = this.sz / nz, [cx, cz] = this.centre(c);
       for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
         const k = 500 + (j * nx + i) * 5, x0 = cx - this.sx / 2 + i * w + 0.02, z0 = cz - this.sz / 2 + j * d + 0.02, x1 = x0 + w - 0.04, z1 = z0 + d - 0.04, stays = level === 3 ? 0.15 : 0.5;

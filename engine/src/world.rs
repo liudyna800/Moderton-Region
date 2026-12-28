@@ -628,6 +628,15 @@ impl World {
         let buildings = &w.buildings;
         w.unstable.retain(|&i| buildings.get(i as usize)
             .is_some_and(|b| b.alive && b.floors > 0 && b.damage.is_some()));
+        // A save made with an older visual-grid rule can contain a
+        // disconnected group whose old settling queue was already cleared.
+        // Queue only groups that fail the current shared pure grid query;
+        // ordinary pane, surface and small local room defects stay stable.
+        let missed = (0..w.buildings.len())
+            .filter(|&i| !w.unstable.contains(&(i as u32)) && w.has_disconnected_modules(i))
+            .map(|i| i as u32)
+            .collect::<Vec<_>>();
+        w.unstable.extend(missed);
         Ok(w)
     }
 

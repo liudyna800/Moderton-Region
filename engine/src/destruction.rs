@@ -82,6 +82,50 @@ impl Grid {
     }
 }
 
+/// Resolve visual adjacency in the fictional grid, independently of any
+/// cause of a module's current condition.
+fn standing_visual_tiles(hp: &[u8], g: &Grid) -> Vec<bool> {
+    let layer = g.nx * g.nz;
+    // This is a visual rule for the fictional module grid, not a
+    // structural model. A present tile may reach one immediately
+    // adjacent tile that appears directly over the standing level.
+    // Never extend that reach recursively across a whole storey: a
+    // distant tile needs its own connection in the visible grid.
+    // Condition bytes remain visual defects, not connectivity strength.
+    let mut held = vec![false; hp.len()];
+    let mut direct = Vec::with_capacity(layer);
+    for y in 0..g.floors {
+        let start = y * layer;
+        let end = start + layer;
+        direct.clear();
+        for k in start..end {
+            if hp[k] > 0 && (y == 0 || held[k - layer]) {
+                held[k] = true;
+                direct.push(k);
+            }
+        }
+        // Expand only from the original direct connections of this
+        // level, not newly marked neighbors. Preserve small local
+        // openings without retaining a broad floating row.
+        for &k in &direct {
+            let x = k % g.nx;
+            let z = k / g.nx % g.nz;
+            let neighbors = [
+                (x > 0).then(|| k - 1),
+                (x + 1 < g.nx).then(|| k + 1),
+                (z > 0).then(|| k - g.nx),
+                (z + 1 < g.nz).then(|| k + g.nx),
+            ];
+            for next in neighbors.into_iter().flatten() {
+                if hp[next] > 0 {
+                    held[next] = true;
+                }
+            }
+        }
+    }
+    held
+}
+
 impl World {
     fn open_damage(&mut self, i: usize) {
         if self.buildings[i].damage.is_some() {
@@ -599,6 +643,18 @@ impl World {
         }
     }
 
+    /// Older saves may contain a visually disconnected group even if its
+    /// cleanup queue was no longer active. This is a read-only grid query.
+    pub(crate) fn has_disconnected_modules(&self, i: usize) -> bool {
+        let Some(b) = self.buildings.get(i).filter(|b| b.alive) else { return false };
+        let Some(d) = b.damage.as_ref() else { return false };
+        let g = b.grid();
+        if d.hp.is_empty() || d.hp.len() != g.nx * g.nz * g.floors || d.glass.len() != d.hp.len() { return false; }
+        if d.hp.iter().all(|&h| h == 0) { return true; }
+        let held = standing_visual_tiles(&d.hp, &g);
+        d.hp.iter().zip(held).any(|(&h, connected)| h > 0 && !connected)
+    }
+
     /// One settling step of the fictional grid: disconnected modules fall without mutating the remaining connected modules.
     /// Returns true while the structure keeps moving.
     pub fn settle_structure(&mut self, i: usize) -> bool {
@@ -611,43 +667,13 @@ impl World {
         let y0 = self.buildings[i].y;
         let n = d.hp.len();
         let layer = g.nx * g.nz;
-        // The game grid is a connectivity abstraction, not a structural
-        // engineering model. A present bay (nonzero condition) belongs to
-        // the standing building when its floor can reach a present bay on
-        // the already-connected floor below. Condition bytes also encode
-        // visual defects; low condition alone is not a disconnected tile.
-        let mut held = vec![false; n];
-        let mut pending = Vec::with_capacity(layer);
-        for y in 0..g.floors {
-            let start = y * layer;
-            let end = start + layer;
-            pending.clear();
-            for k in start..end {
-                if d.hp[k] > 0 && (y == 0 || held[k - layer]) {
-                    held[k] = true;
-                    pending.push(k);
-                }
-            }
-            // Resolve connected islands on the same floor, respecting
-            // intentional gaps in the original shape. Never connect across
-            // a row boundary or an absent bay.
-            while let Some(k) = pending.pop() {
-                let x = k % g.nx;
-                let z = k / g.nx % g.nz;
-                let neighbors = [
-                    (x > 0).then(|| k - 1),
-                    (x + 1 < g.nx).then(|| k + 1),
-                    (z > 0).then(|| k - g.nx),
-                    (z + 1 < g.nz).then(|| k + g.nx),
-                ];
-                for next in neighbors.into_iter().flatten() {
-                    if !held[next] && d.hp[next] > 0 {
-                        held[next] = true;
-                        pending.push(next);
-                    }
-                }
-            }
+        if n != layer * g.floors || d.glass.len() != n {
+            // Leave malformed imported state untouched rather than indexing
+            // a mismatched module array in the visual cleanup path.
+            self.buildings[i].damage = Some(d);
+            return false;
         }
+        let held = standing_visual_tiles(&d.hp, &g);
         let mut lost = 0;
         let before = d.hp.clone();
         for k in 0..n {

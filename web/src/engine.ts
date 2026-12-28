@@ -48,6 +48,8 @@ export class ModertonEngine {
   private animation = 0;
   get active(): boolean { return this.running && this.worker !== null; }
   private readonly queue: Frame[] = [];
+  // The pilot camera consumes the same interpolated snapshot as the renderer.
+  pilotFrame: ((words: Uint32Array, alpha: number) => void) | null = null;
   private current: Frame | null = null;
   private alpha = 1;
   private last = 0;
@@ -387,7 +389,8 @@ export class ModertonEngine {
       while (this.queue.length > 8) this.take(this.queue.shift()!);
     }
     const alpha = clamp(this.alpha, 0, 1);
-    this.controls.update(dt);
+    if (this.pilotFrame && this.current) this.pilotFrame(this.current.words, alpha);
+    else this.controls.update(dt);
     if (this.current) this.renderer.updateOccupants(this.speedValue?dt:0,this.current.words[0]+(this.speedValue?alpha*this.current.ticks:0));
     if (this.camera.mode === 'person') this.personCamera(dt);
     this.view(now);

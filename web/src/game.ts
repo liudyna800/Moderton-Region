@@ -4,7 +4,7 @@ import { store } from './world-store';
 import { exportWorld } from './world-download';
 import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK_LINE_TICKS, TALK_LINES, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
-import { CELL } from './protocol';
+import { CELL, HEADER, AGENT_WORDS, PROJECTILE_WORDS } from './protocol';
 import { atlas } from './atlas';
 import { decorate } from './icons';
 import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, type Metric } from './city-hud';
@@ -91,12 +91,106 @@ const TOOLS: Record<string, Tool> = {
   forest: { name: 'Лес', hint: 'Веди по земле', drag: true, use: land(Terrain.Forest) },
   sand: { name: 'Песок', hint: 'Веди по земле', drag: true, use: land(Terrain.Sand) },
   blast: { name: 'Взрыв', hint: 'Нажми на цель', use: (h) => engine.explode(h.x, h.y + 4, h.z, 13, 480) },
+  pilot: { name: 'Пилот', hint: 'Выбери цель автопилота. Один дрон перейдёт под твоё управление.', use: startPilot },
   drone: { name: 'Шахеды', hint: 'Нажми на цель: прилетят пять шахедов', use: async (h) => { for (let k = 0; k < 5; k++) await engine.launch(Shot.Drone, [h.x - 420, 70, h.z - 160 + k * 45], [h.x + k * 9 - 18, h.y + 4, h.z]); } },
   missile: { name: 'Ракета', hint: 'Нажми на цель', use: (h) => engine.launch(Shot.Missile, [h.x - 700, 160, h.z - 300], [h.x, h.y + 3, h.z]) },
   fire: { name: 'Пожар', hint: 'Нажми на здание', use: async (h) => { const b = await building(h); if (b) await engine.ignite(b, 60); else say('Здесь нет здания'); } },
   dark: { name: 'Без света', hint: 'Нажми на здание: авария отключит его на два часа', use: async (h) => { const b = await building(h); if (b) { await engine.cutPower(b, 1200); say('Здание осталось без света'); } else say('Здесь нет здания'); } },
 };
-const GROUPS: Record<string, string[]> = { found: ['country', 'city', 'build', 'road', 'remove'], land: ['raise', 'lower', 'grass', 'forest', 'sand'], harm: ['blast', 'missile', 'drone', 'fire', 'dark'] };
+const GROUPS: Record<string, string[]> = { found: ['country', 'city', 'build', 'road', 'remove'], land: ['raise', 'lower', 'grass', 'forest', 'sand'], harm: ['blast', 'missile', 'drone', 'pilot', 'fire', 'dark'] };
+
+let pilotId = 0, launching = false;
+let restoreView: (() => void) | undefined;
+
+function endPilot(arrived = false): void {
+  if (!pilotId) return;
+  const id = pilotId;
+  pilotId = 0;
+  engine.pilotFrame = null;
+  $('#pilotBar').hidden = true;
+  delete document.body.dataset.pilot;
+  if (!arrived) void engine.command(28, id).catch(() => {});
+  restoreView?.();
+  restoreView = undefined;
+  mark();
+  say(arrived ? 'Полёт завершён' : 'Автопилот включён · дрон летит к исходной цели');
+}
+
+async function startPilot(h: Hit): Promise<void> {
+  if (launching || pilotId) return;
+  launching = true;
+  try {
+    const c = engine.camera, keys = engine.controls;
+    const edge = engine.renderer.size * CELL;
+    const z = h.z + (h.z + 180 < edge ? 180 : -180);
+    const y = Math.max(0, engine.renderer.ground(h.x,z)) + 85;
+    const id = await engine.command(26, h.x,y,z, h.x,h.y+4,h.z);
+    if (!id) return say('Дрон недоступен');
+    if (tool !== 'pilot' || !$('#menu').hidden) { await engine.command(28,id); return; }
+    group(''); closeCard();
+    const previous = c.mode === 'person' ? 'iso' : c.mode;
+    const saved = { x:c.x, z:c.z, yaw:c.yaw, pitch:c.pitch, zoom:c.zoom,
+      lookYaw:c.lookYaw, lookPitch:c.lookPitch, eye:[...c.eye] };
+    const rate = engine.speed;
+    restoreView = () => {
+      engine.setMode(previous);
+      Object.assign(c,saved);
+      if (rate > 1 && engine.speed === 1) speed(rate);
+    };
+    if (rate > 1) speed(1);
+    engine.setMode('free'); mark();
+    pilotId = id;
+    document.body.dataset.pilot = 'on';
+    $('#pilotBar').hidden = false;
+    const altitude = $('#altitude'), course = $('#course span');
+    altitude.textContent = '—';
+    say(phone ? 'Джойстик — полёт, ▲ ▼ — высота' : 'WASD или стрелки — полёт · E / Q — выше / ниже · Esc — автопилот');
+    let seen = false, previousInput = '', lastSent = 0;
+    const start = performance.now();
+    engine.pilotFrame = (u, alpha) => {
+      const now = performance.now();
+      let i = HEADER + (u[4]+u[5]+u[6]+u[7])*AGENT_WORDS;
+      const end = i + u[8]*PROJECTILE_WORDS;
+      while (i < end && u[i+7] !== id) i += PROJECTILE_WORDS;
+      if (i === end) {
+        if (seen || now-start > 5000) endPilot(seen);
+        return;
+      }
+      seen = true;
+      const f = new Float32Array(u.buffer, u.byteOffset + i*4, 6);
+      const coord = (a:number) => f[a] + (f[a+3]-f[a])*alpha;
+      const x=coord(0), height=coord(1), z=coord(2);
+      // Fixed north-up camera keeps the stick aligned with the screen, even at rest.
+      c.eye = [x, height+17, z+14];
+      c.lookYaw = Math.PI;
+      c.lookPitch = -Math.atan2(17,14);
+      const label = Math.round(height-Math.max(0,engine.renderer.ground(x,z)))+' м';
+      if (altitude.textContent !== label) altitude.textContent = label;
+      course.style.transform = 'rotate(' + Math.atan2(h.x-x,z-h.z) + 'rad)';
+      if (now-lastSent < 50) return;
+      const [right,forward] = keys.move();
+      const up = +keys.held('KeyE') - +keys.held('KeyQ') + keys.lift;
+      const input = [right,up,-forward].map(v=>Math.round(v*50)/50);
+      const signature = input.join();
+      if (signature === previousInput) return;
+      previousInput = signature;
+      lastSent = now;
+      void engine.command(27,id,...input).then(ok => {
+        if (!ok && pilotId === id) endPilot(true);
+      }).catch(() => { if (pilotId === id) endPilot(); });
+    };
+  } finally { launching = false; }
+}
+$('#autopilot').onclick = () => endPilot();
+window.addEventListener('keydown', e => { if (e.code === 'Escape') endPilot(); });
+function brakePilot(): void {
+  if (!pilotId) return;
+  engine.controls.reset();
+  $('#knob').style.transform = '';
+  void engine.command(27,pilotId,0,0,0).catch(() => {});
+}
+window.addEventListener('blur', brakePilot);
+document.addEventListener('visibilitychange', () => { if (document.hidden) brakePilot(); });
 
 function choose(id: string): void {
   tool = id; from = null;
@@ -557,7 +651,7 @@ let knocked = 0;
 engine.onLocked = () => { if (performance.now() - knocked > 4000) { knocked = performance.now(); say('Дверь закрыта на ключ'); } };
 engine.onReleased = () => { closeCard(); invalidateBubbles(); mark(); say('Управление прервано: житель ранен или его забрали'); };
 engine.controls.onTap = async (u, v) => {
-  if (!engine.active || busy || !$('#menu').hidden) return;
+  if (pilotId || !engine.active || busy || !$('#menu').hidden) return;
   const h = engine.pick(u, v);
   if (!h) return;
   if (TOOLS[tool]) return void TOOLS[tool].use(h);
@@ -604,7 +698,7 @@ $('#views').onclick = () => {
 $('#hand').onclick = () => { group(''); closeCard(); $('#note').hidden=true; };
 
 $('#close').onclick = () => { closeCard(); };
-$('#open').onclick = () => { stopTracking(); closeCard(); engine.controls.enabled = false; engine.controls.reset(); if (document.pointerLockElement === engine.canvas) document.exitPointerLock(); $('#knob').style.transform = ''; $('#menu').hidden = false; $('#back').hidden = !engine.active; };
+$('#open').onclick = () => { endPilot(); stopTracking(); closeCard(); engine.controls.enabled = false; engine.controls.reset(); if (document.pointerLockElement === engine.canvas) document.exitPointerLock(); $('#knob').style.transform = ''; $('#menu').hidden = false; $('#back').hidden = !engine.active; };
 $('#back').onclick = () => { $('#menu').hidden = true; engine.controls.enabled = true; };
 $('#save').onclick = () => void save();
 $('#downloadSave').onclick = () => void downloadSave();

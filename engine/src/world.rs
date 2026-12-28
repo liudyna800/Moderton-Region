@@ -59,6 +59,10 @@ pub struct World {
     pub cities: Vec<City>,
     pub countries: Vec<Country>,
     pub projectiles: Vec<Projectile>,
+    // Controller input belongs to this play session. Saves keep the original
+    // destination so the drone resumes automatic flight after loading.
+    #[serde(skip)]
+    pub(crate) pilot: Option<(u32, [f32; 3])>,
     pub next_projectile: u32,
     pub debris: Vec<Debris>,
     pub fields: Fields,
@@ -124,6 +128,7 @@ impl World {
             cities: vec![],
             countries: vec![],
             projectiles: vec![],
+            pilot: None,
             next_projectile: 1,
             debris: vec![],
             fields: BTreeMap::new(),

@@ -41,6 +41,11 @@ dl{display:grid;grid-template-columns:auto auto;gap:4px 12px;margin:0}dt{color:#
 <div id="note" role="status" hidden></div>
 <section id="card" hidden aria-labelledby="title"><div class="cardHead"><h2 id="title"></h2><div class="cardControls"><button id="updateCard" hidden aria-label="Обновить данные" title="Обновить данные">↻</button><button id="close" aria-label="Закрыть">×</button></div></div><div id="cardMetrics" hidden></div><dl id="rows"></dl><div id="actions"></div></section>
 <button id="body" hidden>Управлять самому</button>
+<div id="pilotBar" class="set" hidden>
+  <span>Дрон · <b id="altitude">—</b></span>
+  <span id="course" aria-label="Направление к цели"><span aria-hidden="true">↑</span></span>
+  <button id="autopilot" title="Вернуться к исходной цели (Esc)">Автопилот</button>
+</div>
 <div id="stick" aria-hidden="true"><div id="knob"></div></div>
 <div id="lift"><button id="rise" aria-label="Выше">▲</button><button id="sink" aria-label="Ниже">▼</button></div>
 <div id="panel">

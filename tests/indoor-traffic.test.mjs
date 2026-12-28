@@ -243,3 +243,34 @@ test('same-cell shortcut is rejected when generated furniture obstructs the segm
  const [a,z]=pair;Object.assign(p,{spot:a,x:a.x,y:a.y,z:a.z,heading:a.heading});g.send(p,z,101);
  assert.ok(p.local.route.length>2,'retain original room route rather than blindly taking shortcut');
 });
+
+test('an unfinished outside arrival redirected to another room enters through the actual door',()=>{
+ for(let side=0;side<4;side++){
+  const b={...building(1,2,2,3),side},i=Interior.of(b),g=new Occupants();
+  g.sync(b,Uint32Array.of(100,8,0,b.slot+1,1,0,150,0,2),0);
+  const p=g.people.get(100);assert.ok(p.spot.floor===2);
+  const original=p.spot;
+  const target=i.spotsOnFloor(1).find(s=>s.use==='stand'&&i.route({cell:i.entry,floor:0},s).length);
+  assert.ok(target);
+  // The prior arrival still waits outside when the core starts another
+  // ordinary activity. Keep its reserved upstairs spot until redirecting.
+  const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][side],entrance=g.entrance()[0];
+  const outside=[entrance[0]+dx*.57,entrance[1],entrance[2]+dz*.57];
+  Object.assign(p,{x:outside[0],y:outside[1],z:outside[2],journey:{phase:0,start:0,end:0,from:0,floor:1},spot:original});
+  assert.equal(i.cellAt(p.x,p.z),-1);
+  g.send(p,target,100);
+  const route=p.local.route;
+  assert.deepEqual(route[0],outside);
+  assert.deepEqual(route[1],entrance,'the first leg stays outside until reaching the physical door');
+  assert.ok(route.some(q=>Math.hypot(q[0]-i.front()[0],q[2]-i.front()[1])<.01&&q[1]===b.y));
+  assert.deepEqual(route.at(-1),[target.x,target.y,target.z]);
+  let maxStep=0,doorReached=false;
+  for(let t=1;t<=500&&p.local;t++){
+   const before=[p.x,p.y,p.z];g.update(.1,t);
+   maxStep=Math.max(maxStep,Math.hypot(p.x-before[0],p.y-before[1],p.z-before[2]));
+   if(Math.hypot(p.x-i.front()[0],p.z-i.front()[1])<.15&&Math.abs(p.y-b.y)<.1)doorReached=true;
+   if(p.y>b.y+.2)assert.ok(doorReached,'cannot climb before passing the entrance');
+  }
+  assert.ok(!p.local&&doorReached&&maxStep<.4,'complete by physical steps through the door');
+ }
+});

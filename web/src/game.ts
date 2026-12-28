@@ -208,8 +208,24 @@ async function citizen(id: number): Promise<void> {
   const named = async (list: number[]): Promise<string> => (await Promise.all(list.filter(Boolean).map((h) => engine.describe(Subject.Citizen, h)))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [family, friends, host] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends), p.host ? engine.describe(Subject.Citizen, p.host) : null]);
   if (token !== cardEpoch) return;
+  // This card can stay open while the resident walks across town. Ask for
+  // their current position on each click, and ignore replies from old cards
+  // or older requests within the same card.
+  let locationRequest = 0;
+  const locate = async (): Promise<void> => {
+    if (token !== cardEpoch) return;
+    const request = ++locationRequest;
+    try {
+      const current = await engine.describe(Subject.Citizen, id);
+      if (token !== cardEpoch || request !== locationRequest) return;
+      if (!current) return say('Этого жителя больше нет');
+      look(current.x, current.z);
+    } catch (e) {
+      if (token === cardEpoch && request === locationRequest) report(e);
+    }
+  };
   card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Опыт', percent(p.skill)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', host?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
-    [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, { label: 'Где находится', run: () => look(p.x, p.z) }, ...(p.home ? [{ label: 'Дом жителя', run: () => house(p.home, true) }] : []), ...(p.job ? [{ label: 'Место работы', run: () => house(p.job, true) }] : []), ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])], false,
+    [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, { label: 'Где находится', run: locate }, ...(p.home ? [{ label: 'Дом жителя', run: () => house(p.home, true) }] : []), ...(p.job ? [{ label: 'Место работы', run: () => house(p.job, true) }] : []), ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])], false,
     { key: 'citizen:'+id, metrics: citizenMetrics(p), refresh: () => citizen(id) });
 }
 async function house(id: number, focus = false): Promise<void> {

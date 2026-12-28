@@ -64,3 +64,19 @@ test('dynamic buffers recycle through transferable messages preserving all bit p
  }
  assert.equal(pool.allocated,3);
 });
+
+test('a full pool of old camera-sized buffers adapts to a sustained larger view',()=>{
+ const pool=new FrameBuffers(12),small=new Uint32Array(1024),big=new Uint32Array(180000),flags=new Uint8Array(65536),fleet=new Float32Array(12000);
+ big[1]=0x7fc12345;big[big.length-1]=0xdeadbeef;flags[188]=7;new Uint32Array(fleet.buffer)[11999]=0xffc00001;
+ const stale=Array.from({length:12},()=>pool.copy(small).buffer);
+ pool.recycle(stale);assert.equal(pool.allocated,12);
+ for(let i=0;i<50;i++){
+  const w=pool.copy(big),f=pool.copy(flags),v=pool.copy(fleet);
+  const received=structuredClone({w,f,v},{transfer:[w.buffer,f.buffer,v.buffer]});
+  assert.equal(received.w.length,big.length);assert.equal(received.w[1],big[1]);assert.equal(received.w.at(-1),big.at(-1));
+  assert.equal(received.f[188],7);assert.equal(new Uint32Array(received.v.buffer)[11999],0xffc00001);
+  const buffers=[received.w.buffer,received.f.buffer,received.v.buffer];pool.recycle(structuredClone(buffers,{transfer:buffers}));
+ }
+ assert.equal(pool.allocated,15,'new view buffers are retained after the first frame instead of allocating forever');
+ assert.equal(pool.idle.length,12,'retention stays bounded');
+});

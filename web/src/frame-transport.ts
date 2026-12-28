@@ -27,8 +27,14 @@ export class FrameBuffers {
     return new ArrayBuffer(Math.max(4096, Math.ceil(bytes * 1.25 / 4096) * 4096));
   }
   recycle(buffers: ArrayBuffer[]): void {
+    if (this.limit <= 0) return;
     for (const b of buffers) {
-      if (b.byteLength && this.idle.length < this.limit) this.idle.push(b);
+      if (!b.byteLength) continue;
+      // A full pool may contain only buffers for an obsolete camera view.
+      // Keep the latest returned capacity instead of discarding every new
+      // allocation indefinitely. Retention remains bounded by the same cap.
+      if (this.idle.length >= this.limit) this.idle.shift();
+      this.idle.push(b);
     }
   }
   clear(): void { this.idle.length = 0; }

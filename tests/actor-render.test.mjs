@@ -115,3 +115,30 @@ test('changing camera and interpolation reuses exact terrain samples for station
   calls=0;batch.invalidate();batch.select(a,m,vp,1,1,ground,[0,1,2]);assert.equal(calls,6380);
   console.log({moving,stationary:6380-moving,oldGroundSamples:63800,newGroundSamples:moving*10});
 });
+
+test('dense and sparse civilian runs preserve every packed attribute and motion float bit',()=>{
+  const [a,m]=frame([2200,3200,980,0]), f=new Float32Array(a.buffer), batch=new ActorBatch(), ground=()=>0;
+  const visibleIndex=k=>k%73<15||k%73>=34&&k%73<59||k>=5400&&k%2===0;
+  const vp=mul(ortho(96,72,.1,100),lookTo([0,50,0],[0,-1,0],[0,0,-1]));
+  for(let k=0;k<6380;k++){
+    const j=HEADER+k*AGENT_WORDS;
+    f[j]=f[j+2]=visibleIndex(k)?0:250;f[j+1]=f[j+3]=0;
+    m[k*4]=k%2?-0:0;m[k*4+1]=-.125*k;
+  }
+  const verify=(classes,all)=>{
+    batch.select(a,m,vp,.5,1,ground,classes);
+    const expected=[];for(let k=0;k<6380;k++)if(classes.includes(k<2200?0:k<5400?1:2)&&(all||visibleIndex(k)))expected.push(k);
+    assert.equal(batch.total,expected.length);
+    const packed=new Uint32Array(batch.motion.buffer), source=new Uint32Array(m.buffer);
+    for(let n=0;n<expected.length;n++){
+      const k=expected[n],at=HEADER+k*AGENT_WORDS;
+      for(let j=0;j<AGENT_WORDS;j++)assert.equal(batch.words[n*AGENT_WORDS+j],a[at+j]);
+      for(let j=0;j<4;j++)assert.equal(packed[n*4+j],source[k*4+j]);
+    }
+  };
+  verify([0,1,2],false);verify([1,2],false);verify([0],false);
+  for(let k=0;k<6380;k++){const j=HEADER+k*AGENT_WORDS;f[j]=f[j+2]=0;}
+  batch.invalidate();verify([0,1,2],true);verify([2],true);
+  verify([0,1,2],true);
+  batch.select(a,m,vp,.5,1,ground,[0,1,2]);assert.equal(batch.changed,false);
+});

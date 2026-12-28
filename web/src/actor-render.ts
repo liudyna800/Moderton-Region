@@ -118,10 +118,35 @@ export class ActorBatch {
     this.changed ||= this.count !== n;
     this.count = n; this.total = n; this.snapshot = words;
     if (this.changed) {
-      for (let i = 0; i < n; i++) {
-        const index = this.selection[i], at = HEADER + index * AGENT_WORDS;
-        for (let j = 0; j < AGENT_WORDS; j++) this.words[i * AGENT_WORDS + j] = words[at + j];
-        for (let j = 0; j < 4; j++) this.motion[i * 4 + j] = motion[index * 4 + j];
+      // Tiny visible crowds can retain the simple packing loop.
+      if(n<256){
+        for(let i=0;i<n;i++){
+          const index=this.selection[i],at=HEADER+index*AGENT_WORDS;
+          for(let j=0;j<AGENT_WORDS;j++)this.words[i*AGENT_WORDS+j]=words[at+j];
+          for(let j=0;j<4;j++)this.motion[i*4+j]=motion[index*4+j];
+        }
+        return;
+      }
+      // Visible indices are in source order. Bulk-copy long uninterrupted
+      // runs; sparse visibility still uses the allocation-free scalar path.
+      // Both views carry the original six packed words / four motion floats.
+      const selected=this.selection, packed=this.words, motionOut=this.motion;
+      for (let i = 0; i < n;) {
+        const index=selected[i];
+        let end=i+1;
+        while(end<n&&selected[end]===index+end-i)end++;
+        if(end-i>=16&&HEADER+(index+end-i)*AGENT_WORDS<=words.length&&(index+end-i)*4<=motion.length){
+          const at=HEADER+index*AGENT_WORDS,stop=at+(end-i)*AGENT_WORDS;
+          packed.set(words.subarray(at,stop),i*AGENT_WORDS);
+          motionOut.set(motion.subarray(index*4,(index+end-i)*4),i*4);
+        }else for(let k=i;k<end;k++){
+          const src=selected[k],at=HEADER+src*AGENT_WORDS;
+          let dst=k*AGENT_WORDS;
+          for(let j=0;j<AGENT_WORDS;j++)packed[dst+j]=words[at+j];
+          dst=k*4;
+          for(let j=0;j<4;j++)motionOut[dst+j]=motion[src*4+j];
+        }
+        i=end;
       }
     }
   }

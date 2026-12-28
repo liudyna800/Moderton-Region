@@ -383,7 +383,11 @@ export class Occupants {
   /** Walks somebody to another place, never through walls or ceilings. */
   private send(p: Person, to: Spot,id:number): void {
     const i=this.inside!,cell=i.cellAt(p.x,p.z),floor=Math.max(0,Math.min(i.top,Math.round((p.y-i.b.y)/FLOOR)));
-    const from=cell>=0?{cell,floor}:p.spot,way=i.route(from,to);
+    // A timed arrival can still be queued outside when its next activity
+    // starts. Its reserved spot may be upstairs, but its actual approach
+    // must go from the ground-level entrance, never from that reservation.
+    const exterior=cell<0&&Math.abs(p.y-i.b.y)<.15&&i.cellAt(to.x,to.z)>=0;
+    const from=exterior?{cell:i.entry,floor:0}:cell>=0?{cell,floor}:p.spot,way=i.route(from,to);
     if(!way.length&&(from.cell!==to.cell||from.floor!==to.floor))return;
     // A short walk inside one room need not visit its centre first.
     // Bypass that waypoint only when the entire flat segment stays in
@@ -396,7 +400,7 @@ export class Occupants {
         if(i.cellAt(x,z)!==cell||!i.clearStanding(x,z,y)){direct=false;break;}
       }
     }
-    const route=this.throughDoor([[p.x,p.y,p.z],...(direct?[]:way),[to.x,to.y,to.z]]);
+    const route=this.throughDoor([[p.x,p.y,p.z],...(exterior?this.entrance():[]),...(direct?[]:way),[to.x,to.y,to.z]]);
     this.taken.release(id);
     this.taken.reserve(id,to);p.spot=to;
     p.local={route,start:this.atTick,end:this.atTick+Math.max(1,routeLength(route)/.15)};

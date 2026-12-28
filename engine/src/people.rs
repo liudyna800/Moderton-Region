@@ -2304,15 +2304,17 @@ impl World {
                 let n = parent.meals.min(remaining);
                 parent.meals -= n;
                 let gift = if !allowance_paid {
-                    allowance_paid = true;
                     let gift = (parent.money * 0.1).clamp(0.0, 25.0);
+                    // An empty wallet does not fulfil the daily allowance.
+                    // The other parent may still pay even if food is settled.
+                    allowance_paid = gift > 0.0;
                     parent.money -= gift;
                     gift
                 } else { 0.0 };
                 self.people[i].meals += n;
                 self.people[i].money += gift;
                 remaining -= n;
-                if remaining == 0 { break; }
+                if remaining == 0 && allowance_paid { break; }
             }
         } else {
             self.pay_bills(i, city);
@@ -2633,6 +2635,41 @@ mod family_pantry67_tests {
         let mut loaded=World::load(&w.save()).unwrap();
         loaded.daily(child,1);
         assert_eq!((loaded.people[mother].meals,loaded.people[father].meals,loaded.people[child].meals),(0,5,6));
+    }
+
+    #[test]
+    fn daily_allowance_uses_second_parent_if_first_has_no_money() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let mother=w.spawn(1,30.0,false,1001).unwrap();
+        let father=w.spawn(1,30.0,true,1001).unwrap();
+        let child=w.spawn(1,7.0,true,1001).unwrap();
+        w.people[child].mother=w.ph(mother);w.people[child].father=w.ph(father);
+        w.people[mother].meals=10;w.people[father].meals=10;w.people[child].meals=0;
+        w.people[mother].money=0.;w.people[father].money=100.;w.people[child].money=100.;
+        let total=w.total_money();
+        w.daily(child,1);
+        assert_eq!((w.people[mother].meals,w.people[father].meals,w.people[child].meals),(7,10,3));
+        assert_eq!((w.people[mother].money,w.people[father].money,w.people[child].money),(0.,90.,110.));
+        assert_eq!(w.total_money(),total);
+        // A full pantry must not suppress the existing daily allowance.
+        let mut loaded=World::load(&w.save()).unwrap();
+        loaded.people[child].meals=14;
+        loaded.daily(child,1);
+        assert_eq!((loaded.people[mother].meals,loaded.people[father].meals,loaded.people[child].meals),(7,10,14));
+        assert_eq!((loaded.people[mother].money,loaded.people[father].money,loaded.people[child].money),(0.,81.,119.));
+        assert_eq!(loaded.total_money(),total);
+        // Reverse which parent has funds. The original preference still
+        // applies, so the first parent pays exactly once when able.
+        loaded.people[mother].money=81.;loaded.people[father].money=0.;
+        loaded.people[child].meals=12;
+        loaded.daily(child,1);
+        assert_eq!((loaded.people[mother].meals,loaded.people[father].meals,loaded.people[child].meals),(5,10,14));
+        assert!((loaded.people[mother].money-72.9).abs()<1e-9);
+        assert!((loaded.people[child].money-127.1).abs()<1e-9);
+        assert_eq!(loaded.people[father].money,0.);
+        assert!((loaded.total_money()-total).abs()<1e-7);
     }
 
     #[test]

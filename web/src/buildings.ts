@@ -2,6 +2,7 @@ import { CELL } from './protocol';
 import { clamp, hash, rand } from './math';
 import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
+import { writeFarmLandscape } from './farm-landscape';
 import { bowedPlate, heap, tornPlate } from './wreck';
 
 
@@ -374,6 +375,73 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     if (ez) pave(px - half, Math.min(pz, edge), px + half, Math.max(pz, edge), 0.09);
     else pave(Math.min(px, edge), pz - half, Math.max(px, edge), pz + half, 0.09);
   }
+  // Healthy civilian storefronts use an entrance-centred canopy and an
+  // identifying sign. All decoration above 2.4 m, inside the existing lot:
+  // leave the actual front door, footway, window grid and collision plan alone.
+  function civicEntrance(): boolean {
+    if(!inside||!solid||b.integrity<.99||torn||!([3,4,11].includes(b.kind)&&b.style===b.kind))return false;
+    const [px,pz]=inside.front(),tx=ez,tz=-ex,span=ex?sz:sx;
+    const width=Math.min(2.2,span*.5-.12);
+    const accent=b.kind===3?rgb(0x286c4a):b.kind===4?rgb(0x83472e):rgb(0x31648a);
+    const light=rgb(0xf6f3e8),trim=rgb(0x374954);
+    const block=(a:number,c:number,d:number,e:number,l:number,u:number,col:number,mat:Mat):void=>{
+      const x=px+tx*a+ex*d,z=pz+tz*a+ez*d,X=px+tx*c+ex*e,Z=pz+tz*c+ez*e;
+      m.box(Math.min(x,X),y0+l,Math.min(z,Z),Math.max(x,X),y0+u,Math.max(z,Z),col,mat,true);
+    };
+    const face=(a:number,c:number,l:number,u:number,d:number,col:number,mat:Mat):void=>{
+      const pt=(x:number,y:number):[number,number,number]=>[px+tx*x+ex*d,y0+y,pz+tz*x+ez*d];
+      m.quad(pt(a,l),pt(c,l),pt(c,u),pt(a,u),[ex,0,ez],col,mat,[0,0,c-a,u-l]);
+    };
+    // A thin metal canopy, painted fascia, two visible wall brackets *above*
+    // head height, and a recessed illuminated sign. No poles in walking space.
+    block(-width,width,.02,1.14,2.42,2.55,trim,Mat.Metal);
+    block(-width,width,1.14,1.24,2.42,2.62,accent,Mat.Metal);
+    block(-width+.06,width-.06,.035,.24,2.62,3.18,accent,Mat.Metal);
+    block(-width+.06,width-.06,.035,.25,3.18,3.24,trim,Mat.Metal);
+    if(!far)for(const x of [-width+.18,width-.26])block(x,x+.08,.035,.8,2.28,2.42,trim,Mat.Metal);
+    // Every letter is a small set of merged strips instead of a textured
+    // billboard, enabling the same silhouette and emblem at distant LOD.
+    // Keep the raised sign face clear of its backing at low mobile depth precision.
+    const glyph:Record<string,string[]> = {
+      М:['10001','11011','10101','10101','10001','10001','10001'],
+      А:['01110','10001','10001','11111','10001','10001','10001'],
+      Р:['11110','10001','10001','11110','10000','10000','10000'],
+      К:['10001','10010','10100','11000','10100','10010','10001'],
+      Е:['11111','10000','10000','11110','10000','10000','11111'],
+      Т:['11111','00100','00100','00100','00100','00100','00100'],
+      Ф:['00100','01110','10101','10101','01110','00100','00100'],
+      Д:['01110','01010','01010','01010','01010','11111','10001'],
+      Ц:['10010','10010','10010','10010','10010','11111','00001'],
+      Н:['10001','10001','10001','11111','10001','10001','10001']
+    };
+    const label=b.kind===3?'МАРКЕТ':b.kind===4?'КАФЕ':'МЕДЦЕНТР';
+    const pixel=Math.min(.068,(width*2-.75)/(label.length*6-1));
+    let start=-(label.length*6-1)*pixel/2+.17;
+    for(const char of label){
+      const rows=glyph[char];if(!rows){start+=pixel*6;continue;}
+      for(let row=0;row<7;row++)for(let k=0;k<5;){
+        if(rows[row][k]!=='1'){k++;continue;}
+        let end=k+1;while(end<5&&rows[row][end]==='1')end++;
+        face(start+k*pixel,start+end*pixel,2.9+(3-row)*pixel-pixel*.5,2.9+(3-row)*pixel+pixel*.5,.325,light,Mat.Sign);k=end;
+      }
+      start+=pixel*6;
+    }
+    const u=-width+.18;
+    // Compact pictograms read before the detail resolves from far away.
+    if(b.kind===3){ // market basket + handle
+      face(u,u+.35,2.73,2.95,.326,light,Mat.Sign);
+      face(u+.06,u+.29,2.95,3.02,.326,light,Mat.Sign);
+    }else if(b.kind===4){ // cup and handle
+      face(u,u+.26,2.75,2.96,.326,light,Mat.Sign);
+      face(u+.26,u+.35,2.80,2.91,.326,light,Mat.Sign);
+      face(u-.025,u+.30,2.71,2.735,.326,light,Mat.Sign);
+    }else{ // hospital's blue directional plaque with a plus
+      face(u+.12,u+.23,2.72,3.08,.326,light,Mat.Sign);
+      face(u,u+.12,2.84,2.95,.326,light,Mat.Sign);
+      face(u+.23,u+.35,2.84,2.95,.326,light,Mat.Sign);
+    }
+    return true;
+  }
   switch (b.style) {
     case 0: {
       if (solid) {
@@ -393,6 +461,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     case 28:
     case 3: case 4: {
+      if(civicEntrance()){units(2);break;}
       if (solid) {
         const c = AWNING[h % AWNING.length];
         const ax = ex ? (ex > 0 ? x1 : x0 - 1.2) : x0, az = ez ? (ez > 0 ? z1 : z0 - 1.2) : z0;
@@ -429,16 +498,71 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
           z=k;
         }
       }
-      if(solid)for (const k of [0, 1]) m.lathe(x1 - 2 - k * 3.4, y0, z0 + 2, [[0.9, 0], [0.7, 18], [0.55, 18]], 10, RED, Mat.Stripes);
+      // Ordinary consumer-goods works get a restrained modern cladding
+      // treatment. Existing structural bays, windows and the entry stay
+      // exactly where the interior/navigation system expects them.
+      if(b.kind===6 && b.style===6 && solid && b.modules.every(v=>v===1) && b.scars.every(v=>v===0)){
+        const trim=rgb(0x526575), base=rgb(0x48535a), accent=rgb([0x437b88,0x647e55,0x9c6749][h%3]);
+        // Thin, surface-mounted panels; split at the door and corners.
+        for(let side=0;side<4;side++){
+          const along=side%2===0, count=along?nx:nz, size=along?sx:sz;
+          const edge=side===0?z0:side===2?z1:side===1?x1:x0, sign=side===0||side===3?-1:1;
+          const run=along?x0:z0;
+          const strip=(u:number,v:number,lo:number,hi:number,col:number,mat:Mat=Mat.Metal):void=>{
+            if(v<=u||hi<=lo)return;
+            const a=run+u, c=run+v, d=edge+sign*.012;
+            // A mounted skin rather than another shell or overlapping wall.
+            if(side===0)m.quad([c,lo,d],[a,lo,d],[a,hi,d],[c,hi,d],[0,0,-1],col,mat,[u,lo-y0,v,hi-y0]);
+            if(side===2)m.quad([a,lo,d],[c,lo,d],[c,hi,d],[a,hi,d],[0,0,1],col,mat,[u,lo-y0,v,hi-y0]);
+            if(side===1)m.quad([d,lo,c],[d,lo,a],[d,hi,a],[d,hi,c],[1,0,0],col,mat,[u,lo-y0,v,hi-y0]);
+            if(side===3)m.quad([d,lo,a],[d,lo,c],[d,hi,c],[d,hi,a],[-1,0,0],col,mat,[u,lo-y0,v,hi-y0]);
+          };
+          for(let k=0;k<count;k++){
+            const c=side===0?k:side===2?(nz-1)*nx+k:side===1?k*nx+nx-1:k*nx;
+            const door=side===b.side&&inside?.entry===c;
+            const u=k*size, v=u+size, mid=(u+v)/2;
+            if(door){strip(u+.02,mid-.78,y0+.08,y0+.66,base);strip(mid+.78,v-.02,y0+.08,y0+.66,base);}
+            else strip(u+.02,v-.02,y0+.08,y0+.66,base);
+            for(let y=0;y<floors;y++){
+              const floor=y0+y*FLOOR;
+              // Window head is at 2.46 m; leave the actual opening untouched.
+              strip(u+.02,v-.02,floor+2.62,floor+2.88,y===floors-1?accent:trim);
+              if(!far && !inside?.blank(c,y)){
+                for(const a of [u+.06,v-.16])strip(a,a+.1,floor+.72,floor+2.59,trim);
+              }
+            }
+          }
+          // A distinct entrance identifier high enough to clear the door.
+          if(side===b.side&&inside){
+            const [px,pz]=inside.front(), u=(along?px:pz)-run;
+            strip(u-.58,u+.58,y0+2.42,y0+2.59,rgb(0xd7e8e4),Mat.Concrete);
+          }
+        }
+        // Existing chimney outlets retain their position and height. Their
+        // shafts start on the roof, not inside the occupied factory rooms.
+        for (const k of [0,1]){
+          const x=x1-2-k*3.4,z=z0+2;
+          if(!roofed(x,z))continue;
+          const baseY=top+rise*(1-((x-x0)/sx%1));
+          m.lathe(x,baseY-.15,z,[[.82,0],[.82,.32],[.68,.52]],10,trim,Mat.Metal);
+          m.lathe(x,baseY+.18,z,[[.68,0],[.62,y0+17.8-(baseY+.18)],[.52,y0+18-(baseY+.18)]],10,RED,Mat.Stripes);
+          m.lathe(x,y0+17.7,z,[[.72,0],[.72,.24],[.55,.24]],10,trim,Mat.Metal);
+        }
+      }else if(solid)for (const k of [0, 1]) m.lathe(x1 - 2 - k * 3.4, y0, z0 + 2, [[0.9, 0], [0.7, 18], [0.55, 18]], 10, RED, Mat.Stripes);
       porch(3, 2.7);
       break;
     }
     case 7: {
       const bx = x0 + sx * 2, bz = z0 + sz * 3;
+      if (inside && b.w === 3 && b.d === 3 && b.integrity > .4) writeFarmLandscape(m,b,inside,far);
       if (has(0, 0, 0) && has(1, 0, 2)) pitchedRoof(bx,bz,2.6,rgb(0x5b5f63));
       if (b.integrity > 0.4) {
-        m.lathe(bx + 2, y0, z0 + 2, [[1.5, 0], [1.5, 7], [0.9, 8.1], [0, 8.6]], 12, STEEL, Mat.Metal);
-        m.lathe(bx + 5.6, y0, z0 + 2, [[1.5, 0], [1.5, 6], [0.9, 7.1], [0, 7.6]], 12, STEEL, Mat.Metal);
+        for (const [x,height] of [[bx+2,7],[bx+5.6,6]]) {
+          const p:[number,number][]=[[1.48,0],[1.48,.25],[1.5,.34],[1.48,.42]];
+          if(!far)for(const q of [height*.25,height*.5,height*.75])p.push([1.48,q-.065],[1.5,q],[1.48,q+.065]);
+          p.push([1.48,height-.12],[1.5,height],[.9,height+1.1],[0,height+1.6]);
+          m.lathe(x,y0,z0+2,p,12,STEEL,Mat.Metal);
+        }
       }
       break;
     }
@@ -477,7 +601,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         m.box(x0 + 2.25, top, cz + 0.9, x0 + 3.15, top + 0.52, cz + 3.8, RED, Mat.Sign);
       }
       units(3);
-      porch(3, 2.5);
+      if(!civicEntrance())porch(3, 2.5);
       break;
     case 12:
       parapetIf();
@@ -576,14 +700,60 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       porch(3.2, 2.5);
       units(3);
       break;
-    case 26:
+    case 26: {
       if(solid) pitchedRoof(x1,z1,1.6,rgb(0x567488));
-      for(let j=0;j<6;j++){
-        const x=x0+2+j*4.5;
-        m.box(x-1.25,y0,z0-1.6,x+1.25,y0+1.2,z0-.2,rgb(0xb58952),Mat.Wood);
-        m.box(x-1.25,y0+1.2,z0-1.6,x+1.25,y0+1.3,z0-.2,STEEL,Mat.Metal);
+      if (b.kind !== 26) {
+        // Third-party kinds using this shell retain the original appearance.
+        for(let j=0;j<6;j++){
+          const x=x0+2+j*4.5;
+          m.box(x-1.25,y0,z0-1.6,x+1.25,y0+1.2,z0-.2,rgb(0xb58952),Mat.Wood);
+          m.box(x-1.25,y0+1.2,z0-1.6,x+1.25,y0+1.3,z0-.2,STEEL,Mat.Metal);
+        }
+        break;
+      }
+      // Municipal materials warehouse. The real existing door remains the
+      // only entrance; no decorative fake door or unregistered obstacle.
+      // Keep the loading apron flush with ground and orient it to the road
+      // so delivery vehicles and walking crews have a clear passage on all
+      // four rotations. Canopy and lintel trim never cover the window bays.
+      if (!inside || !solid || torn || inside.entry < 0 || !inside.present(inside.entry,0)) break;
+      const [px,pz]=inside.front();
+      const at=(u:number,v:number):[number,number]=>[px-ez*u+ex*v,pz+ex*u+ez*v];
+      const span=(b.side%2?sz:sx)/2;
+      const box=(u0:number,u1:number,v0:number,v1:number,h0:number,h1:number,color:number,mat:Mat):void=>{
+        const [a,c]=at(u0,v0), [d,e]=at(u1,v1);
+        m.box(Math.min(a,d),y0+h0,Math.min(c,e),Math.max(a,d),y0+h1,Math.max(c,e),color,mat,true);
+      };
+      const paint=(u0:number,u1:number,v0:number,v1:number,h:number,color:number,mat:Mat):void=>{
+        const [a,c]=at(u0,v0), [d,e]=at(u1,v1);
+        const minX=Math.min(a,d), maxX=Math.max(a,d), minZ=Math.min(c,e), maxZ=Math.max(c,e);
+        m.quad([minX,y0+h,maxZ],[maxX,y0+h,maxZ],[maxX,y0+h,minZ],[minX,y0+h,minZ],[0,1,0],color,mat,[0,0,maxX-minX,maxZ-minZ]);
+      };
+      const trim=rgb(0x405567), yellow=rgb(0xe8b743), apron=rgb(0x535e65);
+      const half=Math.min(1.95,span-.2);
+      // Wall-mounted cantilever: no ground posts in the real approach.
+      box(-half,half,0,1.36,2.49,2.64,trim,Mat.Metal);
+      box(-half,half,1.30,1.38,2.64,2.82,STEEL,Mat.Metal);
+      box(-half+.16,half-.16,.02,.10,2.78,2.94,trim,Mat.Metal);
+      if(!far) for(const u of [-half+.22,half-.22]) {
+        box(u-.07,u+.07,.0,.85,2.42,2.49,STEEL,Mat.Metal);
+        box(u-.07,u+.07,0,.10,2.27,2.42,STEEL,Mat.Metal);
+      }
+      // Dark loading surface just outside the existing paved strip. Yellow
+      // staging marks do not occupy a pedestrian/collision volume.
+      const reach=Math.min(span-.12,2.45);
+      paint(-reach,reach,1.13,2.43,.055,apron,Mat.Concrete);
+      // Existing door path is at y+.09; don't paint over that route.
+      for(const side of [-1,1]) {
+        const a=side<0?-reach:1.05, d=side<0?-1.05:reach;
+        if(d<=a+.15) continue;
+        paint(a,d,1.24,1.33,.063,yellow,Mat.Concrete);
+        paint(a,d,2.22,2.31,.063,yellow,Mat.Concrete);
+        const edge=side<0?a:d-.09;
+        paint(edge,edge+.09,1.33,2.22,.063,yellow,Mat.Concrete);
       }
       break;
+    }
     case 22:
       if (b.integrity > 0.3) crane(m, x1 - 2, y0, z1 - 2, 17, h);
       break;
@@ -596,46 +766,154 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
 
 type At = (x: number, y: number, z: number) => number;
 
-/** A square of one of five kinds: fountain, playground, sports ground, pond or flower beds; the middle is always kept for the main thing. */
+/** Open public park. The paved 3.45--6.25m annulus matches the park
+ * walking radius in people.rs (4.8--5.28m); eight approach paths lead to
+ * actual road-cell midpoints on a standard 2x2 lot. All amenities stay
+ * either inside the central island or outside the annulus/spokes. */
 function park(m: MeshWriter, type: number, h: number, cx: number, cz: number, x0: number, z0: number, x1: number, z1: number, y: number): void {
-  const WOOD = rgb(0x7a5232), SAND = rgb(0xd8c48e), GREEN = rgb(0x4d8a3f), IRON = rgb(0x34393d), WATER = rgb(0x3f83a8), RED = rgb(0xc2473a), YELLOW = rgb(0xe0b23c), BLUE = rgb(0x3c78b4);
-  const box = (x: number, z: number, w: number, d: number, lo: number, hi: number, c: number, mat = Mat.Concrete): void => m.box(cx + x - w / 2, y + lo, cz + z - d / 2, cx + x + w / 2, y + hi, cz + z + d / 2, c, mat);
-  const post = (x: number, z: number, r: number, lo: number, hi: number, c: number): void => m.lathe(cx + x, y + lo, cz + z, [[r, 0], [r, hi - lo], [0, hi - lo]], 7, c, Mat.Metal);
-  const R = Math.min(x1 - x0, z1 - z0) / 2;
-  // Ring walk with four gates, lawns between them.
-  m.lathe(cx, y, cz, [[5, 0], [5, 0.05], [0, 0.05]], 20, rgb(0xcbbf9f), Mat.Paving);
-  for (const s of [-1, 1]) { box(0, s * (R + 5) / 2, 1.9, R - 5 + 0.6, 0, 0.05, rgb(0xcbbf9f), Mat.Paving); box(s * (R + 5) / 2, 0, R - 5 + 0.6, 1.9, 0, 0.05, rgb(0xcbbf9f), Mat.Paving); }
-  const bench = (x: number, z: number, along: boolean, back: number): void => {
-    const w = along ? 1.8 : 0.45, d = along ? 0.45 : 1.8;
-    box(x, z, w, d, 0.4, 0.47, WOOD, Mat.Wood); box(x + (along ? 0 : back * 0.24), z + (along ? back * 0.24 : 0), along ? 1.8 : 0.06, along ? 0.06 : 1.8, 0.5, 0.9, WOOD, Mat.Wood);
-    for (const k of [-0.75, 0.75]) box(x + (along ? k : 0), z + (along ? 0 : k), along ? 0.07 : 0.4, along ? 0.4 : 0.07, 0, 0.4, IRON, Mat.Metal);
+  const WOOD=rgb(0x8a5939), IRON=rgb(0x36464b), GREEN=rgb(0x648841), GRASS=rgb(0x779e52), SOIL=rgb(0x6f5740), STONE=rgb(0xb2aaa0);
+  const PAVE=rgb(0xc7bba6), EDGE=rgb(0x969086), WATER=rgb(0x438fa9), RED=rgb(0xc85d4a), YELLOW=rgb(0xe1b44e), BLUE=rgb(0x4c91b0);
+  const hx=(x1-x0)/2+INSET,hz=(z1-z0)/2+INSET;
+  const box=(x:number,z:number,w:number,d:number,lo:number,hi:number,c:number,mat=Mat.Concrete):void=>{
+    if(w>0&&d>0&&hi>lo)m.box(cx+x-w/2,y+lo,cz+z-d/2,cx+x+w/2,y+hi,cz+z+d/2,c,mat);
   };
-  for (const s of [-1, 1]) for (const q of [-1, 1]) {
-    bench(s * 2.6, q * 7, false, s); box(s * 1.7, q * 5.7, 0.4, 0.4, 0, 0.8, IRON, Mat.Metal);
-    post(s * 1.6, q * (R - 1.4), 0.05, 0, 3.4, IRON); m.lathe(cx + s * 1.6, y + 3.35, cz + q * (R - 1.4), [[0.1, 0], [0.24, 0.12], [0.2, 0.4], [0, 0.5]], 8, WHITE, Mat.Glow);
-    // Trees in the corners, a hedge along the edge.
-    const a = hash(h + s * 7 + q * 13), k = 0.85 + rand(a) * 0.35, tx = cx + s * (R - 2.2), tz = cz + q * (R - 2.2);
-    m.lathe(tx, y, tz, [[0.2, 0], [0.13, 2.2 * k]], 6, rgb(0x6b4c33), Mat.Wood);
-    m.lathe(tx, y + 1.7 * k, tz, [[0.5, 0], [1.6 * k, 0.8 * k], [1.7 * k, 1.8 * k], [1 * k, 2.9 * k], [0, 3.4 * k]], 8, [GREEN, rgb(0x5f9a45), rgb(0x3f7a3b)][a % 3], Mat.Concrete);
-    box(s * (R / 2 + 1.2), q * (R - 0.3), R - 3.6, 0.5, 0, 0.75, GREEN, Mat.Concrete);
+  const floor=(a:number,b:number,c:number,d:number,height:number,color:number,mat=Mat.Paving):void=>{
+    m.quad([cx+a,y+height,cz+d],[cx+c,y+height,cz+d],[cx+c,y+height,cz+b],[cx+a,y+height,cz+b],[0,1,0],color,mat,[a,b,c,d]);
+  };
+  const post=(x:number,z:number,r:number,lo:number,hi:number,c:number):void=>{
+    m.lathe(cx+x,y+lo,cz+z,[[r,0],[r,hi-lo],[0,hi-lo]],8,c,Mat.Metal);
+  };
+  const ring=(lo:number,hi:number,height:number,color:number,mat=Mat.Paving):void=>{
+    // Fixed polygon across LOD keeps curbs, path and central island joined.
+    const n=24;
+    for(let k=0;k<n;k++){
+      const a=2*Math.PI*k/n,b=2*Math.PI*(k+1)/n;
+      const at=(r:number,a:number):[number,number,number]=>[cx+Math.cos(a)*r,y+height,cz+Math.sin(a)*r];
+      m.quad(at(lo,a),at(lo,b),at(hi,b),at(hi,a),[0,1,0],color,mat,[0,0,(hi+lo)*Math.PI/n,hi-lo]);
+    }
+  };
+  // Thin ground caps, not coplanar solid boxes. Lawns keep their colour at distance.
+  floor(-hx+.12,-hz+.12,hx-.12,hz-.12,.018,GRASS,Mat.Concrete);
+  const outer=Math.min(6.25,hx-.18,hz-.18);
+  ring(3.30,3.45,.085,EDGE); ring(3.45,outer,.07,PAVE); ring(outer,outer+.15,.085,EDGE);
+  // Angled approach paths point at every potential road-cell door, not
+  // a middle-of-lot point that actually misses the sidewalk connection.
+  const gates:[number,number][]=[];
+  for(let x=-hx+CELL*.5;x<hx;x+=CELL){gates.push([x,-hz],[x,hz]);}
+  for(let z=-hz+CELL*.5;z<hz;z+=CELL){gates.push([-hx,z],[hx,z]);}
+  for(const [gx,gz] of gates){
+    const len=Math.hypot(gx,gz),dx=gx/len,dz=gz/len,ww=1.0;
+    const start=outer-.20,px=-dz*ww,pz=dx*ww;
+    // End is inset just 1cm so the path meets the neighboring pavement at
+    // the actual road-cell midpoint. Clamp side offsets to the lot.
+    const v=(x:number,z:number):[number,number,number]=>[cx+clamp(x,-hx+.01,hx-.01),y+.058,cz+clamp(z,-hz+.01,hz-.01)];
+    const ex=Math.abs(gz)===hz?Math.sign(px)*ww:0,ez=Math.abs(gx)===hx?Math.sign(pz)*ww:0;
+    m.quad(v(dx*start+px,dz*start+pz),v(gx+ex,gz+ez),v(gx-ex,gz-ez),v(dx*start-px,dz*start-pz),[0,1,0],PAVE,Mat.Paving,[0,0,len-start,2]);
   }
-  if (type === 0) m.lathe(cx, y, cz, [[2.5, 0], [2.5, 0.55], [2.2, 0.55], [2.2, 0.35], [0.35, 0.35], [0.28, 1.4], [1.1, 1.65], [0.9, 1.7], [0.2, 1.62], [0.15, 2.2], [0, 2.3]], 18, WHITE, Mat.Concrete);
-  if (type === 0 || type === 3) m.lathe(cx, y, cz, [[type ? 2.9 : 2.2, type ? 0.09 : 0.42], [0, type ? 0.09 : 0.42]], 18, WATER, Mat.Metal);
-  if (type === 3) for (let k = 0; k < 14; k++) { const a = k / 14 * 6.283, s = 0.3 + rand(h + k) * 0.3; box(Math.cos(a) * 3, Math.sin(a) * 3, s, s, 0, 0.14 + s * 0.4, CONCRETE); }
-  if (type === 4) for (let k = 0; k < 5; k++) m.lathe(cx, y + k * 0.16, cz, [[2.8 - k * 0.55, 0], [2.7 - k * 0.55, 0.2], [0, 0.22]], 14, [RED, YELLOW, WHITE, rgb(0xb566a8), RED][k], Mat.Concrete);
-  if (type === 1) {
-    box(0, 0, 4.6, 4.6, 0.04, 0.1, SAND);
-    // Slide tower in the middle, swings and a sandbox on the lawn.
-    for (const s of [-0.6, 0.6]) for (const q of [-0.6, 0.6]) post(s, q, 0.06, 0, 2.6, RED);
-    box(0, 0, 1.3, 1.3, 1.4, 1.5, YELLOW, Mat.Wood); m.lathe(cx, y + 2.6, cz, [[1.05, 0], [0, 0.7]], 4, BLUE, Mat.Metal); beam(m, [cx + 0.6, y + 1.45, cz], [cx + 2.2, y + 0.15, cz], 0.28, YELLOW);
-    for (const s of [-1, 1]) { beam(m, [cx + 5, y, cz + 6.2 + s * 1.6 - 0.5], [cx + 5, y + 2.3, cz + 6.2 + s * 1.6], 0.05, BLUE); beam(m, [cx + 5.9, y, cz + 6.2 + s * 1.6], [cx + 5, y + 2.3, cz + 6.2 + s * 1.6], 0.05, BLUE); post(5, 6.2 + s * 0.6, 0.015, 0.5, 2.3, IRON); box(5, 6.2 + s * 0.6, 0.3, 0.55, 0.45, 0.5, RED, Mat.Wood); }
-    box(5, 6.2, 0.08, 3.4, 2.26, 2.34, BLUE, Mat.Metal); box(-5.6, 6, 2.6, 2.6, 0, 0.28, WOOD, Mat.Wood); box(-5.6, 6, 2.3, 2.3, 0.2, 0.3, SAND);
+  const bench=(x:number,z:number,along:boolean,back:number):void=>{
+    // Slatted seat/back with steel frames. No unsupported backrests.
+    if(m.coarse){
+      box(x,z,along?2:.52,along?.52:2,.43,.51,WOOD,Mat.Wood);
+      box(x+(along?0:back*.27),z+(along?back*.27:0),along?2:.08,along?.08:2,.51,.94,WOOD,Mat.Wood);
+    }else{
+      for(const off of [-.18,0,.18])box(x+(along?0:off),z+(along?off:0),along?2:.15,along?.15:2,.43,.50,WOOD,Mat.Wood);
+      for(const height of [.60,.74,.88])box(x+(along?0:back*.27),z+(along?back*.27:0),along?2:.07,along?.07:2,height,height+.10,WOOD,Mat.Wood);
+    }
+    for(const k of [-.76,.76]){
+      const xx=x+(along?k:0),zz=z+(along?0:k);
+      box(xx,zz,along?.09:.46,along?.46:.09,0,.43,IRON,Mat.Metal);
+      box(xx+(along?0:back*.27),zz+(along?back*.27:0),.075,.075,.43,.96,IRON,Mat.Metal);
+    }
+  };
+  const bin=(x:number,z:number):void=>{
+    post(x,z,.23,0,.62,IRON);post(x,z,.25,.62,.69,STONE);
+    if(!m.coarse)box(x,z,.28,.18,.69,.76,IRON,Mat.Metal);
+  };
+  const lamp=(x:number,z:number):void=>{
+    post(x,z,.16,0,.22,STONE);post(x,z,.055,.22,2.93,IRON);
+    m.lathe(cx+x,y+2.88,cz+z,[[.31,0],[.20,.22],[0,.27]],8,rgb(0xffe9ad),Mat.Glow);
+    post(x,z,.28,3.15,3.22,IRON);
+  };
+  const tree=(x:number,z:number,seed:number):void=>{
+    const k=.85+rand(seed)*.28;
+    m.lathe(cx+x,y,cz+z,[[.19,0],[.12,2.1*k]],7,rgb(0x785333),Mat.Wood);
+    m.lathe(cx+x,y+1.7*k,cz+z,[[.42,0],[1.4*k,.55*k],[1.68*k,1.4*k],[1.1*k,2.55*k],[0,3.0*k]],8,[GREEN,rgb(0x8a9c51),rgb(0x4f8545)][seed%3],Mat.Concrete);
+  };
+  const flower=(x:number,z:number,seed:number):void=>{
+    const palette=[rgb(0xd75a69),rgb(0xe9b93d),rgb(0xf3dfcd),rgb(0x9966aa)];
+    m.lathe(cx+x,y+.13,cz+z,[[.22,0],[.28,.15],[.08,.28],[0,.31]],m.coarse?4:6,palette[seed%4],Mat.Concrete);
+  };
+  // Four quiet plazas between access paths; no seat/bin/lamp intersects
+  // the circulating path or its approaches. Corner trees shade flower beds.
+  if(hx>=12&&hz>=12)for(const s of [-1,1]){
+    for(const axis of [0,1]){
+      const x=axis?s*8.7:0,z=axis?0:s*8.7;
+      const w=axis?2.25:4.30,d=axis?4.30:2.25;
+      floor(x-w/2,z-d/2,x+w/2,z+d/2,.041,PAVE);
+      bench(x,z,!axis,s);
+      bin(x+(axis?0:1.55),z+(axis?1.55:0));
+      lamp(x+(axis?0:-1.55),z+(axis?-1.55:0));
+    }
+    for(const t of [-1,1]){
+      const x=s*(hx-2.25),z=t*(hz-2.25);
+      box(x,z,2.65,2.65,0,.12,SOIL);
+      tree(x,z,hash(h+s*113+t*73));
+      for(const a of [-.86,0,.86])for(const b of [-.86,0,.86]){
+        if(!a&&!b)continue;
+        if(!m.coarse||a&&b)flower(x+a,z+b,hash(h+Math.round(a*13+b*27)+s*7+t*9));
+      }
+    }
   }
-  if (type === 2) {
-    box(-6.2, 0, 5, 13, 0.02, 0.06, rgb(0x3f7f6b)); box(-6.2, 0, 4.6, 0.08, 0.06, 0.07, WHITE);
-    for (const q of [-1, 1]) { post(-6.2, q * 6.3, 0.06, 0, 3, IRON); box(-6.2, q * 6.1, 1.5, 0.06, 2.5, 3.4, WHITE); m.lathe(cx - 6.2, y + 2.65, cz + q * 5.8, [[0.24, 0], [0.24, 0.04]], 10, RED, Mat.Metal); }
-    for (const s of [-0.9, 0.9]) { post(6 + s, 6, 0.05, 0, 2.3, IRON); post(6 + s, -6, 0.05, 0, 1.2, IRON); } box(6, 6, 1.8, 0.06, 2.24, 2.3, IRON, Mat.Metal); box(6, -6, 1.8, 0.06, 1.14, 1.2, IRON, Mat.Metal);
-    m.lathe(cx, y, cz, [[1.1, 0], [1.1, 0.5], [0.7, 0.55], [0.6, 2], [0, 2.1]], 8, CONCRETE, Mat.Concrete);
+  // The fenced-off/raised central island is below 3.2m radius in all
+  // variants. The loop is identical between themes and can be walked.
+  if(type===0){
+    m.lathe(cx,y,cz,[[2.80,0],[2.80,.23],[2.70,.23],[2.70,.52],[2.48,.52],[2.48,.30]],20,STONE,Mat.Concrete);
+    m.lathe(cx,y,cz,[[2.48,.34],[0,.34]],20,WATER,Mat.Metal);
+    m.lathe(cx,y+.31,cz,[[.63,0],[.48,.18],[.27,.93],[.79,1.08],[.87,1.18],[.69,1.22],[.2,1.22],[.13,1.87],[0,1.95]],16,rgb(0xe3ddd1),Mat.Concrete);
+    // Clear turquoise jets are solid low-poly ribbons, no animated draw.
+    for(let k=0;k<(m.coarse?4:8);k++){
+      const a=k*Math.PI*2/(m.coarse?4:8),dx=Math.cos(a),dz=Math.sin(a);
+      beam(m,[cx+dx*.3,y+1.47,cz+dz*.3],[cx+dx*1.15,y+1.52,cz+dz*1.15],.035,rgb(0x8bc7d9));
+      beam(m,[cx+dx*1.15,y+1.52,cz+dz*1.15],[cx+dx*2.1,y+.38,cz+dz*2.1],.035,rgb(0x8bc7d9));
+    }
+  }else if(type===1){
+    m.lathe(cx,y,cz,[[3.0,.04],[3.0,.10],[0,.10]],20,rgb(0xd8b879),Mat.Concrete);
+    for(const x of [-.6,.6])for(const z of [-.9,.3])post(x,z,.07,.1,2.5,RED);
+    box(0,-.3,1.35,1.4,1.36,1.48,YELLOW,Mat.Wood);
+    for(const x of [-.56,.56]){box(x,-.3,.06,1.4,1.49,1.54,BLUE,Mat.Metal);beam(m,[cx+x,y+.1,cz-1.85],[cx+x,y+1.4,cz-.98],.045,IRON);}
+    for(let j=0;j<5;j++){const z=-1.78+j*.18;box(0,z,1.1,.12,.12+j*.26,.17+j*.26,WOOD,Mat.Wood);}
+    m.lathe(cx,y+2.50,cz-.3,[[1.15,0],[0,.58]],4,BLUE,Mat.Metal);
+    // Slide with actual wide chute and raised rails.
+    m.quad([cx+.32,y+1.44,cz+.38],[cx-.32,y+1.44,cz+.38],[cx-.32,y+.22,cz+2.34],[cx+.32,y+.22,cz+2.34],[0,.849,.528],YELLOW,Mat.Metal,[0,0,.64,2.3]);
+    for(const x of [-.35,.35])beam(m,[cx+x,y+1.57,cz+.38],[cx+x,y+.35,cz+2.34],.055,RED);
+  }else if(type===2){
+    // Neighbourhood mini exercise court, marked perimeter + central circle.
+    floor(-2.12,-2.12,2.12,2.12,.055,rgb(0x527c73),Mat.Concrete);
+    for(const s of [-1,1]){
+      floor(-2.03,s*2.0-.045,2.03,s*2.0+.045,.062,rgb(0xf2eee4),Mat.Concrete);
+      floor(s*2.0-.045,-2.03,s*2.0+.045,2.03,.063,rgb(0xf2eee4),Mat.Concrete);
+      for(const x of [-1.25,-.55])post(x,s*1.3,.065,.055,2.05,IRON);
+      box(-.9,s*1.3,.82,.10,2.01,2.10,BLUE,Mat.Metal);
+    }
+    ring(.65,.73,.062,rgb(0xf2eee4),Mat.Concrete);
+    floor(-2.05,-.035,2.05,.035,.066,rgb(0xf2eee4),Mat.Concrete);
+    // Two compact workout stations, contained entirely in the island.
+    for(const z of [-.85,.85]){post(1.15,z,.06,.055,1.0,IRON);post(1.75,z,.06,.055,1.0,IRON);box(1.45,z,.72,.10,.96,1.04,BLUE,Mat.Metal);}
+  }else if(type===3){
+    m.lathe(cx,y,cz,[[3.05,0],[3.05,.10],[2.80,.10],[2.68,.03]],24,STONE,Mat.Concrete);
+    m.lathe(cx,y,cz,[[2.68,.07],[0,.07]],24,WATER,Mat.Metal);
+    for(let k=0;k<(m.coarse?8:16);k++){
+      const a=k*2*Math.PI/(m.coarse?8:16),r=2.84,x=Math.cos(a)*r,z=Math.sin(a)*r;
+      box(x,z,.25,.30,.10,.22+rand(h+k)*.1,STONE);
+      if(k%2===0){post(x*.88,z*.88,.034,.07,.65,GREEN);post(x*.88,z*.88,.05,.65,.82,SOIL);}
+    }
+    for(const [x,z] of [[-.8,-.5],[1.1,.5],[-.8,1.1]])m.lathe(cx+x,y+.09,cz+z,[[.32,0],[0,0]],8,GREEN,Mat.Concrete);
+  }else{
+    m.lathe(cx,y,cz,[[3.02,0],[3.02,.24],[2.8,.24],[2.8,.16],[0,.16]],24,STONE,Mat.Concrete);
+    for(const r of [1.05,2.15])for(let k=0;k<(m.coarse?9:18);k++){
+      const a=k*2*Math.PI/(m.coarse?9:18);flower(Math.cos(a)*r,Math.sin(a)*r,hash(h+Math.round(r*113)+k));
+    }
+    m.lathe(cx,y+.16,cz,[[.82,0],[.65,.3],[.40,.65],[0,.85]],10,GREEN,Mat.Concrete);
   }
 }
 

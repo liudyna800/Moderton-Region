@@ -413,7 +413,7 @@ function invalidateBubbles(): void { bubbleEpoch++; bubbles.replaceChildren(); }
 
 async function listen(): Promise<void> {
   const c = engine.camera, walk = c.mode === 'person' || c.mode === 'free';
-  if (!engine.active || busy || document.hidden || !$('#menu').hidden) { bubbles.replaceChildren(); return; }
+  if (!engine.active || busy || document.hidden || !$('#menu').hidden) { if(bubbles.childElementCount||listening)invalidateBubbles(); return; }
   if (!canHear(c)) { if(bubbles.childElementCount||listening)invalidateBubbles(); return; }
   if (listening) return;
   listening = true;
@@ -424,6 +424,8 @@ async function listen(): Promise<void> {
     const x=walk?c.eye[0]:c.x,z=walk?c.eye[2]:c.z,n=engine.renderer.size,cx=Math.floor(x/CELL),cz=Math.floor(z/CELL);
     const cell=cx>=0&&cz>=0&&cx<n&&cz<n?cz*n+cx+1:0;
     const raw=(cell?await engine.describe(Subject.Talks,cell):[]) as [number,number,number,number,number,number,number,string,number][];
+    // A world reset or camera invalidation can occur while the worker answers.
+    if(epoch!==bubbleEpoch)return;
     const list:Conversation[]=raw.map(([a,b,start,ax,az,bx,bz,place,end])=>({a,b,start,end,place,inside:false,at:[[ax,engine.renderer.surface(ax,az),az],[bx,engine.renderer.surface(bx,bz),bz]]}));
     const inside=engine.renderer.occupants;
     if(walk)for(const [a,b,start] of inside.chats(inside.talkTick)){
@@ -438,6 +440,7 @@ async function listen(): Promise<void> {
       if(!scripts.has(key)){
         if(scripts.size>60)for(const [k,s] of scripts)if(s.end<tick||scripts.size>60)scripts.delete(k);
         const [p,q]=await Promise.all([engine.describe(Subject.Citizen,t.a),engine.describe(Subject.Citizen,t.b)]);
+        if(epoch!==bubbleEpoch)return;
         if(!canSpeak(p)||!canSpeak(q))continue;
         scripts.set(key,{lines:dialogue(t.a*31+t.b+t.start,p,q,t.place),end:t.end});
       }
@@ -467,7 +470,7 @@ async function listen(): Promise<void> {
       const el=document.createElement('p');el.textContent=line.text;el.style.left=`${p[0]}px`;el.style.top=`${p[1]}px`;shown.push(el);
     }
     if (epoch === bubbleEpoch && !busy && !document.hidden && $('#menu').hidden && engine.active && canHear(engine.camera)) bubbles.replaceChildren(...shown);
-  } catch { bubbles.replaceChildren(); } finally { listening = false; }
+  } catch { if(epoch===bubbleEpoch)bubbles.replaceChildren(); } finally { listening = false; }
 }
 setInterval(() => void listen(), 250);
 

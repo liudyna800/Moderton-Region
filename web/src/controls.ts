@@ -64,6 +64,8 @@ export class Controls {
     }, { passive: false });
     addEventListener('keydown', (e) => {
       if (!this.enabled || e.target instanceof HTMLElement && (e.target.matches('input,select,textarea') || e.target.isContentEditable)) return;
+      // Preserve the browser's native Space activation on focused HUD buttons.
+      if (e.code === 'Space' && e.target instanceof HTMLElement && e.target.closest('button')) return;
       if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
       this.keys.add(e.code);
       if (engine.camera.mode === 'iso' && !e.repeat && (e.code === 'KeyQ' || e.code === 'KeyE')) this.yawTarget = (this.yawTarget ?? engine.camera.yaw) + (e.code === 'KeyQ' ? 1 : -1) * Math.PI / 4;

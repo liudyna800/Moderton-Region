@@ -74,3 +74,54 @@ test('real raised street mesh reproduces identical bounds and draw runs without 
   console.log({oldMs:median(before),newMs:median(after),rebuilds:150});
  }
 });
+
+test('fragmented static draw ranges preserve exact smallest-gap merges, including equal-gap ordering',()=>{
+ const identity=Float32Array.from([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+ let seed=812;
+ const rnd=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32);
+ const make=(n,pattern)=>Float32Array.from({length:n*6},(_,i)=>{
+   const block=Math.floor(i/6),axis=i%6;
+   const inside=pattern[block];
+   return axis%3===0?(inside?-.2:3)+(axis>=3?.4:0):axis>=3?.2:-.2;
+ });
+ for(const n of [17,33,64,128,257,1024]){
+   for(let trial=0;trial<8;trial++){
+     const spans=make(n,Array.from({length:n},(_,i)=>trial===0?i%2===0:rnd()<.43));
+     for(const span of [16,768]){
+       const count=n*span-3;
+       const fn=span===16?visibleProps:visibleStreets;
+       assert.deepEqual(fn(identity,spans,count),refRuns(identity,spans,span,count));
+     }
+   }
+ }
+ // Deliberately fragmented bounds emulate alternating streets/props entering
+ // and leaving the camera. Both paths now receive identical exact draw runs.
+ const n=4096,spans=make(n,Array.from({length:n},(_,i)=>i%2===0)),count=n*16;
+ const old=()=>{
+   const out=[];let last;
+   for(let i=0;i<spans.length;i+=6){
+     const x0=spans[i],y0=spans[i+1],z0=spans[i+2],x1=spans[i+3],y1=spans[i+4],z1=spans[i+5];
+     if(Number.isFinite(x0)&&Number.isFinite(y0)&&Number.isFinite(z0)&&Number.isFinite(x1)&&Number.isFinite(y1)&&Number.isFinite(z1)&&!visible(identity,x0,y0,z0,x1,y1,z1))continue;
+     const at=i/6*16,n=Math.min(16,count-at);
+     if(last&&last.at+last.count===at)last.count+=n;else out.push(last={at,count:n});
+   }
+   while(out.length>8){
+     let best=0,gap=Infinity;
+     for(let i=0;i+1<out.length;i++){
+       const d=out[i+1].at-out[i].at-out[i].count;
+       if(d<gap){gap=d;best=i;}
+     }
+     const a=out[best],b=out[best+1];a.count=b.at+b.count-a.at;out.splice(best+1,1);
+   }
+   const submitted=out.reduce((n,r)=>n+r.count,0);
+   return out.length>1&&submitted>count*.8?[{at:0,count}]:out;
+ };
+ const next=()=>visibleProps(identity,spans,count);
+ assert.deepEqual(next(),old());
+ for(let i=0;i<12;i++){old();next();}
+ const time=fn=>{const start=performance.now();for(let i=0;i<25;i++)fn();return performance.now()-start;};
+ const before=[],after=[];
+ for(let i=0;i<3;i++){before.push(time(old));after.push(time(next));}
+ const median=v=>v.sort((a,b)=>a-b)[1];
+ console.log({fragmentedSpans:n,runsBeforeMerge:n/2,repeats:25,oldMs:median(before),newMs:median(after)});
+});

@@ -63,13 +63,29 @@ function runs(vp:Mat4,spans:Float32Array,span:number,count:number):DrawRange[] {
     if(last&&last.at+last.count===at)last.count+=n;
     else out.push(last={at,count:n});
   }
-  while(out.length>8){
-    let best=0,gap=Infinity;
+  if(out.length>8){
+    // Merging the smallest gaps repeatedly leaves the seven largest ones.
+    // On equal gaps the original scan merged the earliest first, so preserve
+    // the latest gap first. Keep seven candidates in descending order rather
+    // than repeatedly scanning and splicing a potentially huge run array.
+    const keep:number[]=[],sizes:number[]=[];
     for(let i=0;i+1<out.length;i++){
       const d=out[i+1].at-out[i].at-out[i].count;
-      if(d<gap){gap=d;best=i;}
+      let j=keep.length;
+      while(j>0&&d>=sizes[j-1])j--;
+      if(j>=7)continue;
+      keep.splice(j,0,i);sizes.splice(j,0,d);
+      if(keep.length>7){keep.pop();sizes.pop();}
     }
-    const a=out[best],b=out[best+1];a.count=b.at+b.count-a.at;out.splice(best+1,1);
+    keep.sort((a,b)=>a-b);
+    let start=out[0].at,write=0;
+    for(const i of keep){
+      const end=out[i].at+out[i].count;
+      out[write++]={at:start,count:end-start};
+      start=out[i+1].at;
+    }
+    const end=out[out.length-1].at+out[out.length-1].count;
+    out[write++]={at:start,count:end-start};out.length=write;
   }
   const submitted=out.reduce((n,r)=>n+r.count,0);
   return out.length>1&&submitted>count*.8?[{at:0,count}]:out;

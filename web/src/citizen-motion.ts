@@ -41,9 +41,12 @@ export class CitizenMotion {
       const at=HEADER+k*AGENT_WORDS,id=words[at+4],slot=id&0xfffff,info=words[at+5],rawTarget=(info&255)/256*TAU,anim=info>>>8&15;
       this.grow(slot);
       const same=this.ids[slot]===id&&this.seen[slot]===serial-1;
-      const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:rawTarget;
       const dx=floats[at+2]-floats[at],dz=floats[at+3]-floats[at+1],distance=Math.hypot(dx,dz);
       const civilian=anim===0||anim===1;
+      const moving=civilian&&distance>=.014;
+      // When streaming a new or returning actor there is no previous visible
+      // turn to preserve. Start aligned to actual motion, not its last step.
+      const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:moving?Math.atan2(dx,dz):rawTarget;
       const yaw=wrapAngle(old);
       // A heading field is the *last* simulation step. A 100ms snapshot
       // can contain several short avoidance steps, so face their net travel.

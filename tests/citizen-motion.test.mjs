@@ -93,3 +93,16 @@ test('stride phase accumulates full travelled distance through dropped render fr
    assert.ok(Math.abs(angleDelta(f[3],start+k*dist*Math.PI*2/1.18))<.002);
  }
 });
+test('newly streamed moving pedestrians face net motion immediately, including after visibility gaps',()=>{
+ const m=new CitizenMotion(), east=Math.PI/2, west=3*Math.PI/2;
+ // Last raw direction may be an avoidance step opposite net motion over snapshot.
+ const first=m.update(frame(192,0x100001,.2,east),1).slice();
+ assert.ok(Math.abs(angleDelta(first[0],east))<.001,'fresh actor faces actual travel');
+ assert.ok(Math.abs(angleDelta(first[1],east))<.001);
+ assert.equal(unpackGait(first[2])[1],1,'correctly aligned fresh actor does not shuffle');
+ m.update(new Uint32Array(32),1);
+ const reappeared=m.update(frame(64,0x100001,.2,west),1).slice();
+ assert.ok(Math.abs(angleDelta(reappeared[0],west))<.001,'restreamed actor initializes from actual travel');
+ const stationary=m.update(frame(64,0x200001,0),1).slice();
+ assert.ok(Math.abs(angleDelta(stationary[0],east))<.001,'stationary new actor retains authoritative orientation');
+});

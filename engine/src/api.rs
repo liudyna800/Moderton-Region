@@ -185,6 +185,28 @@ impl World {
                 let country = if i(8) < 0 { crate::combat::NATURE } else { u(8) as u16 };
                 self.launch(kind, country, [f(2), f(3), f(4)], [f(5), f(6), f(7)]) as f64
             }
+            // Launch one player-controlled drone. Ordinary launch (10) is unchanged.
+            26 if a.len() == 7 && self.pilot.is_none() && a.iter().all(|v| v.is_finite()) => {
+                let from = [f(1), f(2), f(3)];
+                let target = [f(4), f(5), f(6)];
+                if self.map.at(from[0], from[2]).is_none() || self.map.at(target[0], target[2]).is_none() {
+                    return 0.0;
+                }
+                let id = self.launch(Shot::Drone, crate::combat::NATURE, from, target);
+                if id != 0 { self.pilot = Some((id, [0.; 3])); }
+                id as f64
+            }
+            27 if a.len() == 5 && self.pilot.is_some_and(|(id, _)| id == u(1)) => {
+                let mut axes = [f(2), f(3), f(4)];
+                let scale = axes.iter().map(|x| x*x).sum::<f32>().sqrt().max(1.);
+                for x in &mut axes { *x /= scale; }
+                self.pilot = Some((u(1), axes));
+                1.0
+            }
+            28 if self.pilot.is_some_and(|(id, _)| id == u(1)) => {
+                self.pilot = None;
+                1.0
+            }
             11 => flag(self.set_war(u(1) as usize, u(2) as usize, n(3) > 0.0)),
             12 => flag(self.possess(u(1))),
             13 => {

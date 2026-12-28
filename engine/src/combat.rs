@@ -483,7 +483,19 @@ impl World {
                 Shot::Bomb => (20.0, 700.0, 0.0),
                 Shot::Interceptor => (0.0, 0.0, 16.0),
             };
+            let manual = self.pilot.filter(|(id, _)| *id == p.id && p.kind == Shot::Drone);
             match p.kind {
+                Shot::Drone if manual.is_some() => {
+                    // Same speed and inertia as autonomous flight. Neutral input brakes.
+                    let (_, axes) = manual.unwrap();
+                    let edge = self.map.size() - 0.1;
+                    for a in 0..3 {
+                        p.vel[a] += (axes[a] * speed * 10. - p.vel[a]) * 0.25;
+                        let next = p.pos[a] + p.vel[a] * 0.1;
+                        p.pos[a] = if a == 1 { next.min(250.) } else { next.clamp(0.1, edge) };
+                        if p.pos[a] != next { p.vel[a] = 0.; }
+                    }
+                }
                 Shot::Drone | Shot::Missile | Shot::Interceptor => {
                     let mut aim = p.target;
                     if p.kind == Shot::Interceptor {
@@ -538,7 +550,7 @@ impl World {
                 let b = &self.buildings[b as usize - 1];
                 b.y + b.floors as f32 * 3.0
             });
-            let near = p.kind != Shot::Shell
+            let near = manual.is_none() && p.kind != Shot::Shell
                 && p.kind != Shot::Bomb
                 && (0..3).map(|a| (p.target[a] - p.pos[a]).powi(2)).sum::<f32>() < (speed * 0.7).powi(2);
             if p.pos[1] <= ground.max(0.0) || roof.is_some_and(|r| p.pos[1] < r) || near || p.life == 0 {
@@ -550,6 +562,9 @@ impl World {
         }
         list.retain(|p| !gone.contains(&p.id));
         // Nothing may be lost if an explosion launches something new.
+        if self.pilot.is_some_and(|(id, _)| !list.iter().any(|p| p.id == id)) {
+            self.pilot = None;
+        }
         list.append(&mut self.projectiles);
         self.projectiles = list;
         for (at, radius, power) in blasts {

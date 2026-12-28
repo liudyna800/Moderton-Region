@@ -20,6 +20,7 @@ const paths: Record<string,string> = {
   sand:'M2 20q5-16 13-6l7 6ZM19 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
   blast:'M12 2l2 6 7-4-4 8 5 5-7-1-3 6-3-6-7 1 5-5-4-8 7 4Z',
   missile:'M6 13Q13 2 22 2q0 9-11 16ZM7 17l-4 4M5 10H2l6-5 4 1m2 13v3l5-6-1-4',
+  pilot:'M9 10h6l4-4m-10 4L5 6m4 8-4 4m10-4 4 4M9 10v4h6v-4M2 5h6m8 0h6M2 19h6m8 0h6',
   drone:'M12 2 2 18l10-4 10 4ZM12 14v7',
   fire:'M10 2Q23 12 18 19a8 8 0 0 1-13-9l3 4q5-4 2-12Z',
   dark:'M12 2v10M7 6a9 9 0 1 0 10 0',

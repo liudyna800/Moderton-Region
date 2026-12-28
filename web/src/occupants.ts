@@ -80,7 +80,7 @@ export class Occupants {
   clear(): void { this.people.clear(); this.taken.clear(); this.slot = -1; this.inside = null; this.count = 0; }
 
   /** The real simulation owns the roster and transition clock; the camera never spawns a substitute crowd. */
-  sync(b: Building | undefined, list: Uint32Array, tick: number): void {
+  sync(b: Building | undefined, list: Uint32Array, tick: number, immediate=true): void {
     const inside = b ? Interior.of(b) : null;
     if (!b || !inside) return this.clear();
     const moved = this.slot !== b.slot, changed = this.inside !== inside;
@@ -127,7 +127,7 @@ export class Occupants {
       if(j.phase && p.route.length)p.path=[p.route[j.phase===1?p.route.length-1:0]];
     }
     if(this.people.size*7>this.words.length){this.words=new Uint32Array(Math.max(this.people.size*7,this.words.length*2));this.floats=new Float32Array(this.words.buffer);}
-    this.update(0,tick,true);
+    if(immediate)this.update(0,tick,true);
   }
 
   private waitingSpot(id:number):Spot {
@@ -181,6 +181,8 @@ export class Occupants {
   update(dt: number, tick: number, showAll = true): void {
     this.count = 0;
     for (const [id, p] of this.people) {
+      // Hidden people are still in the simulation; only their invisible render work is skipped.
+      if(!showAll&&!p.journey.phase){if(p.path.length){p.path=[];[p.x,p.y,p.z]=[p.spot.x,p.spot.y,p.spot.z];}continue;}
       if(p.journey.phase && p.route.length) {
         const sample=sampleRoute(p.route,journeyFraction(p.journey,tick));
         [p.x,p.y,p.z]=sample.point; p.heading=sample.heading+(p.journey.phase===1?0:Math.PI);

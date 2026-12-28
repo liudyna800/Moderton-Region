@@ -478,8 +478,12 @@ fn walkers_never_cross_a_strange_house() {
             let Some(goal) = w.b(p.goal) else { continue };
             let Some(house) = w.map.at(p.x, p.z).and_then(|c| w.map.building[c].checked_sub(1)) else { continue };
             let house = &w.buildings[house as usize];
-            // Drivers cross the parking lot to their own car, others step out of their own door.
-            assert!(house.floors == 0 || p.leg == 0 || (house.x, house.z) == (goal.x, goal.z));
+            // A building tile includes the open 2.5 m apron around its actual facade. A detour may
+            // use it, but must never cross the other building's physical walls.
+            let inset=2.5; let x0=house.x as f32*12.0+inset; let z0=house.z as f32*12.0+inset;
+            let x1=(house.x as f32+house.w as f32)*12.0-inset;let z1=(house.z as f32+house.d as f32)*12.0-inset;
+            let apron=p.x<x0 || p.x>x1 || p.z<z0 || p.z>z1;
+            assert!(apron || house.floors == 0 || p.leg == 0 || (house.x, house.z) == (goal.x, goal.z));
         }
     }
 }

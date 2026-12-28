@@ -33,6 +33,8 @@ pub struct World {
     pub(crate) pedestrian_cells: BTreeMap<usize, Vec<u32>>,
     #[serde(skip)]
     pub(crate) service_cells: BTreeMap<usize, Vec<usize>>,
+    #[serde(skip)]
+    pub(crate) pedestrian_obstacles: crate::traffic::PedestrianObstacles,
     pub cfg: Config,
     pub seed: u32,
     pub tick: u32,
@@ -97,6 +99,7 @@ impl World {
             indoor_journeys: BTreeMap::new(),
             pedestrian_cells: BTreeMap::new(),
             service_cells: BTreeMap::new(),
+            pedestrian_obstacles: Default::default(),
             cfg: Config::default(),
             seed,
             tick: START_TICK,

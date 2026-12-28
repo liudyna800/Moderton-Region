@@ -468,7 +468,7 @@ impl World {
             let leg = self.people[i].leg as usize;
             let on_road = leg < self.people[i].path.len();
             let last = leg > self.people[i].path.len();
-            let (tx, tz) = if on_road {
+            let (mut tx, mut tz) = if on_road {
                 if self.people[i].ride == Ride::Foot { self.footstep(i, leg) } else { self.waypoint(i, leg, look.offset) }
             } else if last {
                 self.b(goal).map_or(door, |b| self.doorstep(b))
@@ -476,6 +476,7 @@ impl World {
                 door
             };
             let (x, z) = (self.people[i].x, self.people[i].z);
+            if self.people[i].ride==Ride::Foot && !last && (tx-x).hypot(tz-z)<8.0 && (!self.traffic.vehicles.is_empty()||!self.service_cells.is_empty()) { (tx,tz)=self.clear_walk_target(i,(tx,tz),!on_road); }
             let (dx, dz) = (tx - x, tz - z);
             let dist = (dx * dx + dz * dz).sqrt();
             if dist > 1e-3 {
@@ -494,7 +495,7 @@ impl World {
                 let (dx, dz) = (dx - dz * sway, dx * sway + dz);
                 let (mut nx, mut nz) = (x + dx / dist * take, z + dz / dist * take);
                 // House walls stay an arm's length away.
-                if on_road && self.map.at(nx, nz).is_some_and(|k| self.map.building[k] != 0) {
+                if on_road && !self.pedestrian_surface(i,(nx,nz),false) {
                     if let Some(cell) = self.map.at(x, z).filter(|&k| self.map.building[k] == 0) {
                         let (cx, cz) = self.map.center(cell);
                         let r = CELL * 0.5 - 0.05;
@@ -523,7 +524,7 @@ impl World {
                         if on_road && dist < 3.0 && c.waited > 40 && leg+1 < c.path.len() { c.leg += 1; c.waited = 0; }
                         return;
                     }
-                    self.people[i].waited = 0;
+                    self.people[i].waited = self.people[i].waited.saturating_sub(1);
                     if moved < take * 0.3 { return; }
                 }
                 let c = &mut self.people[i];
@@ -535,7 +536,7 @@ impl World {
                 return;
             }
             if !last {
-                self.people[i].leg += 1;
+                self.people[i].leg += 1; self.people[i].waited=0;
             } else if self.b(goal).is_some_and(|b| b.floors == 0 && self.def(b).role == Role::Park) {
                 return self.stroll(i, goal);
             } else {

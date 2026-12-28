@@ -1313,18 +1313,28 @@ impl World {
         let body = |x: f32, z: f32, yaw: f32, half: f32| [-1.0, -0.33, 0.33, 1.0].map(|k| (x + yaw.sin() * k * (half - 1.1), z + yaw.cos() * k * (half - 1.1)));
         let gap = |a: [(f32, f32); 4], c: &Car| a.iter().flat_map(|p| [-1.0, -0.33, 0.33, 1.0].map(|k| (c.x + c.sin * k * (c.half - 1.1) - p.0).hypot(c.z + c.cos * k * (c.half - 1.1) - p.1))).fold(f32::MAX, f32::min);
         let (was, now) = (body(old.0, old.1, yaw, half), body(t.x, t.z, t.yaw, half));
-        if squeeze {
-            t.wait = SQUEEZE;
-            if (t.x - old.0).hypot(t.z - old.1) > 0.01 && near.iter().all(|c| gap(now, c) >= 2.0) {
-                t.wait = 0;
-            }
-        } else if near.iter().any(|c| {
+        if self.service_pedestrian_ahead(old,yaw,(t.x,t.z),t.yaw,half) {
+            (t.x,t.z,t.next,t.yaw,t.v)=(old.0,old.1,next,yaw,0.0);t.wait=held.saturating_add(1);return false;
+        }
+        // Frontier construction depends on the legacy low-speed recovery while its roads are still being laid.
+        if self.frontier && squeeze {
+            t.wait=SQUEEZE;
+            if (t.x-old.0).hypot(t.z-old.1)>0.01 && near.iter().all(|c|gap(now,c)>=2.0){t.wait=0;}
+            return t.next as usize>=t.way.len();
+        }
+        // A long jam can cancel a trip, but must not disable the final body check.
+        // Keep the wait counter growing when blocked so dispatch eventually replans it.
+        if near.iter().any(|c| {
             let next = gap(now, c);
             next < 1.9 && next + 0.001 < gap(was, c)
         }) {
             (t.x, t.z, t.next, t.yaw, t.v) = (old.0, old.1, next, yaw, 0.0);
-            t.wait = held + 1;
+            t.wait = held.saturating_add(1);
             return false;
+        }
+        if squeeze {
+            if (t.x-old.0).hypot(t.z-old.1)>0.01 && near.iter().all(|c|gap(now,c)>=2.0){t.wait=0;}
+            else{t.wait=held.saturating_add(1);}
         }
         t.next as usize >= t.way.len()
     }
@@ -1431,19 +1441,15 @@ impl World {
 
     /// Walks a worker; true on arrival.
     fn walk(&mut self, who: Handle, to: (f32, f32)) -> bool {
-        let Some(c) = self.p_mut(who) else { return true };
-        let (dx, dz) = (to.0 - c.x, to.1 - c.z);
-        let d = dx.hypot(dz);
-        if d > 0.05 {
-            c.heading = dx.atan2(dz);
-        }
-        if d <= WALK {
-            (c.x, c.z) = to;
-            return true;
-        }
-        c.x += dx / d * WALK;
-        c.z += dz / d * WALK;
-        false
+        let Some(c)=self.p(who) else{return true};let i=slot(who);let from=(c.x,c.z);
+        // The service fleet is being updated while taken out of World. Private cars still have real clearance.
+        let to=if (to.0-from.0).hypot(to.1-from.1)<6.0 {self.clear_walk_target(i,to,true)}else{to};
+        let(dx,dz)=(to.0-from.0,to.1-from.1);let d=dx.hypot(dz);
+        if d<0.001{return true;}
+        let desired=(from.0+dx/d*WALK.min(d),from.1+dz/d*WALK.min(d));
+        let Some(next)=self.pedestrian_step(i,desired,true)else{return false};
+        let c=&mut self.people[i];c.heading=(next.0-from.0).atan2(next.1-from.1);(c.x,c.z)=next;
+        (next.0-to.0).hypot(next.1-to.1)<0.04
     }
     fn face(&mut self, who: Handle, to: (f32, f32)) {
         if let Some(c) = self.p_mut(who) {
@@ -2259,4 +2265,33 @@ fn smooth(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
 /// A broken pane in a wall that still stands; a torn wall has no window to board up.
 pub fn open_window(glass: u8, scar: u8) -> bool {
     (0..4).any(|s| glass >> (s * 2) & 3 == pane::BROKEN && scar >> (2 + s) & 1 == 0)
+}
+
+#[cfg(test)]
+mod sidewalk_tests {
+    use super::*;
+    #[test]
+    fn pedestrian_walks_around_a_service_van_at_the_kerb() {
+        let mut w=World::new(192,7);w.populate(1,1,600);
+        let b=w.buildings.iter().position(|b|b.alive&&b.w>=2&&b.floors>0&&w.map.road_mask(b.access as usize).count_ones()==2).unwrap();
+        let h=w.bh(b);let site=w.site(w.buildings[b].access,w.buildings[b].door);
+        let van=site.at(KERB,0.0);let yaw=angle(site.d);
+        w.services.fleet.push(Trip{id:99,duty:Repair,phase:Work,base:h,target:h,crew:vec![],road:w.buildings[b].access,aim:w.buildings[b].door,way:vec![],next:0,x:van.0,z:van.1,yaw,bay:0,load:0,timer:0,step:0,rounds:0,v:0.0,wait:0});
+        // Exactly the narrow corridor from the report: a private car alongside a service van.
+        let car=site.at(LANE,0.0);w.traffic.vehicles.push(crate::traffic::Vehicle{owner:crate::traffic::Owner::City(1),x:car.0,z:car.1,heading:yaw,bay:None,trip:None,shown:(0.0,0.0,0)});
+        let h=w.ph(5);assert!(w.possess(h));let i=slot(h);
+        let start=site.at(KERB,-5.5);let end=site.at(KERB,5.5);w.drive(h,start.0,start.1,yaw,false);w.index_pedestrians();
+        let mut arrived=false;
+        for _ in 0..350{
+            let p=(w.people[i].x,w.people[i].z);let d=(end.0-p.0).hypot(end.1-p.1);if d<0.35{arrived=true;break;}
+            let next=(p.0+(end.0-p.0)/d*0.2,p.1+(end.1-p.1)/d*0.2);
+            if let Some(q)=w.pedestrian_step(i,next,false){assert!(w.pedestrian_clear(p,q),"step crosses vehicle");w.people[i].heading=(q.0-p.0).atan2(q.1-p.1);(w.people[i].x,w.people[i].z)=q;}
+        }
+        assert!(arrived,"walker trapped at ({},{}) instead of {:?}",w.people[i].x,w.people[i].z,end);
+        // A destination inside the parked van must be replaced by a safe reachable point.
+        let target=w.clear_walk_target(i,van,false);assert_ne!(target,van);assert!(w.pedestrian_clear(target,target));
+        // Service vehicles, unlike their own boarding crew, yield to pedestrians.
+        let ahead=site.at(KERB,3.3);w.drive(h,ahead.0,ahead.1,yaw,false);w.index_pedestrians();
+        assert!(w.service_pedestrian_ahead(van,yaw,site.at(KERB,0.5),yaw,World::half(Repair)));
+    }
 }

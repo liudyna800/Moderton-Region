@@ -357,10 +357,10 @@ export class ModertonEngine {
   private view(now: number): void {
     if (now - this.lastView < 80) return;
     this.lastView = now;
-    const c = this.camera, person = c.mode === 'person', high = this.renderer.quality === 'high';
-    let near = high ? 130 : 80, far = 900, x = c.eye[0], z = c.eye[2], dx = 0, dz = 0;
+    const c = this.camera, person = c.mode === 'person', high = this.renderer.quality === 'high',low=this.renderer.quality==='low';
+    let near = high ? 130 : low ? 45 : 75, far = high ? 900 : low ? 480 : 700, x = c.eye[0], z = c.eye[2], dx = 0, dz = 0;
     if (c.mode === 'pixel') { x = c.x; z = c.z; far = c.zoom * Math.hypot(c.aspect, 1.2) * 0.55 + 20; near = c.art.density >= 2 ? 400 : 0; }
-    else if (c.mode === 'iso') { x = c.x; z = c.z; near = c.zoom < 260 ? 130 : 0; far = Math.min(1600, c.zoom * 1.5 + 60); }
+    else if (c.mode === 'iso') { x = c.x; z = c.z; near = c.zoom < 260 ? (high?130:low?45:75) : 0; far = Math.min(high?1600:low?850:1150, c.zoom * 1.5 + 60); }
     else { const l = norm([c.dir[0], 0, c.dir[2]]); dx = l[0]; dz = l[2]; if (c.eye[1] - this.renderer.ground(x, z) > 160) near = 0; }
     this.send({ type: 'view', view: { x, z, dx, dz, near, far, follow: person ? this.followId : 0, limit: high ? 60000 : 20000 } });
     if (this.possessed && this.body) this.send({ type: 'command', id: 0, args: [14, this.followId, this.body.x, this.body.z, c.lookYaw, 0] });

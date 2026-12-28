@@ -20,14 +20,16 @@ const PROFILE = {
   medium: { shadows: true, trees: 420, near: 80, scale: 1.2, detail: 420 },
   high: { shadows: true, trees: 700, near: 130, scale: 1.5, detail: 650 },
 };
-const SHADOW = 2048;
+const MOBILE = matchMedia('(pointer:coarse)').matches;
+const SHADOW = MOBILE ? 1024 : 2048;
 
 interface Model { vao: WebGLVertexArrayObject; count: number }
+interface BuildingRange {slot:number; nearAt:number; nearCount:number; farAt:number; farCount:number; x0:number; z0:number; x1:number; z1:number; y0:number; y1:number;}
 interface Chunk {
   x: number; z: number; lo: number; hi: number;
   vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
   street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number } | null;
-  dirty: boolean; slots: Set<number>; propsDirty: boolean;
+  dirty: boolean; slots: Set<number>; ranges: BuildingRange[]; propsDirty: boolean;
   props: { model: Model; count: number; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
 }
 export interface Hud { fps: number; draws: number; triangles: number; scale: number }
@@ -63,7 +65,7 @@ export class Renderer {
     const groups=new Map<number,number[]>();
     for(let k=0;k<list.length;k+=OCCUPANT_WORDS){const at=list[k+3]-1;let g=groups.get(at);if(!g)groups.set(at,g=[]);for(let j=0;j<OCCUPANT_WORDS;j++)g.push(list[k+j]);}
     for(const k of this.occupantGroups.keys())if(!groups.has(k))this.occupantGroups.delete(k);
-    for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick);}
+    for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick,false);}
   }
   updateOccupants(dt:number,tick:number):void {for(const [slot,g] of this.occupantGroups)g.update(dt,tick,slot===this.focusSlot||this.open.includes(slot));}
   private occupantVbo: WebGLBuffer | null = null;
@@ -218,7 +220,7 @@ export class Renderer {
     this.flagTex = texture(gl, gl.R8UI, 1024, 64, gl.NEAREST);
     this.chunks = [];
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
-      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), propsDirty: true, props: [], street: null });
+      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), ranges: [], propsDirty: true, props: [], street: null });
     }
   }
 
@@ -258,8 +260,9 @@ export class Renderer {
     this.hour = this.floats[2];
     if (f.chunks) this.applyChunks(f.chunks);
     if (f.buildings) this.applyBuildings(f.buildings);
+    const flagsChanged=f.flags.length!==this.flags.length || f.flags.some((v,k)=>v!==this.flags[k]);
     this.flags = f.flags;
-    if (f.flags.length) {
+    if (f.flags.length && flagsChanged) {
       gl.bindTexture(gl.TEXTURE_2D, this.flagTex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       const rows = Math.ceil(f.flags.length / 1024);
@@ -461,7 +464,7 @@ export class Renderer {
     this.smokeAt = this.clock + 0.25;
     for (const [slot, list] of this.smokers) {
       if (!((this.flags[slot] ?? 0) & 1)) continue;
-      for (const [x, y, z, s] of list) this.particles.emit(s > 0 ? P.Smoke : P.Steam, this.clock, x + Math.random() - 0.5, y, z + Math.random() - 0.5, Math.random(), 4.5, Math.random() - 0.5, 7, Math.abs(s) * 1.5);
+      for (const [x, y, z, s] of list) if(Math.hypot(x-eye[0],z-eye[2])<(this.quality==='low'?180:450)) this.particles.emit(s > 0 ? P.Smoke : P.Steam, this.clock, x + Math.random() - 0.5, y, z + Math.random() - 0.5, Math.random(), 4.5, Math.random() - 0.5, 7, Math.abs(s) * 1.5);
     }
     for (const [x, y, z, a, , c] of this.fleet.spray) {
       const l = Math.hypot(x - a, z - c) || 1;
@@ -500,7 +503,11 @@ export class Renderer {
     const gl = this.gl, near: [number, Building][] = [];
     if (cam.mode === 'person' || cam.mode === 'free') {
       const [x, y, z] = cam.eye;
-      for (const b of this.buildings.values()) {
+      const span=CHUNK*CELL,margin=6*CELL+14;
+      const x0=Math.max(0,Math.floor((x-margin)/span)),x1=Math.min(this.per-1,Math.floor((x+14)/span));
+      const z0=Math.max(0,Math.floor((z-margin)/span)),z1=Math.min(this.per-1,Math.floor((z+14)/span));
+      for(let cz=z0;cz<=z1;cz++)for(let cx=x0;cx<=x1;cx++)for(const slot of this.chunks[cz*this.per+cx].slots){
+        const b=this.buildings.get(slot);if(!b)continue;
         const d = Math.hypot(Math.max(b.x * CELL - x, 0, x - (b.x + b.w) * CELL), Math.max(b.z * CELL - z, 0, z - (b.z + b.d) * CELL));
         if (d < 13 && y < b.y + b.floors * 3 + 4 && Interior.of(b)) near.push([d, b]);
       }
@@ -672,13 +679,16 @@ export class Renderer {
     }
   }
 
+  private detailAt=0;
   private rebuild(cam: Camera): void {
     const gl = this.gl, start = performance.now();
     this.eye = cam.eye;
+    if(this.clock>=this.detailAt){this.detailAt=this.clock+0.2;
     for (const b of this.buildings.values()) if (b.hurt) {
       // Things go only where they are a pixel or two high, so nothing is seen to vanish.
       const d = this.away(b), now = b.detail ?? -1, level = [110, 280, 520].filter((v, k) => d > v * (now <= k ? 1.12 : 1)).length;
       if (now !== level) { b.detail = level; b.roomsDue = true; this.waiting.add(b); }
+    }
     }
     this.order();
     const order = this.chunks.filter((c) => c.dirty);
@@ -688,11 +698,12 @@ export class Renderer {
     for (const c of order) {
       const m = this.writer;
       m.reset();
-      const list = [...c.slots].map((s) => this.buildings.get(s)!.mesh).filter((v) => v !== undefined);
-      for (const v of list) m.append(v.near);
-      c.count = m.count;
-      for (const v of list) m.append(v.far);
-      c.farAt = c.count; c.farCount = m.count - c.count;
+      const list=[...c.slots].map(slot=>this.buildings.get(slot)).filter((b):b is Building=>!!b?.mesh);
+      c.ranges=[];
+      for(const b of list){const at=m.count;m.append(b.mesh!.near);c.ranges.push({slot:b.slot,nearAt:at,nearCount:m.count-at,farAt:0,farCount:0,x0:b.x*CELL-4,z0:b.z*CELL-4,x1:(b.x+b.w)*CELL+4,z1:(b.z+b.d)*CELL+4,y0:b.y-3,y1:b.y+b.floors*3+30});}
+      c.count=m.count;c.farAt=c.count;
+      for(let k=0;k<list.length;k++){const r=c.ranges[k];r.farAt=m.count;m.append(list[k].mesh!.far);r.farCount=m.count-r.farAt;}
+      c.farCount=m.count-c.count;
       if (!c.vao) {
         c.vbo = gl.createBuffer()!; c.vao = this.buildingVao(c.vbo);
       }
@@ -909,7 +920,7 @@ export class Renderer {
   }
 
   private shadowVP: Mat4 | null = null;
-  private shadowTurn = false;
+  private shadowTurn = 0;
   private render3d(cam: Camera, hide: number, target: WebGLFramebuffer | null, width: number, height: number): void {
     const gl = this.gl, profile = PROFILE[this.quality], sun = this.sun();
     this.bind(7, this.territory); this.bind(1, this.cellTex); this.bind(2, this.heightTex); this.bind(3, this.flagTex);
@@ -924,7 +935,7 @@ export class Renderer {
     const lx = light[0] * fx + light[4] * fy + light[8] * fz, ly = light[1] * fx + light[5] * fy + light[9] * fz;
     light[12] = -Math.round(lx / texel) * texel; light[13] = -Math.round(ly / texel) * texel; light[14] = -(light[2] * fx + light[6] * fy + light[10] * fz);
     // Shadows are drawn every other frame and looked up with the matrix they were drawn with.
-    const cast = profile.shadows && (!this.shadowVP || (this.shadowTurn = !this.shadowTurn));
+    const cast = profile.shadows && (!this.shadowVP || (++this.shadowTurn % (MOBILE?4:2)===0));
     if (cast || !this.shadowVP) this.shadowVP = mul(ortho(span, span, -600, 600), light);
     const shadowVP = this.shadowVP;
     if (!profile.shadows) this.shadowVP = null;
@@ -940,14 +951,24 @@ export class Renderer {
         if (!c.vao || !c.count) continue;
         gl.bindVertexArray(c.vao);
         const far = dist > (p === this.programs.buildingShadow ? 260 : profile.detail);
-        // Furniture inside a broken building casts no shadow of its own.
-        const count = far ? c.farCount : c.count;
-        gl.drawArrays(gl.TRIANGLES, far ? c.farAt : 0, count);
-        this.hud.draws++; this.hud.triangles += count / 3;
+        const closeView=!pixel && p!==this.programs.buildingShadow && (cam.mode==='person'||cam.mode==='free'||cam.zoom<250) && !far && c.ranges.length>0;
+        const draw=(at:number,count:number):void=>{if(!count)return;gl.drawArrays(gl.TRIANGLES,at,count);this.hud.draws++;this.hud.triangles+=count/3;};
+        if(closeView){
+          // Coarse chunk bounds cover hundreds of houses. Cull individual ranges and merge adjacent draw calls.
+          const runs:{at:number,count:number}[]=[];
+          for(const r of c.ranges){if(!visible(vp,r.x0,r.y0,r.z0,r.x1,r.y1,r.z1))continue;
+            const d=Math.hypot(Math.max(r.x0-cam.eye[0],0,cam.eye[0]-r.x1),Math.max(r.z0-cam.eye[2],0,cam.eye[2]-r.z1),Math.max(0,cam.eye[1]-r.y1)*0.8);
+            const lod=d>(this.quality==='low'?105:this.quality==='medium'?165:profile.detail);
+            runs.push({at:lod?r.farAt:r.nearAt,count:lod?r.farCount:r.nearCount});
+          }
+          runs.sort((a,b)=>a.at-b.at);let at=-1,count=0;
+          for(const r of runs){if(at+count===r.at){count+=r.count;}else{draw(at,count);at=r.at;count=r.count;}}draw(at,count);
+        }else draw(far?c.farAt:0,far?c.farCount:c.count);
         if (far || p === this.programs.buildingShadow) continue;
         for (const slot of c.slots) {
-          const w = this.buildings.get(slot)?.wreck;
-          if (!w?.count) continue;
+          const b=this.buildings.get(slot),w=b?.wreck;
+          if (!w?.count||!b) continue;
+          if(closeView&&!visible(vp,b.x*CELL-4,b.y-4,b.z*CELL-4,(b.x+b.w)*CELL+4,b.y+b.floors*3+10,(b.z+b.d)*CELL+4))continue;
           gl.bindVertexArray(w.vao);
           gl.drawArrays(gl.TRIANGLES, 0, w.count);
           this.hud.draws++; this.hud.triangles += w.count / 3;
@@ -1053,7 +1074,7 @@ export class Renderer {
     gl.depthMask(false);
     this.programs.particle.use().m('u_vp', cam.vp).f('u_right', ...cam.right).f('u_up', ...cam.up).f('u_clock', this.clock).f('u_ambient', ...ambient);
     gl.bindVertexArray(this.particles.vao);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particles.capacity);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particles.count);
     gl.depthMask(true);
     this.hud.draws++;
   }

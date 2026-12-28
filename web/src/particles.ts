@@ -13,6 +13,8 @@ export class Particles {
   private from = 0;
   private fresh = 0;
   private until = 0;
+  /** Only slots that have ever been emitted since the last quiet period. */
+  count=0;
   constructor(private readonly gl: GL) {
     this.buffer = gl.createBuffer()!;
     this.vao = gl.createVertexArray()!;
@@ -28,6 +30,8 @@ export class Particles {
     gl.bindVertexArray(null);
   }
   emit(kind: P, now: number, x: number, y: number, z: number, vx: number, vy: number, vz: number, life: number, size: number, floor = 0): void {
+    if(now>=this.until && this.count){this.head=this.from=this.fresh=this.count=0;}
+    this.count=Math.min(CAPACITY,this.count+1);
     this.data.set([x, y, z, now, vx, vy, vz, life, size, kind, floor, Math.random()], this.head * FLOATS);
     this.head = (this.head + 1) % CAPACITY;
     this.fresh = Math.min(CAPACITY, this.fresh + 1);

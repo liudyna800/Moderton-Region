@@ -5,9 +5,9 @@ const base=new URL('../web/src/',import.meta.url);
 const b=await rolldown({input:'virtual:motion',plugins:[{name:'motion-test',resolveId(id){if(id==='virtual:motion')return id;},load(id){if(id==='virtual:motion')return ['citizen-motion','gestures','models','occupants','shaders'].map(f=>'export * from '+JSON.stringify(new URL(f+'.ts',base).pathname)).join(';');}}]});
 const {output}=await b.generate({format:'esm'});
 const {angleDelta,turnToward,unpackGait,CitizenMotion,gestureSample,Gesture,person,Occupants,AGENT_VS}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
-function frame(yaw,id=0x100001,dist=.2){
+function frame(yaw,id=0x100001,dist=.2,bearing=yaw/256*Math.PI*2){
  const a=new Uint32Array(38),f=new Float32Array(a.buffer);
- a[4]=1;f[32]=20;f[33]=20;f[34]=20+dist;f[35]=20;a[36]=id;a[37]=yaw|(1<<8)|(123<<12)|(55<<24);return a;
+ a[4]=1;f[32]=20;f[33]=20;f[34]=20+dist*Math.sin(bearing);f[35]=20+dist*Math.cos(bearing);a[36]=id;a[37]=yaw|(1<<8)|(123<<12)|(55<<24);return a;
 }
 test('body turns smoothly over the shortest arc; no snap at north or on a reversal',()=>{
  assert.ok(Math.abs(angleDelta(6.25,.03))<.07);
@@ -20,7 +20,7 @@ test('body turns smoothly over the shortest arc; no snap at north or on a revers
  const c=m.update(frame(128),.5).slice();
  assert.ok(Math.abs(c[1]-c[0])<=.651);
  assert.ok(Math.abs(angleDelta(b[0]+(b[1]-b[0])*.5,c[0]))<.001);
- let d=c;for(let i=0;i<8;i++)d=m.update(frame(128),1).slice();
+ let d=c;for(let i=0;i<14;i++)d=m.update(frame(128),1).slice();
  assert.ok(Math.abs(angleDelta(d[1],Math.PI))<.001,'eventually reaches new heading');
  const born=m.update(frame(64,0x200001),1).slice();
  assert.ok(Math.abs(born[0]-Math.PI/2)<.001,'reused slot does not inherit another citizen’s turn');
@@ -63,4 +63,33 @@ test('standing pedestrians retain their previous heading through zero-step route
   for(let k=0;k<12;k++){const f=m.update(frame(k*19,0x100001,0),1).slice();assert.ok(Math.abs(angleDelta(f[1],a[1]))<.001);}
   const moved=m.update(frame(128,0x100001,.2),1).slice();
   assert.ok(Math.abs(angleDelta(moved[1],a[1]))>.1);
+});
+
+test('faces actual net travel rather than the last simulation-step heading',()=>{
+ const m=new CitizenMotion();
+ let f=m.update(frame(0,0x100001,.12,0),1).slice();
+ for(let k=0;k<16;k++) {
+   f=m.update(frame(k%2?64:192,0x100001,.12,0),1).slice();
+   assert.ok(Math.abs(angleDelta(f[1],0))<.02,'straight travel must not wiggle');
+ }
+ for(let k=0;k<16;k++)f=m.update(frame(0,0x100001,.12,Math.PI/2),1).slice();
+ assert.ok(Math.abs(angleDelta(f[1],Math.PI/2))<.01,'genuine turn follows actual travel');
+});
+test('tiny avoidance offsets do not cause shuffling or repeated 180 degree turns',()=>{
+ const m=new CitizenMotion();
+ m.update(frame(0,0x100001,.1),1);
+ for(let k=0;k<12;k++){
+  const f=m.update(frame(k%2?128:64,0x100001,.006),1).slice();
+  assert.ok(Math.abs(angleDelta(f[1],0))<.01);
+  if(k>3)assert.ok(unpackGait(f[2])[1]<.01);
+ }
+});
+test('stride phase accumulates full travelled distance through dropped render frames',()=>{
+ const m=new CitizenMotion();
+ let f=m.update(frame(0,0x100001,.15),1).slice();
+ const start=f[3],dist=.15;
+ for(let k=1;k<=9;k++){
+   f=m.update(frame(0,0x100001,dist),.23).slice();
+   assert.ok(Math.abs(angleDelta(f[3],start+k*dist*Math.PI*2/1.18))<.002);
+ }
 });

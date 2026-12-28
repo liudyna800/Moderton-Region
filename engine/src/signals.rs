@@ -81,26 +81,39 @@ impl World {
         self.map.at(p.0,p.1).is_some_and(|cell|carriageway(&self.map,cell,p))
     }
 
-    /// The midpoint of a zebra is a plane to cross, not an exact
-    /// appointment location. A person who sidesteps a neighbour can continue
-    /// forwards instead of walking backwards to touch that point.
+    /// A zebra midpoint or paved corner is a passage plane, not an exact
+    /// appointment. Allow a pedestrian who skirted another person to
+    /// continue from the outgoing sidewalk without returning to the corner.
     pub(crate) fn crossing_anchor_passed(&self,i:usize,leg:usize,target:(f32,f32))->bool{
         let p=&self.people[i];
         if leg==0||leg+1>=p.path.len(){return false;}
         let cell=p.path[leg] as usize;
-        if !signalized(&self.map,cell)||self.map.at(target.0,target.1)!=Some(cell)
-            ||!carriageway(&self.map,cell,target){return false;}
+        if !signalized(&self.map,cell)||self.map.at(target.0,target.1)!=Some(cell){return false;}
         let here=self.map.xz(cell);
         let prev=self.map.xz(p.path[leg-1] as usize);
         let next=self.map.xz(p.path[leg+1] as usize);
         let incoming=((here.0-prev.0).signum(),(here.1-prev.1).signum());
         let outgoing=((next.0-here.0).signum(),(next.1-here.1).signum());
-        if incoming!=outgoing||incoming.0.abs()+incoming.1.abs()!=1{return false;}
+        if incoming.0.abs()+incoming.1.abs()!=1||outgoing.0.abs()+outgoing.1.abs()!=1{return false;}
         let (dx,dz)=(p.x-target.0,p.z-target.1);
-        let (u,v)=(incoming.0 as f32,incoming.1 as f32);
+        let (u,v)=(outgoing.0 as f32,outgoing.1 as f32);
         let forward=dx*u+dz*v;
         let shoulder=dx*v-dz*u;
-        (-0.04..=6.0).contains(&forward)&&shoulder.abs()<=1.45
+        if incoming==outgoing {
+            return carriageway(&self.map,cell,target)&&(-0.04..=6.0).contains(&forward)&&shoulder.abs()<=1.45;
+        }
+        // A right/left turn follows two zebra or kerb segments meeting on
+        // a paved corner. Only release its anchor after reaching that same
+        // corner and the outgoing sidewalk; never skip across the roadway.
+        if incoming==(-outgoing.0,-outgoing.1)||carriageway(&self.map,cell,target)
+            ||self.pedestrian_roadway((p.x,p.z)){return false;}
+        let (cx,cz)=self.map.center(cell);
+        let target_side=(target.0-cx)*v-(target.1-cz)*u;
+        let current_side=(p.x-cx)*v-(p.z-cz)*u;
+        current_side*target_side>0.0
+            && current_side.abs()>=3.6
+            && (-0.04..=3.0).contains(&forward)
+            && shoulder.abs()<=1.5
     }
 
     /// A conversation must not hold up a crosswalk or its waiting area.

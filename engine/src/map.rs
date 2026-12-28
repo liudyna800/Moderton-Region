@@ -196,7 +196,7 @@ impl Map {
         }
     }
 
-    /// Way on foot where no street leads: around buildings, through water only when there is no other choice.
+    /// Way on foot where no street leads: around buildings, avoiding water without a bridge.
     pub fn detour(&self, from: usize, to: usize, street: u32, lawn: u32) -> Option<Vec<u32>> {
         let (tx, tz) = self.xz(to);
         let guess = |i: usize| {
@@ -231,10 +231,11 @@ impl Map {
             }
             for next in (0..4).filter_map(|d| self.step(i, d)) {
                 let Some(k) = slot(next) else { continue };
-                if self.building[next] != 0 && next != to {
+                if (self.building[next] != 0 && next != to)
+                    || (self.is_water(next) && !self.road[next]) {
                     continue;
                 }
-                let total = cost + if self.road[next] { street } else if self.is_water(next) { 12 * lawn } else if self.kind[next] == terrain::RUBBLE { 6 * lawn } else { lawn };
+                let total = cost + if self.road[next] { street } else if self.kind[next] == terrain::RUBBLE { 6 * lawn } else { lawn };
                 if total < best[k].0 {
                     best[k] = (total, i as u32);
                     open.push(std::cmp::Reverse((total + guess(next), total, next)));

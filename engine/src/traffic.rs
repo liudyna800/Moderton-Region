@@ -1113,12 +1113,17 @@ impl World {
     /// already on the crossing is trying to reach the kerb beside us.
     fn yield_to_crossing(&self,i:usize,from:Point,len:f32,allow_lot:bool,near:&[LocalPerson])->Option<Point>{
         let crossing=near.iter().filter(|n|{
-            if !n.mobile||gap2(n.p,from)>1.4*1.4||!self.pedestrian_roadway(n.p){return false;}
+            if !n.mobile||gap2(n.p,from)>1.8*1.8||!self.pedestrian_roadway(n.p){return false;}
             let (s,c)=n.heading.sin_cos();
-            (from.0-n.p.0)*s+(from.1-n.p.1)*c>0.1
+            let (dx,dz)=(from.0-n.p.0,from.1-n.p.1);
+            // Only yield to someone actually approaching our exit, not a
+            // distant crosswalk user moving perpendicular to us.
+            dx*s+dz*c>0.1&&(dx*c-dz*s).abs()<0.83
         }).min_by(|a,b|gap2(a.p,from).total_cmp(&gap2(b.p,from)))?;
         let (dx,dz)=(from.0-crossing.p.0,from.1-crossing.p.1);
         let d=dx.hypot(dz).max(0.01);
+        let (hs,hc)=crossing.heading.sin_cos();
+        let old_side=(dx*hc-dz*hs).abs();
         let mut best=None::<(f32,Point)>;
         for factor in [1.0f32,0.5] {
             let step=len.min(0.19)*factor;
@@ -1128,7 +1133,10 @@ impl World {
                 if gap2(p,crossing.p)<=gap2(from,crossing.p)+0.015
                     || self.pedestrian_roadway(p)||!self.pedestrian_surface(i,p,allow_lot)||!self.pedestrian_clear(from,p)
                     ||!clear_people(from,p,near)||!self.pedestrian_signal_open(from,p){continue;}
-                let score=(dx*s+dz*q)/d+room_at(p,near)/(FOLLOW_GAP*FOLLOW_GAP);
+                // Step sideways out of the exit corridor rather than
+                // retreating backwards down the pavement in a chain.
+                let side=((p.0-crossing.p.0)*hc-(p.1-crossing.p.1)*hs).abs();
+                let score=(dx*s+dz*q)/d+1.8*(side-old_side)/step+room_at(p,near)/(FOLLOW_GAP*FOLLOW_GAP);
                 if best.is_none_or(|v|score>v.0){best=Some((score,p));}
             }
             if let Some((_,p))=best{return Some(p);}
@@ -1144,7 +1152,7 @@ impl World {
         let c=&self.people[i];let from=(c.x,c.z);
         let (dx,dz)=(desired.0-from.0,desired.1-from.1);let len=dx.hypot(dz);
         if len<0.0001{return Some(from);}
-        let near=self.nearby_people(i,from,len+1.85);
+        let near=self.nearby_people(i,from,len+2.05);
         let starting_room=room_at(from,&near);
         let overlapping=starting_room<PERSON_GAP*PERSON_GAP-0.000001;
         if overlapping{
@@ -1162,7 +1170,7 @@ impl World {
         let meeting=near.iter().any(|n|{
             let (nx,nz)=(n.p.0-from.0,n.p.1-from.1);
             let forward=nx*ux+nz*uz;
-            if !(0.05..1.5).contains(&forward)||(nx*uz-nz*ux).abs()>0.62{return false;}
+            if !(0.05..1.85).contains(&forward)||(nx*uz-nz*ux).abs()>0.67{return false;}
             let (s,q)=n.heading.sin_cos();
             !n.mobile||n.mobile&&(s*ux+q*uz)<0.45
         });
@@ -1172,21 +1180,60 @@ impl World {
             let ahead=(p.0+ux*0.62,p.1+uz*0.62);
             clear_people(p,ahead,&near)&&self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead)
         };
-        if direct_terrain&&direct_person&&!soft_block&&!meeting&&(c.waited<24||len<0.06||forward_clear(desired)){return Some(desired);}
+        // Match the pace of a person immediately ahead rather than
+        // attempting to overtake at every small change in their position.
+        // A stationary or opposing blocker is not a leader: the full
+        // steering search below remains available for those encounters.
+        if !meeting&&direct_terrain&&!overlapping&&c.waited<12{
+            let mut lead=f32::INFINITY;
+            for n in &near{
+                if !n.mobile{continue;}
+                let (nx,nz)=(n.p.0-from.0,n.p.1-from.1);
+                let forward=nx*ux+nz*uz;
+                if !(0.05..1.45).contains(&forward)||(nx*uz-nz*ux).abs()>0.43{continue;}
+                let(s,q)=n.heading.sin_cos();
+                if s*ux+q*uz>0.82{lead=lead.min(forward);}
+            }
+            if lead.is_finite(){
+                let step=(lead-0.68).clamp(0.0,len);
+                if step<len-0.015{
+                    let p=(from.0+ux*step,from.1+uz*step);
+                    if step>0.055&&clear_people(from,p,&near)&&terrain_clear(p){return Some(p);}
+                    // Only a brief yielding pause; once the front stops
+                    // making progress, normal passing/recovery can act.
+                    if step<=0.055&&c.waited<5{return Some(from);}
+                }
+            }
+        }
+        let (hs,hc)=c.heading.sin_cos();
+        if direct_terrain&&direct_person&&!soft_block&&!meeting&&(c.waited<24||len<0.06||forward_clear(desired)){
+            // After a sidestep, merge gently back into the intended walking
+            // direction instead of snapping instantly toward the waypoint.
+            // Keep terminal steps and unoccupied pavement exact.
+            let alignment=hs*ux+hc*uz;
+            if len>0.10&&!near.is_empty()&&alignment>0.35&&alignment<0.96{
+                let sx=ux*0.67+hs*0.33;let sz=uz*0.67+hc*0.33;
+                let scale=len/sx.hypot(sz);
+                let p=(from.0+sx*scale,from.1+sz*scale);
+                if clear_people(from,p,&near)&&terrain_clear(p)
+                    && (self.pedestrian_roadway(from)||!self.pedestrian_roadway(desired)&&!self.pedestrian_roadway(p))
+                    && room_at(p,&near)>=direct_room.min(FOLLOW_GAP*FOLLOW_GAP)-0.025{return Some(p);}
+            }
+            return Some(desired);
+        }
         let crowd_block=!direct_person||soft_block||meeting;
         let yield_back=near.iter().any(|n|n.id<i&&gap2(n.p,from)<1.4*1.4)
             ||near.iter().any(|n|!n.mobile&&gap2(n.p,from)<1.2*1.2);
         let sidewalk=!self.pedestrian_roadway(from)&&!self.pedestrian_roadway(desired);
         let side=if crowd_block||c.seed&1==0{1.0}else{-1.0};
-        let (hs,hc)=c.heading.sin_cos();
         let mut best=None::<(f32,Point)>;
         if direct_terrain&&direct_person{
-            let score=1.45+(dx*hs+dz*hc)/len*0.70+1.15*direct_room/(FOLLOW_GAP*FOLLOW_GAP)
+            let score=1.45+(dx*hs+dz*hc)/len*0.88+1.15*direct_room/(FOLLOW_GAP*FOLLOW_GAP)
                 +if forward_clear(desired){1.05}else{0.0}-if soft_block||meeting{0.85}else{0.0};
             best=Some((score,desired));
         }
-        static ANGLES:std::sync::OnceLock<[[Point;2];9]>=std::sync::OnceLock::new();
-        let angles=ANGLES.get_or_init(||[0.40f32,0.68,0.94,1.22,1.57,1.96,2.35,2.72,3.14].map(|angle|[(angle*1.0).sin_cos(),(angle*-1.0).sin_cos()]));
+        static ANGLES:std::sync::OnceLock<[[Point;2];10]>=std::sync::OnceLock::new();
+        let angles=ANGLES.get_or_init(||[0.20f32,0.40,0.68,0.94,1.22,1.57,1.96,2.35,2.72,3.14].map(|angle|[(angle*1.0).sin_cos(),(angle*-1.0).sin_cos()]));
         for factor in [1.0f32,0.55,0.28]{
             for pair in angles{for sign in [side,-side]{
                 let (s,q)=pair[(sign<0.0) as usize];
@@ -1203,7 +1250,7 @@ impl World {
                 let room=room_at(p,&near)/(FOLLOW_GAP*FOLLOW_GAP);
                 // Looking ahead along the *intended* route avoids oscillating
                 // from one sideways trial heading to another.
-                let score=q*1.45+(px*hs+pz*hc)/(len*factor)*0.70+1.15*room
+                let score=q*1.45+(px*hs+pz*hc)/(len*factor)*0.88+1.15*room
                     +if forward_clear(p){1.05}else{0.0}+if clear_ahead{0.35}else{0.0}
                     +if crowd_block&&sign>0.0{if meeting{0.55}else{0.24}}else{0.0}
                     +if c.waited>=36&&yield_back&&q<0.0{0.40*room}else{0.0}
@@ -2524,5 +2571,54 @@ mod arrival_parking50_tests {
         let near=w.place(PARKING,43,18,1,1.0).unwrap();
         let (chosen,_)=w.choose_drive_bay(start,goal,None).unwrap();
         assert_eq!(chosen.lot,near,"near reachable entrance should beat disconnected bay");
+    }
+}
+
+#[cfg(test)]
+mod walk51_tests {
+    use super::*;
+
+    #[test]
+    fn slower_walker_can_be_followed_without_a_sideways_dance() {
+        let mut w=World::new(128,31);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        let lead=w.spawn(1,25.0,true,1).unwrap();
+        let follower=w.spawn(1,25.0,true,2).unwrap();
+        for(i,x) in [(lead,100.8),(follower,100.0)]{
+            w.people[i].x=x;w.people[i].z=100.0;
+            w.people[i].heading=std::f32::consts::FRAC_PI_2;
+        }
+        let mut max_side=0.0f32;
+        let mut turns=0;
+        let mut min_gap=f32::MAX;
+        for tick in 0..72{
+            // Alternate walking speeds, including a short ordinary pause.
+            w.index_pedestrians();
+            if !(24..28).contains(&tick){w.people[lead].x+=if tick%9<4{0.10}else{0.14};}
+            let c=&w.people[follower];let p=(c.x,c.z);
+            let target=(p.0+0.24,100.0);
+            let d=distance(p,target);let length=0.24f32.min(d)/d;
+            let desired=(p.0+(target.0-p.0)*length,p.1+(target.1-p.1)*length);
+            let q=w.pedestrian_step(follower,desired,false).unwrap_or(p);
+            let c=&mut w.people[follower];
+            if q!=p{
+                let heading=(q.0-p.0).atan2(q.1-p.1);
+                let delta=(heading-c.heading+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
+                if delta.abs()>0.45{turns+=1;}
+                c.heading=heading;(c.x,c.z)=q;
+                c.waited=if q.0-p.0>0.04{c.waited.saturating_sub(1)}else{c.waited.saturating_add(1)};
+            }else{c.waited=c.waited.saturating_add(1);}
+            max_side=max_side.max((q.1-100.0).abs());
+            min_gap=min_gap.min(distance(q,(w.people[lead].x,w.people[lead].z)));
+            w.tick+=1;
+        }
+        let progress=w.people[follower].x-100.0;
+        eprintln!("FOLLOW progress={progress:.3} gap={min_gap:.3} lateral={max_side:.3} abrupt_turns={turns}");
+        assert!(progress>6.5,"following cannot stop the pedestrian");
+        assert!(min_gap>=0.499,"body overlap {min_gap}");
+        assert!(max_side<0.20&&turns<=2,"unnecessary dance behind another walker");
     }
 }

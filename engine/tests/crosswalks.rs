@@ -197,3 +197,41 @@ fn crossing_approach_pavement_is_a_passage_not_a_chat_location(){
     w.people[a].x=cx-11.0;w.people[b].x=cx-12.0;
     assert!(w.greet(w.ph(a),w.ph(b),100),"ordinary pavement still permits chats");
 }
+
+#[test]
+fn sidestepped_corner_walkers_keep_their_outgoing_direction_at_red(){
+    // Left and right turns both use a paved corner as the point where
+    // their zebra/sidewalk segments meet. Missing its exact coordinate
+    // after a sidestep must not send a resident back through the crowd.
+    for turn in [-1,1] {
+        let(mut w,k,home,job)=city();let(cx,cz)=w.map.center(k);
+        let i=walker(&mut w,home,job);w.leave(i);
+        let lane=4.11+(moderton_engine::rng::hash(1)&255) as f32/255.0*1.44;
+        let x=cx-turn as f32*lane;
+        let z=cz+lane;
+        let p=&mut w.people[i];p.state=State::Moving;p.ride=Ride::Foot;p.goal=job;p.act=Act::Work;
+        p.path=vec![w.map.idx(29,20).unwrap() as u32,k as u32,w.map.idx(30,20+turn).unwrap() as u32];
+        p.leg=1;p.x=x-turn as f32*0.8;p.z=z+turn as f32*0.24;
+        p.heading=if turn==1 {0.0}else{std::f32::consts::PI};
+        let old_z=p.z;
+        if !w.movers.contains(&(i as u32)){w.movers.push(i as u32);}
+        phase(&mut w,k,345);
+        step(&mut w);
+        assert!(w.people[i].leg>=2,"turn={turn}: walker returned to a corner already passed");
+        assert!((w.people[i].z-old_z)*turn as f32>0.0,"turn={turn}: walker reversed");
+    }
+}
+
+#[test]
+fn a_walker_in_the_road_cannot_skip_a_turn_anchor(){
+    let(mut w,k,home,job)=city();let(cx,cz)=w.map.center(k);
+    let i=walker(&mut w,home,job);w.leave(i);
+    let lane=4.11+(moderton_engine::rng::hash(1)&255) as f32/255.0*1.44;
+    let p=&mut w.people[i];p.state=State::Moving;p.ride=Ride::Foot;p.goal=job;p.act=Act::Work;
+    p.path=vec![w.map.idx(29,20).unwrap() as u32,k as u32,w.map.idx(30,19).unwrap() as u32];
+    p.leg=1;p.x=cx+lane;p.z=cz+3.0;p.heading=0.;
+    if !w.movers.contains(&(i as u32)){w.movers.push(i as u32);}
+    phase(&mut w,k,345);
+    step(&mut w);
+    assert_eq!(w.people[i].leg,1,"roadway walker skipped the paved corner");
+}

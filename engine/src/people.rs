@@ -815,7 +815,7 @@ impl World {
             // walkers to clear a node from parallel lanes instead of forcing
             // them to occupy the exact same point. A zebra must still be
             // cleared onto the pavement before changing legs.
-            if detour.is_none()&&self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&(dist<0.7||self.crossing_anchor_passed(i,leg,(tx,tz)))
+            if detour.is_none()&&self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&(dist<0.7||self.crossing_anchor_passed(i,leg,(tx,tz))||self.ordinary_anchor_passed(i,leg,(tx,tz)))
                 && (!self.pedestrian_roadway((x,z))||self.pedestrian_roadway((tx,tz))) {
                 self.people[i].leg+=1;self.people[i].waited=0;continue;
             }
@@ -921,7 +921,18 @@ impl World {
         let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to, 1, 2));
         let path=if self.people[i].ride==Ride::Foot{path.map(|p|self.walking_path(p))}else{path};
         let c = &mut self.people[i];
-        if let Some(path) = path { (c.path, c.leg) = (path, 0); } else { c.path.clear(); c.leg = 0; c.goal = 0; }
+        if let Some(path) = path {
+            // A crowd wait is not a reason to walk back to an anchor that
+            // was already passed. If a fresh search returns the same
+            // remaining corridor, preserve the currently active waypoint.
+            // This also keeps the incoming direction at bends and zebras.
+            let leg=c.leg as usize;
+            if c.ride==Ride::Foot && leg>0 && leg<c.path.len()
+                && path.len()>1 && path[1..]==c.path[leg..] && path[0]==c.path[leg-1] {
+                return;
+            }
+            (c.path,c.leg)=(path,0);
+        } else { c.path.clear(); c.leg = 0; c.goal = 0; }
     }
 
     /// Roads compress long straight segments for cars. A pedestrian has
@@ -948,12 +959,36 @@ impl World {
         }
         out
     }
+    /// Treat ordinary straight waypoints as passage planes rather than tiny
+    /// appointments. Only skip nodes on the same walkable surface and only
+    /// when already on the forward side, within its own cell. Turns and
+    /// signalized crossings still use their explicit entry/exit anchors.
+    fn ordinary_anchor_passed(&self,i:usize,leg:usize,target:(f32,f32))->bool {
+        let p=&self.people[i];
+        let Some(&next)=p.path.get(leg+1) else{return false;};
+        let cell=p.path[leg] as usize;
+        let next=next as usize;
+        if self.map.at(p.x,p.z)!=Some(cell)||self.map.at(target.0,target.1)!=Some(cell)
+            || self.map.road[cell]!=self.map.road[next] {return false;}
+        let here=self.map.xz(cell);
+        let outgoing=sign_dir(here,self.map.xz(next));
+        if outgoing.0.abs()+outgoing.1.abs()!=1.0{return false;}
+        if leg>0 && sign_dir(self.map.xz(p.path[leg-1] as usize),here)!=outgoing{return false;}
+        let road=self.map.road[cell];
+        if road && (crate::signals::signalized(&self.map,cell)||crate::signals::signalized(&self.map,next)
+            ||self.pedestrian_roadway((p.x,p.z))||self.pedestrian_roadway(target)){return false;}
+        let (dx,dz)=(p.x-target.0,p.z-target.1);
+        let forward=dx*outgoing.0+dz*outgoing.1;
+        let shoulder=dx*outgoing.1-dz*outgoing.0;
+        // A broad lawn has more space than a sidewalk. Do not skip points
+        // on the opposite sidewalk, at corners or across a junction.
+        (0.0..=CELL*0.5).contains(&forward)&&shoulder.abs()<=if road{1.15}else{2.5}
+    }
+
     /// Point of the pavement or lawn this person aims for; everybody keeps a line of their own.
     fn footstep(&self, i: usize, leg: usize) -> (f32, f32) {
         let c = &self.people[i];
         let cell = c.path[leg] as usize;
-        let h = hash(c.seed ^ (cell as u32).wrapping_mul(2_654_435_761));
-        let (a, b) = ((h & 255) as f32 / 255.0, (h >> 8 & 255) as f32 / 255.0);
         if self.map.road[cell] {
             // Spread residents across the full walkable width of a zebra.
             // The previous stripe was 0.32 m wide, smaller than two personal
@@ -966,11 +1001,12 @@ impl World {
                 gap>4||(gap==1&&crate::signals::signalized(&self.map,k))
             };
             let narrow=crate::signals::signalized(&self.map,cell)||leg.checked_sub(1).is_some_and(|j|adjacent(c.path[j] as usize))||c.path.get(leg+1).is_some_and(|&j|adjacent(j as usize));
+            // Distribute each resident over the entire useful stripe and
+            // keep the same shoulder preference across consecutive anchors.
+            // Ordinary pavement permits extra spread; nobody is forced
+            // into an identical quantized file of walking positions.
             let fraction=(hash(c.seed)&255) as f32/255.0;
-            // A 1.3 m span fits two distinct paths through a rounded
-            // kerb and leaves clearance for a body at either outer edge.
-            // The offset remains stable between consecutive stripe anchors.
-            let lane=if narrow{4.2+fraction*1.3}else{4.17+fraction*1.45};
+            let lane=if narrow{4.11+fraction*1.44}else{4.03+fraction*1.64};
             if leg>0&&leg+1<c.path.len(){
                 let here=self.map.xz(cell);
                 let incoming=sign_dir(self.map.xz(c.path[leg-1] as usize),here);
@@ -982,8 +1018,12 @@ impl World {
             }
             return self.corner(&c.path,leg,lane);
         }
-        let (x, z) = self.map.center(cell);
-        (x + (a - 0.5) * 8.0, z + (b - 0.5) * 8.0)
+        // Per-person *route-relative* offset, not a new random X/Z for
+        // every cell. Consecutive lawn waypoints now form a natural line
+        // and corners use the same continuous lane. Keep paths dispersed
+        // so walkers do not all converge on the centre of a cell.
+        let lane=0.55+(hash(c.seed^0x8772_100d)&255) as f32/255.0*1.75;
+        self.corner(&c.path,leg,lane)
     }
 
     fn can_talk(&self, h: Handle) -> bool {
@@ -1297,7 +1337,23 @@ impl World {
                 if let Some(lot) = self.map.building[k].checked_sub(1) {
                     return Some(self.buildings[lot as usize].access as usize);
                 }
-                (0..4).filter_map(|d| self.map.step(k, d)).find(|&j| self.map.road[j])
+                // Use the nearest useful entrance to the road network,
+                // rather than blindly taking the northern road first.
+                let goal_net=self.roads.net.get(access).copied().unwrap_or(0);
+                let (gx,gz)=self.map.center(access);
+                (0..4).filter_map(|d|self.map.step(k,d)).filter(|&j|self.map.road[j])
+                    .min_by(|&a,&b|{
+                        let score=|j:usize|{
+                            let (x,z)=self.map.center(j);
+                            let connected=goal_net!=0&&self.roads.net.get(j)==Some(&goal_net);
+                            // Network connection is primary; tie-break by
+                            // the resident's actual location, then direction
+                            // of the trip, not by the compass ordering.
+                            (u8::from(!connected),(c.x-x).hypot(c.z-z)+0.2*(x-gx).hypot(z-gz))
+                        };
+                        let a=score(a);let b=score(b);
+                        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+                    })
             })
         };
         let here = self.map.at(self.people[i].x, self.people[i].z).filter(|&k| self.map.building[k] == 0);
@@ -2252,5 +2308,97 @@ mod life50_tests {
         let j=slot(host);let home=w.people[j].home;
         w.put_inside(j,home,Act::Relax,600);
         assert_eq!(w.social_host(i),Some(host));
+    }
+}
+
+#[cfg(test)]
+mod route51_tests {
+    use super::*;
+    use crate::map::terrain;
+
+    fn fixture()->(World,usize) {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        let i=w.spawn(1,25.0,true,1).unwrap();
+        w.people[i].seed=42;
+        (w,i)
+    }
+
+    #[test]
+    fn lawn_anchors_keep_personal_lane_across_many_cells_and_turns() {
+        let (mut w,i)=fixture();
+        w.people[i].path=(10..18).map(|x|w.map.idx(x,20).unwrap() as u32).collect();
+        let points:Vec<_>=(0..w.people[i].path.len()).map(|k|w.footstep(i,k)).collect();
+        for pair in points.windows(2) {
+            assert!((pair[1].1-pair[0].1).abs()<0.0001,"straight lawn route must not zigzag");
+            assert!((pair[1].0-pair[0].0-CELL).abs()<0.0001);
+        }
+        let reference=w.footstep(i,0);
+        w.people[i].seed=900;
+        assert_ne!(w.footstep(i,0),reference,"people keep different personal lanes");
+        w.people[i].path=vec![w.map.idx(10,20).unwrap() as u32,w.map.idx(11,20).unwrap() as u32,w.map.idx(11,21).unwrap() as u32];
+        let (a,b,c)=(w.footstep(i,0),w.footstep(i,1),w.footstep(i,2));
+        assert!((a.1-b.1).abs()<0.0001);
+        assert!((b.0-c.0).abs()<0.0001);
+    }
+
+    #[test]
+    fn waypoint_passage_preserves_forward_progress_but_not_turns() {
+        let(mut w,i)=fixture();
+        w.people[i].path=(10..13).map(|x|w.map.idx(x,20).unwrap() as u32).collect();
+        let target=w.footstep(i,1);
+        w.people[i].x=target.0+1.1;
+        w.people[i].z=target.1+1.0;
+        assert!(w.ordinary_anchor_passed(i,1,target));
+        w.people[i].x=target.0-1.1;
+        assert!(!w.ordinary_anchor_passed(i,1,target));
+        w.people[i].x=target.0+1.1;
+        w.people[i].path[2]=w.map.idx(11,21).unwrap() as u32;
+        assert!(!w.ordinary_anchor_passed(i,1,target),"corner cannot be cut");
+        w.people[i].path[2]=w.map.idx(12,20).unwrap() as u32;
+        let cell=w.people[i].path[1] as usize;
+        w.map.road[cell]=true;w.map.road[w.people[i].path[2] as usize]=true;
+        // A road/lawn transition or carriageway must not use lawn passage.
+        assert!(!w.ordinary_anchor_passed(i,1,target));
+    }
+
+    #[test]
+    fn repeated_route_search_keeps_forward_leg_and_existing_errand() {
+        let(mut w,i)=fixture();
+        w.draw_road(10,20,60,20);
+        w.roads.rebuild(&w.map);
+        let job=w.place(crate::catalog::kind::OFFICE,39,21,1,1.0).unwrap();
+        let from=w.map.idx(15,20).unwrap();
+        let access=w.b(job).unwrap().access as usize;
+        let path=w.roads.route(&w.map,from,access).unwrap();
+        let path=w.walking_path(path);
+        assert!(path.len()>1);
+        let (x,z)=w.map.center(from);
+        let c=&mut w.people[i];
+        c.goal=job;c.act=Act::Work;c.ride=Ride::Foot;c.state=State::Moving;
+        c.path=path.clone();c.leg=1;c.x=x;c.z=z+4.8;
+        w.repath(i);
+        assert_eq!(w.people[i].path,path);
+        assert_eq!(w.people[i].leg,1,"do not revisit a completed waypoint when recovering");
+        assert_eq!(w.people[i].goal,job);
+        assert_eq!(w.people[i].act,Act::Work);
+    }
+
+    #[test]
+    fn foot_search_never_promises_a_route_through_unwalkable_water() {
+        let(mut w,_)=fixture();
+        let from=w.map.idx(30,20).unwrap();
+        let to=w.map.idx(34,20).unwrap();
+        for z in 0..128 {let k=w.map.idx(32,z).unwrap();w.map.kind[k]=terrain::DEEP;}
+        assert!(w.map.detour(from,to,1,2).is_none());
+        let bridge=w.map.idx(32,22).unwrap();
+        w.map.road[bridge]=true;
+        let path=w.map.detour(from,to,1,2).unwrap();
+        assert!(path.contains(&(bridge as u32)));
+        assert!(path.iter().all(|&k|!w.map.is_water(k as usize)||w.map.road[k as usize]));
     }
 }

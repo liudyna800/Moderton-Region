@@ -429,6 +429,7 @@ void main(){
   if(u_motionMode!=0){uint packedGait=uint(a_motion.z+.5);gait=mix(float(packedGait&255u)/255.,float(packedGait>>8u&255u)/255.,u_motionMode==1?u_alpha:1.);}
   if(down||anim==7||anim==14||anim==15)gait=0.;
   bool walk=gait>.015&&!down;
+  bool civilianWalk=!indoors&&u_motionMode==1&&(anim==0||anim==1);
   float run=anim==2?1.:0.,sp=(run>0.?11.:7.4)*(child?1.2:1.)*(.94+.12*r1(seed,7u));
   float stand=u_clock*.7+float(seed)*1.7;
   uint indoorBits=indoors&&u_motionMode==2?uint(a_motion.y+.5):0u;
@@ -463,20 +464,32 @@ void main(){
   float stride=6.2831853/(child?(run>0.?1.12:.83):(run>0.?1.62:1.18));
   float ph=u_motionMode==1?a_motion.w+min(moved,1.4)*stride*u_alpha:u_motionMode==2?a_motion.w:u_clock*sp+float(seed);
   float s=sin(ph)*gait,amp=run>0.?.85:.55;
+  // Civilian leg travel spends 58% of a cycle moving backwards
+  // under a supporting foot; the lifted return is eased instead of
+  // an equally timed robotic sine sweep. Other poses stay unchanged.
+  float walkHip=0.,walkKnee=0.;
+  if(civilianWalk&&limb>=2&&limb<=9){
+   float cycle=fract(ph/6.2831853+(limb%2==0?0.:.5));
+   float swingT=clamp((cycle-.58)/.42,0.,1.);
+   float stanceT=min(1.,cycle/.58);
+   float footT=cycle<.58?stanceT:1.-swingT*swingT*(3.-2.*swingT);
+   walkHip=gait*mix(-.36,.36,footT);
+   walkKnee=.035+gait*(.035+.73*4.*swingT*(1.-swingT));
+  }
   if(limb==10){if(!army){gl_Position=vec4(2,2,2,1);return;}rx(p,n,1.25,.1,anim==3?0.:.7);}
   if(slot<4||slot>10)p.xz*=limb==0?mix(.92,fem?1.05:1.16,r1(seed,16u)):1.;
   if(fem&&limb==0&&slot==2&&p.y>1.3)p.x*=.92;
   if(u_class==0){
    // Jointed gait with distance-based cadence and ease-in/out of motion.
-   if(limb==8||limb==9){float g=limb==8?1.:-1.;rx(p,n,.5,0.,.03+gait*(.05+max(0.,cos(ph)*g)*(.85+run*.75)+max(0.,-sin(ph)*g)*.12));}
+   if(limb==8||limb==9){float g=limb==8?1.:-1.;rx(p,n,.5,0.,civilianWalk?walkKnee:.03+gait*(.05+max(0.,cos(ph)*g)*(.85+run*.75)+max(0.,-sin(ph)*g)*.12));}
    if(slot==12&&walk)p.z+=(p.x>0.?-s:s)*amp*(1.-p.y)*.55*(abs(p.x)+.06)*3.;
    if(anim==7&&(limb==8||limb==9))rx(p,n,.5,0.,1.5);
    if(anim==7&&limb>=6&&limb<=9)rx(p,n,.9,0.,-1.5);
-   if(limb>=6&&limb<=9)rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);
+   if(limb>=6&&limb<=9)rx(p,n,.9,0.,civilianWalk?walkHip:(limb%2==0?s:-s)*-amp);
    if(limb>=2&&limb<=5){
     bool right=limb==3||limb==5;
     float elbow=(hands||cleaning||eating||reading)?reach:anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.78-.34*sin(speechTime*4.1+float(limb)*2.2):-.22-run*1.25-max(0.,(right?s:-s))*.3;
-    float shoulder=(hands||cleaning||eating||reading)?-.35-.16*gesture*(right?-1.:1.):army||anim==11?-.55:anim==9?-1.15:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.19*sin(speechTime*3.3+float(limb)*1.9): (right?-s:s)*amp*(.62+run*.35)+.03*sin(stand+float(limb)*2.6)*(1.-gait);
+    float shoulder=(hands||cleaning||eating||reading)?-.35-.16*gesture*(right?-1.:1.):army||anim==11?-.55:anim==9?-1.15:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.19*sin(speechTime*3.3+float(limb)*1.9): (civilianWalk?-walkHip*.80:(right?-s:s)*amp*(.62+run*.35))+.03*sin(stand+float(limb)*2.6)*(1.-gait);
     float roll=0.;
     if(act==2){elbow=mix(elbow,right?-1.36:-1.27+.13*sin(u_poseTime*7.),amount);shoulder=mix(shoulder,right?-.53:-.48,amount);roll=(right?-.34:.72)*amount;}
     if(act==3&&right){elbow=mix(elbow,-.60-.35*sin(progress*21.),amount);shoulder=mix(shoulder,-2.0,amount);roll=(-.5+.22*sin(progress*21.))*amount;}
@@ -514,16 +527,17 @@ void main(){
       if(act==2)tw=mix(tw,.22,amount);if(act==10)tw=mix(tw,-.3,amount);
       if(act==12)tw+=.48*amount*sin(progress*19.);
       if(talk>0.)tw+=.12*sin(speechTime*2.7);if(listen>0.)tw*=.35;tw+=indoorGaze;
+      if(civilianWalk)tw+=clamp((a_motion.y-a_motion.x)*.52,-.30,.30)*gait;
       float pitch=(act==2||act==10)?.43*amount:act==4?.26*amount*sin(progress*16.):act==8?-.34*amount:act==9||act==11?.31*amount:0.;
       rx(p,n,1.51,0.,pitch+.075*talk*sin(speechTime*5.)+listen*.14*pow(max(0.,sin(speechTime*1.7)),4.));
     }
     float a=cos(tw),b=sin(tw);p.xz=vec2(p.x*a+p.z*b,p.z*a-p.x*b);n.xz=vec2(n.x*a+n.z*b,n.z*a-n.x*b);
    }
    if((anim==10||cleaning||act==11)&&limb<6)rx(p,n,.9,0.,cleaning?.22+.14*gesture:act==11?.22*amount:.38);
-  }else if(limb==6||limb==7)rx(p,n,.9,0.,(limb==6?s:-s)*-amp);
+  }else if(limb==6||limb==7)rx(p,n,.9,0.,civilianWalk?walkHip:(limb==6?s:-s)*-amp);
   if(droplet){float t=clamp((progress-.49)/.35,0.,1.);p+=vec3(.035,1.55*(1.-t*t)+.015,.16+t*.87);}
   else{
-   p.y+=walk?gait*(abs(cos(ph))*(.026+run*.03)-.01):p.y>1.?sin(u_clock*1.6+float(seed))*.004:0.;
+   p.y+=walk?gait*(civilianWalk?abs(cos(ph))*.012-.012:abs(cos(ph))*(.026+run*.03)-.01):p.y>1.?sin(u_clock*1.6+float(seed))*.004:0.;
    if(walk)p.x+=s*-.014*p.y;else if(anim==0&&limb<6)p.x+=sin(stand*.5)*.014*p.y;
    if(run>0.)rx(p,n,.9,0.,limb<6||limb>9?.2*gait:0.);
   }

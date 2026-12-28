@@ -24,7 +24,7 @@ function restingPose(p:Person):number {
   return STAND;
 }
 
-export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;waiting?:number;detour?:IndoorPoint[];retry?:number;yield?:{id:number;start:number;heading:number;pocket?:boolean;side:number}; blocked?:number}; fresh?:boolean }
+export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;laneChoice?:number;laneUntil?:number;waiting?:number;detour?:IndoorPoint[];retry?:number;yield?:{id:number;start:number;heading:number;pocket?:boolean;side:number}; blocked?:number}; fresh?:boolean }
 
 /** People inside the building the camera is in: the core says who and why, this finds them a place and walks them there. */
 export class Occupants {
@@ -332,7 +332,29 @@ export class Occupants {
     const ox=p.x,oz=p.z,y=p.y,step=.24;
     const nodes:[number,number,number][]=[[0,0,-1]],seen=new Set(['0:0']);
     const world=(a:number,b:number):IndoorPoint=>[ox+a*step,y,oz+b*step];
-    const unpack=(n:number):IndoorPoint[]=>{const out:IndoorPoint[]=[];while(n>0){const [a,b,previous]=nodes[n];out.unshift(world(a,b));n=previous;}return out;};
+    const unpack=(n:number):IndoorPoint[]=>{
+      const out:IndoorPoint[]=[];while(n>0){const [a,b,previous]=nodes[n];out.unshift(world(a,b));n=previous;}
+      // BFS guarantees a walkable path, but its small square-grid steps can
+      // look robotic. Shortcut only within this cell, sweeping furniture and
+      // resident clearance continuously along the proposed straight segment.
+      const smooth:IndoorPoint[]=[];let from:IndoorPoint=[ox,y,oz],k=0;
+      while(k<out.length){
+        let end=k;
+        for(let j=out.length-1;j>k;j--){
+          const to=out[j],distance=Math.hypot(to[0]-from[0],to[2]-from[2]);
+          if(!this.traffic.free(id,from,to))continue;
+          let open=true;
+          const steps=Math.max(1,Math.ceil(distance/.12));
+          for(let a=1;a<=steps;a++){
+            const t=a/steps,x=from[0]+(to[0]-from[0])*t,z=from[2]+(to[2]-from[2])*t;
+            if(i.cellAt(x,z)!==cell||!i.clearStanding(x,z,y)){open=false;break;}
+          }
+          if(open){end=j;break;}
+        }
+        from=out[end];smooth.push(from);k=end+1;
+      }
+      return smooth;
+    };
     let nearby:number|undefined,nearDist=Infinity;
     for(let k=0;k<nodes.length&&k<1000;k++){
       const [a,b]=nodes[k],from=world(a,b),d=Math.hypot(from[0]-p.spot.x,from[2]-p.spot.z);
@@ -461,7 +483,9 @@ export class Occupants {
       }else{c.detour=undefined;c.retry=tick+10;}
     }
     const initialFraction=c.fraction;
-    const preference=hash(id)&1?1:-1;
+    // Keep right-hand passing relative to the direction of travel. A chosen
+    // avoidance lane is remembered briefly, not selected anew each frame.
+    const preference=1;
     let arc=Math.min(remaining*length,budget);
     for(let n=0;n<20&&budget>.0001;n++){
       const step=Math.min(.23,arc),df=step/length;
@@ -471,14 +495,22 @@ export class Occupants {
       const base=next.point,[bx,by,bz]=base,cell=i.cellAt(bx,bz),floor=Math.round((by-i.b.y)/FLOOR);
       const lane=!next.leaf&&cell>=0&&cell!==i.stairs&&Math.abs(by-i.b.y-floor*FLOOR)<.15&&f>.0001&&f<.9999;
       const natural=lane?((hash(id)%101)/100-.5)*.48*(next.lateral??0):0;
-      const offsets=lane?[natural,0,preference*.48,-preference*.48,preference*.72,-preference*.72]:[0];
+      const held=lane&&tick<(c.laneUntil??0)?c.laneChoice:undefined;
+      const offsets=lane?(held===undefined?[natural,0,preference*.48,-preference*.48,preference*.72,-preference*.72]:
+        [held,natural,0,preference*.48,-preference*.48,preference*.72,-preference*.72]):[0];
       let accepted=false,blocker:number|undefined=blockedDoor?owner:undefined;
       if(!blockedDoor)for(const wanted of offsets){
         // Lateral adjustments are only on the actual walkable floor. The
         // base route still goes through the exact door and stair waypoints.
-        const offset=lane?Math.max(c.offset-.16*delta,Math.min(c.offset+.16*delta,wanted)):0;
+        const lateralStep=Math.min(.13,budget*.65);
+        const offset=lane?Math.max(c.offset-lateralStep,Math.min(c.offset+lateralStep,wanted)):0;
         const x=bx+Math.cos(next.heading)*offset,z=bz-Math.sin(next.heading)*offset;
         if(Math.abs(offset)>.015&&(!lane||i.cellAt(x,z)!==cell||!i.clearStanding(x,z,by)))continue;
+        // Short lateral moves can otherwise cut a furniture corner when
+        // both endpoints are valid. A seat is allowed to be the origin,
+        // not a reason to ignore obstacles in the middle of a detour.
+        if(lane&&Math.abs(offset-c.offset)>.025&&i.cellAt(p.x,p.z)===cell&&
+          i.clearStanding(p.x,p.z,p.y)&&!i.clearStanding((x+p.x)/2,(z+p.z)/2,by))continue;
         const from=this.point(p),distance=Math.hypot(x-p.x,by-p.y,z-p.z);
         if(distance>Math.max(.015,budget+.08))continue;
         const hit=this.traffic.blocker(id,from,[x,by,z]);if(hit!==undefined){blocker=hit;continue;}
@@ -486,6 +518,9 @@ export class Occupants {
         this.traffic.move(id,x,by,z);
         moving||=distance>.005&&!next.waiting;
         c.fraction=f;c.offset=offset;sample=next;
+        if(lane&&Math.abs(wanted-natural)>.24){
+          if(held===undefined||Math.abs(wanted-held)>.025){c.laneChoice=wanted;c.laneUntil=tick+12;}
+        }else if(!lane||held===undefined){c.laneChoice=undefined;c.laneUntil=undefined;}
         budget-=Math.max(step,distance,.012);arc=Math.max(0,arc-step);
         accepted=true;break;
       }
@@ -498,11 +533,12 @@ export class Occupants {
       // bypass a blocked centre waypoint, but still must physically walk to it.
       if(!reverse&&1-c.fraction<1.6/length&&i.cellAt(p.x,p.z)===p.spot.cell&&Math.abs(p.y-p.spot.y)<.22){
         const d=Math.hypot(p.spot.x-p.x,p.spot.z-p.z),t=d>.001?Math.min(1,budget/d):1;
+        const approachHeading=Math.atan2(p.spot.x-p.x,p.spot.z-p.z);
         const x=p.x+(p.spot.x-p.x)*t,z=p.z+(p.spot.z-p.z)*t,y=p.y+(p.spot.y-p.y)*t;
         const fitting=i.clearStanding(x,z,y)||(p.spot.seated&&Math.hypot(x-p.spot.x,z-p.spot.z)<.36);
         if(fitting&&this.traffic.free(id,this.point(p),[x,y,z])){
           this.traffic.move(id,x,y,z);moving=true;sample=sampleRoute(route,c.fraction,reverse);
-          sample.heading=Math.atan2(p.spot.x-p.x,p.spot.z-p.z);
+          sample.heading=approachHeading;
           if(t>=1){c.fraction=1;c.offset=0;sample=sampleRoute(route,1);}
           break;
         }
@@ -523,12 +559,13 @@ export class Occupants {
       const currentCell=i.cellAt(p.x,p.z),y=Math.round((p.y-i.b.y)/FLOOR);
       const nearDoor=sample.leaf&&Math.hypot(p.x-sample.leaf.x,p.z-sample.leaf.z)<.43;
       if(!nearDoor&&currentCell>=0&&currentCell!==i.stairs&&Math.abs(p.y-i.b.y-y*FLOOR)<.15&&delta>0){
-        const lateral=Math.min(.16*delta,budget,.18);
-        for(const sign of [preference,-preference]){
+        const lateral=Math.min(.12*delta,budget,.16);
+        const sign0=c.laneChoice===undefined?preference:Math.sign(c.laneChoice)||preference;
+        for(const sign of [sign0,-sign0]){
           const offset=c.offset+sign*lateral;if(Math.abs(offset)>.79)continue;
           const x=p.x+Math.cos(sample.heading)*sign*lateral,z=p.z-Math.sin(sample.heading)*sign*lateral;
           if(i.cellAt(x,z)!==currentCell||!i.clearStanding(x,z,p.y)||!this.traffic.free(id,this.point(p),[x,p.y,z]))continue;
-          this.traffic.move(id,x,p.y,z);c.offset=offset;moving=true;break;
+          this.traffic.move(id,x,p.y,z);c.offset=offset;c.laneChoice=sign*.72;c.laneUntil=tick+12;moving=true;break;
         }
       }else if(delta>0&&c.fraction<.001&&!reverse&&currentCell<0){
         // An entrant queued outside takes the remaining approach on foot.
@@ -623,7 +660,12 @@ export class Occupants {
           result={sample,moving:!sample.waiting,done:reverse?target<=0:target>=1};
         }
         const sample=result.sample;waiting=!!sample.waiting;walking=result.moving;
-        if(walking||waiting)p.heading=sample.heading;
+        // Face the actual displacement during a sidestep or retreat,
+        // rather than the nominal path behind the resident. During a true
+        // wait, keep the last heading unless opening the door.
+        const dx=p.x-oldX,dz=p.z-oldZ;
+        if(walking&&Math.hypot(dx,dz)>.015)p.heading=Math.atan2(dx,dz);
+        else if(waiting)p.heading=sample.heading;
         if(sample.leaf){this.doorDemand.set(sample.leaf,Math.max(this.doorDemand.get(sample.leaf)??0,sample.opening??0));opening=waiting;}
         if(result.done&&!p.journey.phase){p.local=undefined;p.path=[];p.cursor=undefined;travelling=false;walking=false;}
       }

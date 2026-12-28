@@ -117,3 +117,60 @@ test('opposite local journeys through a door complete without clipping',()=>{
 test('opposite local journeys up and down the same staircase complete without clipping',()=>{
  const r=opposingTraffic(building(1,2,2,3),true);console.log(r);assert.ok(r.doneAt&&r.min>.489&&r.maxStep<1);
 });
+
+test('local detours use direct safe segments instead of square-grid zigzags',()=>{
+ const b=building(1,2,2,3),i=Interior.of(b),g=new Occupants();
+ g.sync(b,Uint32Array.of(101,0,0,13,0,0,0,0,0,100,0,0,13,0,0,0,0,0),0);
+ const p=g.people.get(100),q=g.people.get(101);
+ // Find a clear diagonal in one real room. Keep the other body well away.
+ let pair;
+ for(let c=0;c<i.layer&&!pair;c++)for(const a of i.standingSpots(c,0)) {
+  for(const z of i.standingSpots(c,0)){
+   const dx=z.x-a.x,dz=z.z-a.z,d=Math.hypot(dx,dz);
+   if(Math.abs(dx)<.7||Math.abs(dz)<.7||d<1.4||d>3.1)continue;
+   if(Array.from({length:21},(_,k)=>k/20).every(t=>i.clearStanding(a.x+dx*t,a.z+dz*t,a.y))){pair=[a,z];break;}
+  }
+  if(pair)break;
+ }
+ assert.ok(pair);
+ Object.assign(p,{x:pair[0].x,y:pair[0].y,z:pair[0].z,spot:pair[1]});
+ Object.assign(q,{x:0,y:0,z:0});
+ g.traffic.reset(g.people);
+ const path=g.floorDetour(100,p);
+ assert.ok(path&&path.length<=3,'straight valid floor shortcut avoids grid-like zigzags');
+ let from=[p.x,p.y,p.z];
+ for(const to of path){
+  assert.ok(g.traffic.free(100,from,to));
+  assert.ok(Array.from({length:21},(_,k)=>k/20).every(t=>i.clearStanding(from[0]+(to[0]-from[0])*t,from[2]+(to[2]-from[2])*t,from[1])));
+  from=to;
+ }
+});
+
+test('indoor travelling models face actual travel and do not drift with paused simulation ticks',()=>{
+ const b=building(1,2,2,3),i=Interior.of(b),g=new Occupants();
+ g.sync(b,Uint32Array.of(101,0,0,13,0,0,0,0,0,100,0,0,13,0,0,0,0,0),0);
+ const p=g.people.get(100),q=g.people.get(101);
+ let pair;
+ for(let c=0;c<i.layer;c++){
+  const s=i.standingSpots(c,0);if(s.length>=2&&Math.hypot(s[0].x-s[1].x,s[0].z-s[1].z)>.55){pair=[s[0],s[1]];break;}
+ }
+ assert.ok(pair);
+ Object.assign(p,{x:pair[0].x,y:pair[0].y,z:pair[0].z,spot:pair[0],heading:0});
+ Object.assign(q,{x:0,y:0,z:0});
+ g.send(p,pair[1],100);
+ let moved=false;
+ for(let t=1;t<=20;t++){
+  const old=[p.x,p.y,p.z],heading=p.heading;g.update(.1,t);
+  const delta=Math.hypot(p.x-old[0],p.z-old[2]);moved||=delta>.03;
+  if(delta>.015&&p.local&&p.pose===1){
+   const tau=2*Math.PI,diff=(a,b)=>((b-a+Math.PI)%tau+tau)%tau-Math.PI;
+   const want=Math.atan2(p.x-old[0],p.z-old[2]);
+   const expected=heading+Math.max(-.58,Math.min(.58,diff(heading,want)));
+   assert.ok(Math.abs(diff(expected,p.heading))<1e-6,'turns toward actual path rather than centreline');
+  }
+  const before=[p.x,p.y,p.z];
+  for(let k=0;k<4;k++)g.update(.1,t);
+  assert.deepEqual([p.x,p.y,p.z],before,'no motion with unchanged authoritative tick');
+ }
+ assert.ok(moved);
+});

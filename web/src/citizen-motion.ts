@@ -17,6 +17,8 @@ export class CitizenMotion {
   private seen=new Uint32Array(4096);
   private from=new Float32Array(4096);
   private to=new Float32Array(4096);
+  private desired=new Float32Array(4096);
+  private velocity=new Float32Array(4096);
   private startGait=new Float32Array(4096);
   private endGait=new Float32Array(4096);
   private startPhase=new Float32Array(4096);
@@ -29,7 +31,7 @@ export class CitizenMotion {
     const size=Math.min(1<<20,Math.max(slot+1,this.ids.length*2));
     const u=(a:Uint32Array)=>{const n=new Uint32Array(size);n.set(a);return n;};
     const f=(a:Float32Array)=>{const n=new Float32Array(size);n.set(a);return n;};
-    this.ids=u(this.ids);this.seen=u(this.seen);this.from=f(this.from);this.to=f(this.to);this.startGait=f(this.startGait);this.endGait=f(this.endGait);this.startPhase=f(this.startPhase);this.endPhase=f(this.endPhase);
+    this.ids=u(this.ids);this.seen=u(this.seen);this.from=f(this.from);this.to=f(this.to);this.desired=f(this.desired);this.velocity=f(this.velocity);this.startGait=f(this.startGait);this.endGait=f(this.endGait);this.startPhase=f(this.startPhase);this.endPhase=f(this.endPhase);
   }
   update(words:Uint32Array,alpha:number):Float32Array{
     const serial=++this.serial,n=words[4]+words[5],total=n+words[6]+words[7],a=Math.max(0,Math.min(1,alpha));
@@ -40,19 +42,44 @@ export class CitizenMotion {
       this.grow(slot);
       const same=this.ids[slot]===id&&this.seen[slot]===serial-1;
       const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:rawTarget;
-      const distance=Math.hypot(floats[at+2]-floats[at],floats[at+3]-floats[at+1]);
-      // During an ordinary stationary wait the simulation may momentarily
-      // report a fresh route heading or a zero-length step. Retain body
-      // orientation until actual travel resumes; a conversation still faces its partner.
-      const target=same&&distance<.012&&(anim===0||anim===1||anim===2)?this.to[slot]:rawTarget;
+      const dx=floats[at+2]-floats[at],dz=floats[at+3]-floats[at+1],distance=Math.hypot(dx,dz);
+      const civilian=anim===0||anim===1;
+      const yaw=wrapAngle(old);
+      // A heading field is the *last* simulation step. A 100ms snapshot
+      // can contain several short avoidance steps, so face their net travel.
+      // Very short lateral corrections must not swing the whole body.
+      let target=rawTarget;
+      if(same&&distance<.014&&(civilian||anim===2))target=this.to[slot];
+      else if(civilian&&distance>=.014){
+        const bearing=Math.atan2(dx,dz);
+        const prior=same?this.desired[slot]:bearing;
+        const weight=Math.min(.88,.27+distance*5.2);
+        target=wrapAngle(prior+angleDelta(prior,bearing)*weight);
+      }
+      const error=angleDelta(yaw,target);
+      let turn=Math.max(-.65,Math.min(.65,error));
+      if(same&&civilian&&distance>=.014&&Math.abs(error)>.035){
+        // Suppress alternating rapid left/right heading corrections while
+        // still permitting a deliberate turn or reversal in a few steps.
+        const previous=this.velocity[slot];
+        const blended=previous*.30+turn*.70;
+        turn=Math.sign(blended)===Math.sign(error)?Math.sign(error)*Math.min(Math.abs(error),Math.abs(blended)):0;
+      }
+      const end=yaw+turn;
       const down=anim===4||anim===5||anim===12;
-      const gaitTarget=down?0:Math.min(1,distance/.085);
+      const gaitTarget=down?0:civilian?Math.min(1,Math.max(0,distance-.009)/.091):Math.min(1,distance/.085);
       const gait0=same?this.startGait[slot]+(this.endGait[slot]-this.startGait[slot])*a:gaitTarget;
-      const gait1=gait0+Math.max(-.48,Math.min(.55,gaitTarget-gait0));
-      const yaw=wrapAngle(old),end=yaw+Math.max(-.65,Math.min(.65,angleDelta(yaw,target)));
-      const phase=same?wrapAngle(this.startPhase[slot]+(this.endPhase[slot]-this.startPhase[slot])*a):((info>>>12)&4095)/4096*TAU;
+      // While making a tight turn, reduce stride reach rather than visibly
+      // running sideways. Cadence still advances using actual displacement.
+      const gaitGoal=civilian?gaitTarget*(1-.32*Math.min(1,Math.abs(error)/1.6)):gaitTarget;
+      const gait1=gait0+Math.max(-.48,Math.min(.55,gaitGoal-gait0));
+      // The next snapshot starts at the prior *position endpoint*, not its
+      // last rendered alpha. Carry that endpoint's phase too: otherwise
+      // dropped or catch-up frames repeatedly lose a fraction of stride.
+      const phase=same?wrapAngle(civilian?this.endPhase[slot]:this.startPhase[slot]+(this.endPhase[slot]-this.startPhase[slot])*a):((info>>>12)&4095)/4096*TAU;
       const phaseEnd=phase+Math.min(distance,1.4)*strideFactor(!!(info&0x40000000),anim===2);
       this.ids[slot]=id;this.seen[slot]=serial;this.from[slot]=yaw;this.to[slot]=end;
+      this.desired[slot]=target;this.velocity[slot]=turn;
       this.startGait[slot]=gait0;this.endGait[slot]=gait1;this.startPhase[slot]=phase;this.endPhase[slot]=phaseEnd;
       const j=k*4;this.output[j]=yaw;this.output[j+1]=end;this.output[j+2]=packGait(gait0,gait1);this.output[j+3]=phase;
     }

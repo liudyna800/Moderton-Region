@@ -13,6 +13,7 @@ pub mod politics;
 pub mod power;
 pub mod rng;
 pub mod services;
+pub mod signals;
 pub mod roads;
 pub mod traffic;
 pub mod types;

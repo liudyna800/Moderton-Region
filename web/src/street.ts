@@ -65,3 +65,14 @@ export function writeStreets(cell: Cell, ground: (x: number, z: number) => numbe
   }
   return new Float32Array(out);
 }
+
+/** One vehicle head for each incoming arm, with a pedestrian head facing its
+ * zebra crossing. Poles sit in the paved corner, outside the carriageway. */
+export function signalsAt(f:number,x:number,z:number):{x:number;z:number;yaw:number}[]{
+  const arms=f&15;
+  if(!(f&16)||[N,E,S,W].filter(b=>!!(arms&b)).length<3)return [];
+  const cx=(x+.5)*CELL,cz=(z+.5)*CELL;
+  return [[N,0,-1],[E,1,0],[S,0,1],[W,-1,0]]
+    .filter(([bit])=>!!(arms&bit))
+    .map(([,dx,dz])=>({x:cx+dx*5.65+dz*5.65,z:cz+dz*5.65-dx*5.65,yaw:Math.atan2(dx,dz)}));
+}

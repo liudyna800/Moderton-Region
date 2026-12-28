@@ -237,3 +237,25 @@ export function lamp(): ModelWriter {
   return m;
 }
 export const treeKind = (x: number, z: number): number => hash(x * 7919 + z * 104729);
+
+/** Traffic/foot lights share one pole and static mesh; separate coloured faces
+ * have their emissive state chosen in the GPU from the simulation tick. */
+export function trafficSignal():ModelWriter{
+  const m=new ModelWriter();
+  m.slot=9;m.box(-.07,0,-.07,.07,3.35,.07);m.box(-.14,0,-.14,.14,.14,.14);
+  m.slot=5;m.box(-.20,2.47,-.095,.20,3.37,.17);
+  // +Z faces oncoming cars; three recessed-looking lenses and short visors.
+  const lens=(slot:number,h:number):void=>{
+    m.slot=slot;m.quad([-.127,h-.096,.175],[.127,h-.096,.175],[.127,h+.096,.175],[-.127,h+.096,.175]);
+    m.slot=5;m.box(-.143,h+.092,.17,.143,h+.118,.245);
+  };
+  lens(19,3.20);lens(20,2.92);lens(21,2.64);
+  // Pedestrian heads on both sides of the crossing (facing along the zebra).
+  m.slot=5;m.box(-.15,1.43,-.13,.15,2.02,.13);
+  for(const [slot,h] of [[22,1.87],[23,1.59]]){
+    m.slot=slot;
+    m.quad([-.154,h-.092,-.093],[-.154,h-.092,.093],[-.154,h+.092,.093],[-.154,h+.092,-.093]);
+    m.quad([.154,h-.092,.093],[.154,h-.092,-.093],[.154,h+.092,-.093],[.154,h+.092,.093]);
+  }
+  return m;
+}

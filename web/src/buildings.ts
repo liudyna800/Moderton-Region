@@ -45,7 +45,7 @@ const OPENING = 1 << 26 | 1 << 25 | 2;
 /** Keeps the bays of the ground floor by the entrance apart from the storeys above. */
 const FRONT = 1 << 7;
 
-export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow, Render = 19, Paving, Fracture }
+export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow, Render = 19, Paving, Fracture, RoofMetal }
 
 const rgb = (hex: number): number => ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16);
 const HOUSE = [0xe8d8bd, 0xd9b99b, 0xc9d6d2, 0xe6e2da, 0xd6c3a5, 0xb9c4b2, 0xdcb7a6, 0xc4cbd6].map(rgb);
@@ -410,17 +410,26 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       porch(2.6, 2.6);
       break;
     case 6: case 20: {
-      if (solid) {
-        for (let k = 0; k < b.w * 2; k++) {
-          const a = x0 + k * sx, c = a + sx;
-          if (!roofed(a + 1, cz)) continue;
-          m.quad([a, top, z1], [c, top, z1], [c, top + 0.01, z1], [a, top + 1.6, z1], [0, 0, 1], wall, Mat.Concrete, [0, 0, 1, 1]);
-          m.quad([a, top + 1.6, z0], [c, top, z0], [c, top, z0], [a, top, z0], [0, 0, -1], wall, Mat.Concrete, [0, 0, 1, 1]);
-          m.quad([a, top + 1.6, z1], [c, top, z1], [c, top, z0], [a, top + 1.6, z0], [0.45, 0.89, 0], STEEL, Mat.Metal, [0, 0, sx, z1 - z0]);
-          m.quad([a, top, z0], [a, top, z1], [a, top + 1.6, z1], [a, top + 1.6, z0], [-1, 0, 0], wall, Mat.Curtain, [0, 0.2, 5, 0.8]);
+      // The sawtooth is an opaque, closed roof above the structural ceiling.
+      // Merge only contiguous surviving roof bays; never use the facade-window
+      // material here (its room-opening discard used to erase the roof panels).
+      const rise=1.6,metal=rgb(0x808b94),end=rgb(0x899198),length=Math.hypot(sx,rise);
+      const n:[number,number,number]=[rise/length,sx/length,0];
+      for(let x=0;x<nx;x++){
+        const a=x0+x*sx,c=a+sx;
+        for(let z=0;z<nz;){
+          if(!roofed(a+sx/2,z0+(z+.5)*sz)){z++;continue;}
+          let k=z+1;while(k<nz&&roofed(a+sx/2,z0+(k+.5)*sz))k++;
+          const p=z0+z*sz,q=z0+k*sz;
+          // Upward winding on the sloped panel, real triangular end caps.
+          m.quad([a,top+rise,q],[c,top,q],[c,top,p],[a,top+rise,p],n,metal,Mat.RoofMetal,[0,q-p,length,0]);
+          m.tri([a,top,q],[c,top,q],[a,top+rise,q],[0,0,1],end,Mat.Metal);
+          m.tri([a,top,p],[a,top+rise,p],[c,top,p],[0,0,-1],end,Mat.Metal);
+          m.quad([a,top,p],[a,top,q],[a,top+rise,q],[a,top+rise,p],[-1,0,0],end,Mat.Metal,[0,0,q-p,rise]);
+          z=k;
         }
-        for (const k of [0, 1]) m.lathe(x1 - 2 - k * 3.4, y0, z0 + 2, [[0.9, 0], [0.7, 18], [0.55, 18]], 10, RED, Mat.Stripes);
       }
+      if(solid)for (const k of [0, 1]) m.lathe(x1 - 2 - k * 3.4, y0, z0 + 2, [[0.9, 0], [0.7, 18], [0.55, 18]], 10, RED, Mat.Stripes);
       porch(3, 2.7);
       break;
     }

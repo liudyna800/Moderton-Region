@@ -1,0 +1,85 @@
+//! Civilian road signals. Phases depend only on the simulation tick and map coordinates,
+//! so saves, paused views and different simulation speeds display exactly the same state.
+use crate::map::Map;
+use crate::world::World;
+
+pub const SIGNAL_CYCLE:u32=360;
+pub const NORTH_SOUTH_GREEN_END:u32=80;
+pub const NORTH_SOUTH_AMBER_END:u32=95;
+pub const EAST_WEST_GREEN_START:u32=105;
+pub const EAST_WEST_GREEN_END:u32=185;
+pub const EAST_WEST_AMBER_END:u32=200;
+pub const PEDESTRIAN_START:u32=210;
+pub const PEDESTRIAN_END:u32=340;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Signal { Red, Amber, Green }
+
+pub fn signal_phase(tick:u32,x:i32,z:i32)->u32 {
+    (tick%SIGNAL_CYCLE + (x as u32*37+z as u32*53)%SIGNAL_CYCLE)%SIGNAL_CYCLE
+}
+pub fn vehicle_signal(phase:u32,east_west:bool)->Signal{
+    if east_west {
+        if (EAST_WEST_GREEN_START..EAST_WEST_GREEN_END).contains(&phase) {Signal::Green}
+        else if (EAST_WEST_GREEN_END..EAST_WEST_AMBER_END).contains(&phase){Signal::Amber}
+        else {Signal::Red}
+    } else if phase<NORTH_SOUTH_GREEN_END {Signal::Green}
+    else if phase<NORTH_SOUTH_AMBER_END {Signal::Amber}
+    else {Signal::Red}
+}
+pub fn pedestrian_signal(phase:u32)->Signal{
+    if (PEDESTRIAN_START..PEDESTRIAN_END).contains(&phase){Signal::Green}else{Signal::Red}
+}
+pub fn signalized(map:&Map,cell:usize)->bool {map.road[cell]&&map.road_mask(cell).count_ones()>=3}
+
+// Same pavement shape as web/src/street.ts. No waiting once a person is
+// already in the road: an amber/red transition must not strand them there.
+fn carriageway(map:&Map,cell:usize,point:(f32,f32))->bool{
+    if !map.road[cell]{return false;}
+    let (cx,cz)=map.center(cell);
+    let (x,z)=(point.0-cx,point.1-cz);
+    let (a,b)=(x.abs(),z.abs());
+    const ROAD:f32=3.6;const ROUND:f32=1.6;
+    let f=map.road_mask(cell);
+    let horizontal=f&(if x>0.0{2}else{8})!=0;
+    let vertical=f&(if z>0.0{4}else{1})!=0;
+    if a<ROAD&&b<ROAD{return true;}
+    if a<ROAD{return vertical;}
+    if b<ROAD{return horizontal;}
+    let corner=ROAD+ROUND;
+    horizontal&&vertical&&a<corner&&b<corner&&(a-corner).powi(2)+(b-corner).powi(2)>ROUND*ROUND
+}
+
+impl World {
+    /// A car may leave a junction it has already entered; otherwise it must
+    /// approach on green. Check the front bumper, not just the centre.
+    pub fn vehicle_signal_open(&self,from:(f32,f32),to:(f32,f32),direction:(f32,f32))->bool{
+        let length=direction.0.hypot(direction.1);
+        if length<0.0001{return true;}
+        let current=self.map.at(from.0,from.1);
+        let nose=(to.0+direction.0/length*2.0,to.1+direction.1/length*2.0);
+        let entering=|cell:usize|Some(cell)!=current&&signalized(&self.map,cell);
+        let Some(cell)=self.map.at(to.0,to.1).filter(|&k|entering(k))
+            .or_else(||self.map.at(nose.0,nose.1).filter(|&k|entering(k))) else{return true;};
+        self.approach_signal_open(cell,from)
+    }
+    /// Same phase decision for normal service trucks, which brake based on
+    /// their own longer front-bumper lookahead rather than a car's dimensions.
+    pub(crate) fn approach_signal_open(&self,cell:usize,from:(f32,f32))->bool{
+        if !signalized(&self.map,cell){return true;}
+        let (cx,cz)=self.map.center(cell);
+        let east_west=(from.0-cx).abs()>(from.1-cz).abs();
+        let (x,z)=self.map.xz(cell);
+        vehicle_signal(signal_phase(self.tick,x,z),east_west)==Signal::Green
+    }
+
+    /// Stop a walker only before stepping off the pavement of a signalized
+    /// junction. People in the carriageway can always finish crossing.
+    pub fn pedestrian_signal_open(&self,from:(f32,f32),to:(f32,f32))->bool{
+        let Some(cell)=self.map.at(to.0,to.1) else{return true;};
+        if !signalized(&self.map,cell)||!carriageway(&self.map,cell,to){return true;}
+        if self.map.at(from.0,from.1).is_some_and(|old|carriageway(&self.map,old,from)){return true;}
+        let (x,z)=self.map.xz(cell);
+        pedestrian_signal(signal_phase(self.tick,x,z))==Signal::Green
+    }
+}

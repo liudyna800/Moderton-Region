@@ -210,6 +210,33 @@ export class Interior {
     return f;
   }
 
+  private readonly classFronts=new Map<number,{cell:number;side:number}>();
+  /** Select one board wall for a whole classroom before placing any furniture.
+   * Prefer the end of the longer axis, solid partitions, never windows or doors. */
+  classroomFront(c:number,y:number):{cell:number;side:number}|null {
+    const f=this.outline(y),rid=f.room[c],room=f.rooms[rid];if(!room||room.kind!=='class')return null;
+    const key=y*this.layer+room.cells[0],known=this.classFronts.get(key);if(known)return known;
+    const centres=room.cells.map(c=>this.centre(c));
+    const mx=centres.reduce((n,p)=>n+p[0],0)/centres.length,mz=centres.reduce((n,p)=>n+p[1],0)/centres.length;
+    const wx=Math.max(...centres.map(p=>p[0]))-Math.min(...centres.map(p=>p[0]))+this.sx;
+    const wz=Math.max(...centres.map(p=>p[1]))-Math.min(...centres.map(p=>p[1]))+this.sz;
+    let best:{cell:number;side:number}|null=null,score=-Infinity;
+    for(const j of room.cells)if(this.present(j,y))for(let side=0;side<4;side++){
+      if(this.edge(f,j,y,side)!==1||this.wallDamage(j,y,side)==='fall')continue;
+      const [dx,dz]=DIR[side],[x,z]=this.centre(j);
+      const projection=(x-mx)*dx+(z-mz)*dz;
+      const lateral=Math.abs((x-mx)*dz-(z-mz)*dx);
+      // A board belongs at the end of the classroom, not midway along its side.
+      const value=projection*3+(dx?wx:wz)*.65-lateral*.55;
+      if(value>score){score=value;best={cell:j,side};}
+    }
+    // Rare narrow plans have no uninterrupted partition. A freestanding board
+    // by a solid exterior bay still uses the same classroom orientation.
+    if(!best){const j=room.cells.find(j=>this.present(j,y));if(j===undefined)return null;
+      const side=[0,1,2,3].find(s=>this.edge(f,j,y,s)===3)??0;best={cell:j,side};}
+    this.classFronts.set(key,best);return best;
+  }
+
   private plan(y: number): Floor {
     const f = this.outline(y);
     for (let c = 0; c < this.layer; c++) if (this.present(c, y)) {
@@ -721,6 +748,45 @@ export class Interior {
         if (use !== 'study') seat(0.36, -1);
       });
     };
+    const classroom=():void=>{
+      const front=this.classroomFront(c,y);if(!front)return;
+      const s=front.side,[dx,dz]=DIR[s],half=len((s+1)%4),across=len(s),head=Math.atan2(dx,dz);
+      const isFront=front.cell===c;
+      if(isFront){
+        // This board and the teacher's anchor are planned together. Do not
+        // let generic furniture placement choose a different orientation.
+        if(edges[s]===1) fit(()=>{board(s,0,C.board);put(s,-.7,.1,.035,.037,1.65,1.67,C.white);put(s,-.7,-.2,.035,.037,1.45,1.47,C.white);});
+        else fit(()=>{
+          // Freestanding board: opaque face and feet clear of the window.
+          put(s,-.9,.9,.55,.61,1.03,1.92,C.wood);
+          put(s,-.85,.85,.61,.625,1.08,1.87,C.board);
+          for(const u of [-.65,.65]){put(s,u-.035,u+.035,.58,.66,.02,1.03,C.steel);put(s,u-.22,u+.22,.54,.77,0,.05,C.steel,true);}
+          spot('work',s,0,1.12,0,false);
+        });
+      }
+      // Two parallel rows. Each desk, chair and pupil anchor is in the
+      // very same local frame as the chosen board (not the cell's north).
+      const uq=.44+(across-.44-OUTER)/2,vq=.44+(half-.44-OUTER)/2;
+      for(const row of isFront?[1]:[-1,1])for(const u of [-uq,uq]){
+        const v=half+row*vq-.15,seatV=v+.47;
+        fit(()=>{
+          const part=(u0:number,u1:number,v0:number,v1:number,h0:number,h1:number,color:number,solid=false,mat=In.Plain as number):void=>
+            this.put(f,c,y,s,u+u0,u+u1,v+v0,v+v1,h0,h1,color,mat,solid);
+          // School desk has an open knee space and four actual legs.
+          part(-.36,.36,-.25,.25,.72,.76,C.pine,true);
+          for(const a of [-.32,.28])for(const b of [-.21,.17])part(a,a+.04,b,b+.04,0,.72,C.dark);
+          part(-.18,.07,-.11,.09,.76,.778,C.white);
+          part(.13,.15,-.1,.08,.76,.772,C.blue);
+          // Backrest is at the rear of the seat, never on the pupil's face.
+          const sv=seatV-v;
+          part(-.19,.19,sv-.19,sv+.19,.41,.46,C.wood,false,In.Soft);
+          part(-.18,.18,sv+.16,sv+.195,.65,.88,C.wood);
+          for(const a of [-.16,.13]){part(a,a+.03,sv+.16,sv+.195,.46,.65,C.dark);for(const b of [-.16,.13])part(a,a+.03,sv+b,sv+b+.03,0,.41,C.dark);}
+          const reach=half-seatV;
+          f.spots.push({use:'study',x:cx+dx*reach-dz*u,z:cz+dz*reach+dx*u,y:base,heading:head,seated:true,floor:y,cell:c});
+        });
+      }
+    };
     const machine = (s: number, u: number, color: number): void => {
       put(s, u - 0.95, u + 0.95, 0, 0.85, 0, 0.12, C.black, true); put(s, u - 0.92, u + 0.92, 0.03, 0.8, 0.12, 0.95, color); const h = edges[s] === 1 ? 1.6 : 1.2; put(s, u - 0.75, u + 0.1, 0.12, 0.7, 0.95, h, C.steel); put(s, u + 0.35, u + 0.55, 0.3, 0.5, 0.95, 2.86, C.steel);
       put(s, u - 0.92, u + 0.92, 0.8, 0.81, 0.8, 0.86, C.yellow); put(s, u - 0.6, u - 0.05, 0.7, 0.72, h - 0.2, h - 0.05, C.screen, false, In.Screen); for (let k = 0; k < 5; k++) put(s, u + 0.2, u + 0.8, 0.8, 0.81, 0.25 + k * 0.09, 0.29 + k * 0.09, C.black);
@@ -820,8 +886,7 @@ export class Interior {
         place(walls, (s, u) => { put(s, u - 0.6, u + 0.6, 0, 0.42, 0.08, 0.86, C.white, true); put(s, u - 0.62, u + 0.62, 0, 0.44, 0.86, 0.9, C.steel); monitor(s, u - 0.25, 0.14, 0.9); for (let k = 0; k < 4; k++) put(s, u + 0.12 + k * 0.1, u + 0.18 + k * 0.1, 0.12, 0.2, 0.9, 1.02, GOODS[k]); });
         break;
       case 'class':
-        if (i === 0) place(inner, (s, u) => { board(s, u, C.board); put(s, u - 0.7, u + 0.1, 0.035, 0.037, 1.65, 1.67, C.white); put(s, u - 0.7, u - 0.2, 0.035, 0.037, 1.45, 1.47, C.white); }); else place(inner, books);
-        tables('study', C.pine, 4); picture();
+        classroom();
         break;
       case 'canteen': case 'dining':
         if (i === 0) { place(walls, (s, u) => counter(s, u, C.wood)); place(inner, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.2, 1.55, 1.58, C.wood); for (let k = 0; k < 9; k++) { put(s, u - 0.64 + k * 0.15, u - 0.57 + k * 0.15, 0.06, 0.13, 1.58, 1.76, GOODS[k % 7]); put(s, u - 0.62 + k * 0.15, u - 0.59 + k * 0.15, 0.08, 0.11, 1.76, 1.84, C.dark); } }); }
@@ -912,7 +977,7 @@ export class Interior {
       };
       let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
       if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>r.cells.some(c=>this.present(c,y)))}));
-      const preferences=act===8?[]:wanted[act]??[];
+      const preferences=act===8?[]:act===2&&this.b.style===12?['class','office','canteen','reception'] as RoomKind[]:wanted[act]??[];
       if(act===8){
         const usable=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind!=='stairs'&&r.kind!=='corridor'&&r.cells.some(c=>c!==this.stairs&&this.present(c,a.floor)))}));
         if(usable.some(a=>a.rooms.length))all=usable;

@@ -732,12 +732,13 @@ impl World {
 
     /// Local steering prefers forward progress and remembers heading, rather than flipping at every kerb.
     pub(crate) fn pedestrian_step(&self, i: usize, desired: Point, allow_lot: bool) -> Option<Point> {
-        if self.traffic.vehicles.is_empty() && self.service_cells.is_empty() && self.pedestrian_surface(i,desired,allow_lot) { return Some(desired); }
         let c = &self.people[i];let from=(c.x,c.z);
+        if !self.pedestrian_signal_open(from,desired) { return Some(from); }
+        if self.traffic.vehicles.is_empty() && self.service_cells.is_empty() && self.pedestrian_surface(i,desired,allow_lot) { return Some(desired); }
         let (dx,dz)=(desired.0-c.x,desired.1-c.z);let len=dx.hypot(dz);
         if len<0.0001{return Some(from);}
-        let legal=|p:Point|self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p);
-        if legal(desired){return Some(desired);}
+        let legal=|p:Point|self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p)&&self.pedestrian_signal_open(from,p);
+        if self.pedestrian_surface(i,desired,allow_lot)&&self.pedestrian_clear(from,desired){return Some(desired);}
         // A service truck and a passing car can block both sides. The alternative should
         // continue along a clear edge or across the empty apron, not bounce into the body.
         let side=if c.seed&1==0 {1.0}else{-1.0};
@@ -777,7 +778,7 @@ impl World {
         let side=if c.seed&1==0{1.0}else{-1.0};
         for angle in [0.55f32,1.0,1.55,2.1,2.8] {for sign in [side,-side] {
             let (s,q)=(angle*sign).sin_cos();let p=(c.x+dx*q-dz*s,c.z+dx*s+dz*q);
-            if clear(p)&&self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p){return Some(p);}
+            if clear(p)&&self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p)&&self.pedestrian_signal_open(from,p){return Some(p);}
         }}
         None
     }
@@ -800,6 +801,8 @@ impl World {
             if d < 0.35 { self.people[i].leg += 1; self.people[i].waited=0; continue; }
             let from = (c.x, c.z);
             let desired = (c.x + dx / d * 0.28f32.min(d), c.z + dz / d * 0.28f32.min(d));
+            // The normal signal wait must not be mistaken for a failed pickup.
+            if !self.pedestrian_signal_open(from,desired){return false;}
             if let Some(next) = self.pedestrian_step(i, desired, true) {
                 let c = &mut self.people[i];
                 c.heading = (next.0-from.0).atan2(next.1-from.1);
@@ -1079,6 +1082,7 @@ impl World {
         }
 
         let mut blocked = false;
+        let mut waiting_signal=false;
         if d > 1e-4 {
             let wanted = dx.atan2(dz);
             let delta = wanted - heading;
@@ -1112,7 +1116,8 @@ impl World {
                                 .is_some_and(|&other| other != h)
                     })
             });
-            blocked = no_exit
+            waiting_signal=on_street&&!self.vehicle_signal_open(at,next,(dx,dz));
+            blocked = waiting_signal || no_exit
                 || crossing.is_some_and(|k| {
                     self.traffic
                         .intersections
@@ -1154,7 +1159,7 @@ impl World {
 
         if blocked {
             t.speed = 0.0;
-            t.wait = t.wait.saturating_add(1);
+            if !waiting_signal {t.wait=t.wait.saturating_add(1);}
             if t.wait >= 600 {
                 self.traffic.vehicles[id].trip = Some(t);
                 self.finish_drive(id, false);

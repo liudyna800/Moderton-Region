@@ -581,6 +581,8 @@ impl World {
                         if c.waited >= 150 { c.waited = 0; self.repath(i); }
                         return;
                     };
+                    // A red signal is an ordinary wait, not a failed route.
+                    if next==(x,z)&&!self.pedestrian_signal_open((x,z),desired){return;}
                     (nx,nz) = next;
                     let moved = (nx-x).hypot(nz-z);
                     if (nx-desired.0).hypot(nz-desired.1) > 0.001 {

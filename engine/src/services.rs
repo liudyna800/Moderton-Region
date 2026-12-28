@@ -1211,6 +1211,8 @@ impl World {
         let mut top = most;
         let (mut at, mut s, mut last) = ((t.x, t.z), 0.0f32, None::<f32>);
         let mut free = f32::MAX;
+        let emergency=matches!(t.duty,Fire|Medic|Police);
+        let mut waiting_signal=false;
         let mut probe = 1.0f32;
         let here = self.map.at(t.x, t.z);
         for k in t.next as usize..t.way.len() {
@@ -1236,15 +1238,23 @@ impl World {
                     let ends = [c.half - 1.1, 0.0, 1.1 - c.half];
                     ends.iter().any(|e| (c.x + c.sin * e - q.0).hypot(c.z + c.cos * e - q.1) < if tight { 2.0 } else { 2.2 })
                 });
-                let cell = self.map.at(q.0, q.1).filter(|&c| probe >= half && t.wait < 200 && Some(c) != here && self.map.road[c] && self.map.road_mask(c).count_ones() > 2);
+                let cell = self.map.at(q.0, q.1).filter(|&c| probe >= half && Some(c) != here && self.map.road[c] && self.map.road_mask(c).count_ones() > 2);
                 if let Some(c) = cell {
-                    // One at a time over a crossing.
-                    match self.services.crossings.get(&c) {
-                        Some(&id) if id != t.id => free = (probe - half - 1.6).max(0.0),
-                        None if probe < half + 3.0 + t.v * t.v / (2.0 * BRAKE) => {
-                            self.services.crossings.insert(c, t.id);
+                    // Civilian construction, delivery and maintenance trucks
+                    // obey the same signals. Emergency responders may proceed
+                    // but still yield to other vehicles and pedestrians.
+                    if !emergency&&!self.approach_signal_open(c,(t.x,t.z)){
+                        free=(probe-half-1.0).max(0.0);
+                        waiting_signal=true;
+                    }else if t.wait<200{
+                        // One at a time over a crossing.
+                        match self.services.crossings.get(&c) {
+                            Some(&id) if id != t.id => free = (probe - half - 1.6).max(0.0),
+                            None if probe < half + 3.0 + t.v * t.v / (2.0 * BRAKE) => {
+                                self.services.crossings.insert(c, t.id);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 if hit && free == f32::MAX && !(probe < half - 0.5 && tight) {
@@ -1262,7 +1272,10 @@ impl World {
             top = top.min((2.0 * BRAKE * s).sqrt().max(0.06));
         }
         // The final body clearance still applies when a long queue starts moving again.
-        if squeeze {
+        if waiting_signal{
+            top=top.min((2.0*BRAKE*free).sqrt());
+            if free<0.05{top=0.0;}
+        }else if squeeze {
             top = top.min(0.4);
             free = free.min(1e6);
         } else if free < f32::MAX {
@@ -1272,8 +1285,9 @@ impl World {
             }
         }
         let held = t.wait;
-        t.wait = if free == f32::MAX { t.wait.saturating_sub(4) } else if top < 0.05 { t.wait.saturating_add(1) } else { t.wait };
+        t.wait = if waiting_signal||free == f32::MAX { t.wait.saturating_sub(4) } else if top < 0.05 { t.wait.saturating_add(1) } else { t.wait };
         t.v = if top > t.v { (t.v + PULL).min(top) } else { top.max(t.v - 2.0 * BRAKE) };
+        if waiting_signal{t.v=t.v.min(free);}
         let mut left = t.v;
         let old = (t.x, t.z);
         let (next, yaw) = (t.next, t.yaw);
@@ -1317,7 +1331,7 @@ impl World {
             (t.x,t.z,t.next,t.yaw,t.v)=(old.0,old.1,next,yaw,0.0);t.wait=held.saturating_add(1);return false;
         }
         // Frontier construction depends on the legacy low-speed recovery while its roads are still being laid.
-        if self.frontier && squeeze {
+        if self.frontier && squeeze && !waiting_signal {
             t.wait=SQUEEZE;
             if (t.x-old.0).hypot(t.z-old.1)>0.01 && near.iter().all(|c|gap(now,c)>=2.0){t.wait=0;}
             return t.next as usize>=t.way.len();
@@ -1332,7 +1346,7 @@ impl World {
             t.wait = held.saturating_add(1);
             return false;
         }
-        if squeeze {
+        if squeeze&&!waiting_signal {
             if (t.x-old.0).hypot(t.z-old.1)>0.01 && near.iter().all(|c|gap(now,c)>=2.0){t.wait=0;}
             else{t.wait=held.saturating_add(1);}
         }
@@ -2270,6 +2284,24 @@ pub fn open_window(glass: u8, scar: u8) -> bool {
 #[cfg(test)]
 mod sidewalk_tests {
     use super::*;
+    #[test]
+    fn maintenance_truck_obeys_red_then_proceeds_without_abandoning_trip(){
+        use crate::signals::{signal_phase,SIGNAL_CYCLE};
+        let mut w=World::new(64,7);
+        let cell=w.map.idx(25,27).unwrap();w.map.road[cell]=true;
+        for d in 0..4{let a=w.map.step(cell,d).unwrap();w.map.road[a]=true;}
+        let (x,z)=w.map.center(cell);let (cx,cz)=w.map.xz(cell);
+        let offset=signal_phase(0,cx,cz);
+        w.tick=(SIGNAL_CYCLE+210-offset)%SIGNAL_CYCLE;
+        let mut t=Trip{id:99,duty:Supply,phase:Out,base:0,target:0,crew:vec![],road:cell as u32,aim:(x,z+12.0),way:vec![(x,z+12.0)],next:0,x,z:z-12.0,yaw:0.0,bay:0,load:0,timer:0,step:0,rounds:0,v:0.0,wait:0};
+        for _ in 0..80{w.services.crossings.clear();assert!(!w.steer(&mut t,1.1));}
+        assert!(t.z<=z-6.0-World::half(Supply)+0.01,"truck must not cover the crossing: {}",t.z-z);
+        assert!(t.wait<10,"red does not count as a jam");
+        w.tick=(SIGNAL_CYCLE+0-offset)%SIGNAL_CYCLE;
+        let mut arrived=false;
+        for _ in 0..160{w.services.crossings.clear();if w.steer(&mut t,1.1){arrived=true;break;}}
+        assert!(arrived,"ordinary truck resumes its route on green");
+    }
     #[test]
     fn pedestrian_walks_around_a_service_van_at_the_kerb() {
         let mut w=World::new(192,7);w.populate(1,1,600);

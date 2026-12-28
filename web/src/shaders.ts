@@ -1,3 +1,4 @@
+import { SIGNAL_GLSL } from './signals';
 import { CELL } from './protocol';
 import { KERB, ROAD, ROUND } from './street';
 /** World data shared by every 3D material. */
@@ -104,7 +105,8 @@ void main(){
     if(ns_||ew){alb=mix(alb,vec3(worn),(1.-smoothstep(.07,.07+aa,mid))*step(fract(along/6.),.5));
      alb=mix(alb,vec3(worn),(1.-smoothstep(.05,.05+aa,abs(mid-3.25)))*.8);}
     if(arms>=3){bool ax=a.x>a.y;vec2 s=ax?q:q.yx;bool arm=ax?(q.x>0.?E:W):(q.y<0.?N:S);
-     if(arm&&abs(s.x)>4.1&&abs(s.x)<5.7&&abs(s.y)<3.4&&fract(s.y+.25)<.5)alb=vec3(worn+.08);}
+     if(arm&&abs(s.x)>4.1&&abs(s.x)<5.7&&abs(s.y)<3.4&&fract(s.y+.25)<.5)alb=vec3(worn+.08);
+     if(arm&&abs(s.x)>5.78&&abs(s.x)<5.98&&abs(s.y)<3.3&&((ax?s.y:-s.y)*sign(s.x)<0.))alb=vec3(worn+.17);}
     vec2 m=vec2(c)*${CELL}.+${CELL / 2}.+vec2(1.7,-1.1);float md=length(w-m);if(h21(vec2(c))>.72&&md<.42)alb=vec3(.05)*(md>.36?1.8:1.+step(.5,fract(w.x*9.)));}
   }else{
    // Pavers in running bond with a stone kerb along the road.
@@ -375,6 +377,11 @@ void main(){
   alb=facade(alb,q,1.5)*mix(.58,.085,plume)*mix(1.,.19,smoothstep(.12,.94,rim));
   alb=mix(alb,vec3(.036,.028,.023)*(.5+grit),smoothstep(.88,.99,rim));
  }
+ else if(v_mat==22){
+  float u=v_uv.x/.52,px=fwidth(u),seam=min(fract(u),1.-fract(u));
+  float rib=1.-smoothstep(.018,.085+px*.35,seam);
+  alb*=mix(.96,mix(.91,1.18,rib),1.-smoothstep(.12,.6,px));
+ }
  else if(v_mat==19)alb=facade(alb,q,v_uv.y);
  else if(v_mat==20){float px=fwidth(q.x)+fwidth(q.y);vec2 t=fract(q/.4);alb*=(.86+.24*h21(floor(q/.4)))*mix(1.,mix(.6,1.,smoothstep(0.,.04,min(min(t.x,1.-t.x),min(t.y,1.-t.y)))),1.-smoothstep(.05,.25,px));}
  else if(v_mat==1)alb=mix(vec3(.20,.20,.205),alb*.5,.3)*(.8+.4*ns(q*.9));
@@ -445,7 +452,9 @@ void main(){
   float h=child?.68:(fem?.94:1.)*(.96+r1(seed,9u)*.09);p*=h;
   if(child&&limb==1)p.xz*=1.12;
   p*=u_big;
-  if(anim==7)p.y-=.4;
+  // Anchor the hip at the actual seat height after character scaling. A child
+  // must sit ON the chair, not sink by the adult vertical displacement.
+  if(anim==7)p.y+=(.46-.9*h)*u_big;
   if(down){p=vec3(p.x,p.z+.14+(held?.78:0.),-p.y+.9);n=vec3(n.x,n.z,-n.y);}
   vec3 skin=mix(vec3(.93,.76,.64),vec3(.55,.38,.28),r1(seed,1u)*r1(seed,1u));
   vec3 hair=mix(vec3(.13,.09,.07),vec3(.62,.45,.24),r1(seed,2u)*r1(seed,2u));
@@ -472,7 +481,7 @@ layout(location=0) in vec3 a_p;layout(location=1) in vec3 a_n;layout(location=2)
 layout(location=3) in vec4 a_pos;layout(location=4) in vec4 a_scale;layout(location=5) in vec4 a_col;
 uniform mat4 u_vp;uniform float u_clock,u_nightV;uniform int u_wind;
 out vec3 v_p;out vec3 v_n;out vec3 v_c;flat out float v_glow;
-${WORLD}
+${WORLD}${SIGNAL_GLSL}
 void main(){vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5);v_glow=0.;
  if(int(a_tag.y+.5)==12){float g=u_clock*40.;p.xy=mat2(cos(g),sin(g),-sin(g),cos(g))*p.xy;}
  p*=a_scale.xyz;
@@ -484,6 +493,13 @@ void main(){vec3 p=a_p,n=a_n;int slot=int(a_tag.x+.5);v_glow=0.;
  if(slot==14)v_c=vec3(.93,.02,.025);
  if(slot==15||slot==16){v_c=slot==15?vec3(.06,.25,.8):vec3(.9,.42,.03);if(a_col.a>1.5)v_glow=step(.0,sin(u_clock*13.+a_p.x*3.))*3.5;}
  if(slot==17)v_c=vec3(.82,.8,.1);if(slot==18)v_c=vec3(.6,.05,.04);
+ if(slot>=19&&slot<=23){
+  uint t=signalPhase(ivec2(floor(a_pos.xz/${CELL}.)));
+  bool walk=walkSignal(t);
+  bool signalOn=slot<=21?carSignal(t,abs(s)>.5)==slot-19:slot==23?walk:!walk;
+  vec3 lens=slot==19||slot==22?vec3(.98,.045,.025):slot==20?vec3(1.,.58,.035):vec3(.035,.95,.24);
+  v_c=lens*(signalOn?1.:.14);if(signalOn)v_glow=2.9;
+ }
  if(slot==7&&a_col.a>.5&&(a_col.a<1.5||(street(ivec2(a_pos.xz/${CELL}.))&32u)!=0u))v_glow=u_nightV*6.;
  v_n=n;v_p=a_pos.xyz+p;gl_Position=u_vp*vec4(v_p,1.);}`;
 

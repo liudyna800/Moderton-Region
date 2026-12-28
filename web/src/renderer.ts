@@ -4,7 +4,7 @@ import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
 import { RoomLights } from './room-lights';
 import { SOUND } from './protocol';
-import { carriageway, KERB, lampAt, writeStreets } from './street';
+import { carriageway, KERB, lampAt, signalsAt, writeStreets } from './street';
 import { fireVents, smokeSources, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
@@ -135,7 +135,7 @@ export class Renderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     for (const step of [1, 2, 4]) this.grids.push(this.grid(step));
-    const build = { ...serviceModels(), person: models.person(), personFar: models.personFar(), car: models.car(), tank: models.tank(), drone: models.drone(), missile: models.missile(), chunk: models.chunk(), broadleaf: models.broadleaf(), conifer: models.conifer(), broadleafFar: models.broadleafFar(), coniferFar: models.coniferFar(), lamp: models.lamp() };
+    const build = { ...serviceModels(), person: models.person(), personFar: models.personFar(), car: models.car(), tank: models.tank(), drone: models.drone(), missile: models.missile(), chunk: models.chunk(), broadleaf: models.broadleaf(), conifer: models.conifer(), broadleafFar: models.broadleafFar(), coniferFar: models.coniferFar(), lamp: models.lamp(), signal:models.trafficSignal() };
     for (const [name, m] of Object.entries(build)) {
       const vbo = gl.createBuffer()!, data = new Float32Array(m.data);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -725,13 +725,14 @@ export class Renderer {
     const gl = this.gl;
     c.propsDirty = false;
     this.freeProps(c);
-    const lists: Record<string, number[]> = { broadleaf: [], conifer: [], lamp: [], chunk: [] };
+    const lists: Record<string, number[]> = { broadleaf: [], conifer: [], lamp: [], signal:[], chunk: [] };
     const n = this.size;
     for (let z = c.z * CHUNK; z < (c.z + 1) * CHUNK; z++) for (let x = c.x * CHUNK; x < (c.x + 1) * CHUNK; x++) {
       const v = this.cells[z * n + x], kind = v & 255, f = (v >> 8) & 255;
       if (f & 16) {
         const l = lampAt(f, x, z);
         if (l) lists.lamp.push(l.x, this.ground(l.x, l.z) + KERB, l.z, l.yaw, 1, 1, 1, 0, 0, 0, 0, 2);
+        for(const l of signalsAt(f,x,z))lists.signal.push(l.x,this.ground(l.x,l.z)+KERB,l.z,l.yaw,1,1,1,0,0,0,0,1);
         continue;
       }
       if (kind === 8) {
@@ -983,14 +984,14 @@ export class Renderer {
       }
     };
     const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {
-      p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night);
+      p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night).u('u_signalTick',this.words[0]);
       this.bindWorld(p);
       for (const { c, dist } of list) {
         if (dist > reach) continue;
         if (c.propsDirty) this.buildProps(c);
         for (const q of c.props) {
-          if (q.model === this.models.lamp && dist > 260) continue;
-          p.i('u_wind', q.model === this.models.lamp ? 0 : 1);
+          if ((q.model===this.models.lamp||q.model===this.models.signal)&&dist>260)continue;
+          p.i('u_wind', q.model===this.models.lamp||q.model===this.models.signal?0:1);
           const { model, vao } = q.far && dist >= full ? q.far : q;
           gl.bindVertexArray(vao);
           gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, q.count);

@@ -192,9 +192,19 @@ export class Occupants {
     // Search the assigned room first. A different chair is not a different resident.
     let own=i.spotsOnFloor(desired).filter(s=>primary.includes(s.cell));
     if(act===Act.Work||act===Act.Study){const good=own.filter(s=>i.fit(s.cell,s.floor));if(good.length)own=good;}
+    if(i.b.style===12&&(act===Act.Work||act===Act.Study)){
+      const use=act===Act.Work?'work':'study';
+      // Fill the assigned classroom first, then other suitable work/lesson
+      // anchors; a teacher should not occupy a pupil desk or vice versa.
+      let s=pick(own.filter(p=>p.use===use));if(s)return s;
+      for(const y of [desired,...Array.from({length:i.top+1},(_,n)=>n).filter(n=>n!==desired)]){
+        s=pick(i.spotsOnFloor(y).filter(p=>p.use===use));if(s)return s;
+      }
+      own=own.filter(p=>p.use!=='study'&&p.use!=='work');
+    }
     const wants=act===Act.Shelter?((h&3)===0?['sit','stand']:['stand','sit']):(WANTS[act]??[]);
     for(const use of wants){const s=pick(own.filter(p=>p.use===use),act===Act.Shelter&&use==='stand');if(s)return s;}
-    if(act!==Act.Shelter){const s=pick(own);if(s)return s;}
+    if(act!==Act.Shelter){const s=pick(act===Act.Study?own.filter(p=>p.use!=='work'):i.b.style===12&&act===Act.Work?own.filter(p=>p.use!=='study'):own);if(s)return s;}
     const standing=(cells:number[],y:number):Spot|null=>{
       if(!cells.length)return null;const start=h%cells.length;
       for(let n=0;n<cells.length;n++){const c=cells[(start+n)%cells.length];const s=pick(i.standingSpots(c,y),true);if(s)return s;}
@@ -210,7 +220,7 @@ export class Occupants {
       const chairs=i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)&&p.seated);
       if(act===Act.Shelter&&(h&3)===0){s=pick(chairs);if(s)return s;}
       s=standing(cells,y);if(s)return s;
-      s=pick(i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)));if(s)return s;
+      s=pick(i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)&&(act!==Act.Study||p.use!=='work')&&(i.b.style!==12||act!==Act.Work||p.use!=='study')));if(s)return s;
     }
     return null;
   }

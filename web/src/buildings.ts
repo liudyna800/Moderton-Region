@@ -4,6 +4,7 @@ import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
 import { writeFarmLandscape } from './farm-landscape';
 import { writeParking } from './parking-landscape';
+import { housingFinishFor, writeHousingAccents } from './housing-facades';
 import { bowedPlate, heap, tornPlate } from './wreck';
 
 
@@ -89,7 +90,8 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const nx = b.w * 2, nz = b.d * 2;
   const sx = (b.w * CELL - 2 * INSET) / nx, sz = (b.d * CELL - 2 * INSET) / nz;
   const x0 = b.x * CELL + INSET, z0 = b.z * CELL + INSET, x1 = x0 + sx * nx, z1 = z0 + sz * nz;
-  const y0 = b.y, h = hash(b.seed), wall = wallColor(b.style, b.seed);
+  const theme=housingFinishFor(b);
+  const y0 = b.y, h = hash(b.seed), wall = theme?.wall??wallColor(b.style, b.seed);
   const built = b.progress >= 1;
   if (b.style === 29) {
     if (built) writeParking(m,b,far);
@@ -604,17 +606,18 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     // they are flush with pavement and do not introduce collision obstacles.
     for(const a of [-w,w-.16])box(a,a+.16,1.53,2.38,.055,.066,accent,Mat.Concrete);
   }
+  if(theme&&inside)writeHousingAccents(m,b,inside,{x0,z0,sx,sz,nx,nz,floors},theme,far);
   switch (b.style) {
     case 0: {
       if (solid) {
-        pitchedRoof(x1,z1,2.1,TILE[h % TILE.length]);
+        pitchedRoof(x1,z1,theme?.rise??2.1,theme?.roof??TILE[h % TILE.length]);
         if (roofed(x0+1.2,z0+1.4)) m.box(x0 + 1.2, top + 0.6, z0 + 1.4, x0 + 1.9, top + 2.9, z0 + 2.1, rgb(0x8c5a48), Mat.Concrete);
       }
       porch(1.1, 2.1);
       break;
     }
     case 1: case 2: {
-      parapet(m, b, at, floors, x0, z0, sx, sz, top, wall);
+      parapet(m, b, at, floors, x0, z0, sx, sz, top, theme?.trim??wall);
       if (roofed(cx - 2, cz - 2)) m.box(cx - 3, top, cz - 3, cx, top + 2.4, cz - 0.5, CONCRETE, Mat.Concrete);
       balconies(m, has, b, nx, nz, floors, x0, z0, sx, sz, y0);
       units(3);
@@ -1174,7 +1177,7 @@ function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number,
 function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => boolean, b: Building, nx: number, nz: number, floors: number, x0: number, z0: number, sx: number, sz: number, y0: number): void {
   const side = b.side, color = b.style === 1 ? rgb(0x9fb0b5) : rgb(0xdadfe2);
   const alongX = side % 2 === 0;
-  const refined=b.kind===b.style&&(b.kind===1||b.kind===2)&&b.integrity>=.99&&b.modules.every(v=>v===1||v===0)&&b.scars.every(v=>v===0);
+  const refined=(b.kind===b.style&&(b.kind===1||b.kind===2)||housingFinishFor(b)!==undefined)&&b.integrity>=.99&&b.modules.every(v=>v===1||v===0)&&b.scars.every(v=>v===0);
   for (let y = 1; y < floors; y++) for (let k = 0; k < (alongX ? nx : nz); k += 3) {
     const x = alongX ? k : side === 1 ? nx - 1 : 0, z = alongX ? (side === 2 ? nz - 1 : 0) : k;
     if (!has(x, y, z) || Interior.of(b)?.breached(z * nx + x, y, side) || Interior.of(b)?.blank(z * nx + x, y)) continue;

@@ -210,13 +210,25 @@ impl World {
             return Some(CITY_HALL);
         }
         if housing < people * 1.08 + 4.0 {
-            return Some(match people as u32 {
+            let baseline = match people as u32 {
                 0..=250 => HOUSE,
                 251..=2500 if hash(c.buildings.len() as u32) % 3 != 0 => APARTMENT,
                 0..=2500 => HOUSE,
                 _ if hash(c.buildings.len() as u32) % 3 == 0 => APARTMENT,
                 _ => TOWER,
-            });
+            };
+            if !has_housing_catalog(&self.defs) { return Some(baseline); }
+            // Preserve the established density mix, but make each district
+            // choose a varied set of residential floorplans and appearances.
+            // No extra population or construction slots are allocated.
+            let sample=hash(c.seed ^ (c.buildings.len() as u32).wrapping_mul(0x9e3779b9));
+            let options:&[u8]=match baseline {
+                HOUSE=>&[HOUSE,COTTAGE,DUPLEX,TOWNHOUSE],
+                APARTMENT if people>=800. && sample%13==0 =>&[PANEL_TWELVE,COMPLEX_TOWER,POINT_TOWER,PANORAMA],
+                APARTMENT=>&[APARTMENT,BRICK_LOWRISE,PANEL_FIVE,PANEL_NINE,COURTYARD_HOME,MODERN_COMPLEX],
+                _=>&[TOWER,PANEL_TWELVE,COMPLEX_TOWER,POINT_TOWER,PANORAMA],
+            };
+            return Some(options[((sample>>8) as usize)%options.len()]);
         }
         // A small town needs a first response network before extra offices.
         for (kind, threshold, per) in [

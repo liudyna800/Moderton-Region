@@ -9,6 +9,7 @@ import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, type Metric }
 /** Moderton Region: the god game on top of Moderton Engine. */
 import { EventKind, ModertonEngine, Shot, Subject, type CameraMode, type GameEvent, type Hit, type Quality } from './index';
 import { Terrain } from './engine';
+import { BUILDINGS, DEFAULT_MOTOR_KINDS, DEFAULT_HOUSING_KINDS, resolveBuildingKind, buildingName, fillBuildingPicker } from './building-catalog';
 
 const $ = <T extends HTMLElement>(q: string): T => document.querySelector<T>(q)!;
 const all = (q: string): HTMLButtonElement[] => [...document.querySelectorAll<HTMLButtonElement>(q)];
@@ -18,8 +19,8 @@ const num = (v: number): string => Math.round(v).toLocaleString('ru');
 const percent = (v: number): string => `${Math.round(v * 100)}%`;
 const safe = (s: unknown): string => String(s ?? '—').replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
-const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов', 'Автозавод', 'Автосалон', 'Парковка'];
-let motorKinds = [27, 28, 29];
+let motorKinds: readonly number[] = DEFAULT_MOTOR_KINDS, housingKinds: readonly number[] = DEFAULT_HOUSING_KINDS;
+const nameOfBuilding = (b: { kind?: number; style?: number }): string | undefined => buildingName(b, motorKinds, housingKinds);
 const ACTS: Record<string, string> = { Home: 'дома', Sleep: 'спит', Work: 'работает', Eat: 'ест', Shop: 'в магазине', Leisure: 'отдыхает', Study: 'учится', Heal: 'лечится', Shelter: 'прячется', Repair: 'чинит окна', Build: 'строит', Visit: 'в гостях', Cook:'готовит еду', Wash:'умывается', Bathe:'моется', Clean:'убирает дома', Dishes:'моет посуду', Read:'читает', Relax:'отдыхает дома', Laundry:'стирает бельё', Plants:'ухаживает за растениями', Walk:'гуляет пешком', Phone:'сидит в телефоне' };
 const AIMS: Record<string, string> = { home: 'найти жильё', play: 'играть с друзьями', school: 'закончить школу', rest: 'спокойная старость', job: 'найти работу', car: 'купить машину', love: 'найти любовь', child: 'завести ребёнка', money: 'накопить денег', skill: 'стать мастером', friends: 'чаще видеть друзей' };
 const PARKS = ['Парк с фонтаном', 'Детская площадка', 'Спортплощадка', 'Парк с прудом', 'Цветочный сквер'];
@@ -67,11 +68,13 @@ const TOOLS: Record<string, Tool> = {
     if (await engine.foundCity(c.country, h.x, h.z, frontier ? 24 : 600) < 0) say('Здесь не хватает ровной свободной земли');
   } },
   build: { name: 'Здание', hint: 'Выбери здание и нажми на место', use: async (h) => {
+    const actualKind = resolveBuildingKind(kind, motorKinds, housingKinds);
+    if (actualKind === undefined) return say('Этот тип здания пока недоступен');
     const c = await near(h);
     if (frontier && !c) return say('Сначала высади жителей через «Стройка → Люди»');
     const owner = (await engine.describe(Subject.Cell,h.cell))?.city;
     const id = owner >= 0 ? owner : c?.id ?? -1;
-    if (!await engine.build(kind >= 27 ? motorKinds[kind - 27] : kind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
+    if (!await engine.build(actualKind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
     else if (id>=0) say('Стройплощадка готова. Жители достроят здание.');
   } },
   road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {
@@ -233,7 +236,7 @@ async function house(id: number, focus = false): Promise<void> {
   const parkName = b.style === 21 ? PARKS[hash(engine.renderer.buildings.get(id & 0xfffff)?.seed ?? 0) % 5] : null;
   if (b.owner) rows.push(['Владелец', b.owner]);
   if (b.locked) rows.push(['Вход', 'Закрыто']);
-  card(parkName ?? BUILDINGS[b.style >= 27 ? b.style : b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : [], false,
+  card(parkName ?? nameOfBuilding(b) ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : [], false,
     { key: 'building:'+id, metrics: buildingMetrics(b), refresh: () => house(id) });
 }
 async function vehicle(id: number): Promise<void> {
@@ -249,11 +252,11 @@ async function vehicle(id: number): Promise<void> {
     Promise.all(v.passengers.map((h: number) => engine.describe(Subject.Citizen, h))),
   ]);
   if (token !== cardEpoch) return;
-  const rows: Row[] = [['Владелец', owner?.name ?? BUILDINGS[owner?.style] ?? 'Муниципалитет'],
+  const rows: Row[] = [['Владелец', owner?.name ?? (owner ? nameOfBuilding(owner) : undefined) ?? 'Муниципалитет'],
     ['Состояние', v.parked ? 'на стоянке' : v.stalled ? 'остановилась вне парковки' : 'в пути'],
     ['Пассажиры', riders.map((p) => p?.name).filter(Boolean).join(', ') || 'нет']];
   if (driver) rows.push(['Водитель', driver.name]);
-  if (goal) rows.push(['Куда едет', BUILDINGS[goal.style] ?? BUILDINGS[goal.kind] ?? 'Здание']);
+  if (goal) rows.push(['Куда едет', nameOfBuilding(goal) ?? 'Здание']);
   card(`Машина №${id}`, rows, [
     { label: 'Показать на карте', run: () => look(v.x, v.z) },
     ...(v.driver ? [{ label: 'О водителе', run: () => citizen(v.driver) }, { label: 'Глазами водителя', run: () => person(v.driver, false) }] : []),
@@ -357,7 +360,10 @@ async function ready(): Promise<void> {
   endTalk(false); known.clear(); scripts.clear(); invalidateBubbles();
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
   frontier = w.frontier;
-  motorKinds = w.motorKinds;
+  motorKinds = w.motorKinds ?? DEFAULT_MOTOR_KINDS;
+  housingKinds = w.housingKinds ?? [];
+  if (resolveBuildingKind(kind, motorKinds, housingKinds) === undefined) kind = 1;
+  fillBuildingPicker($<HTMLSelectElement>('#kind'), kind, motorKinds, housingKinds);
   setup(false);
   $('#save').hidden=false;
   engine.setMode(frontier ? 'pixel' : 'iso');
@@ -507,7 +513,7 @@ async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promi
   const current = await engine.describe(Subject.Citizen,id);
   if (token !== talkSerial) return;
   if (!canSpeak(current)) { closeCard(); return say('Разговор прерван: житель недоступен'); }
-  const reply = answer(topic, current, { job: job ? BUILDINGS[job.style >= 27 ? job.style : job.kind] ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
+  const reply = answer(topic, current, { job: job ? nameOfBuilding(job) ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
   const rows: Row[] = [...said, ['Ты', ASK.find((a) => a[0] === topic)![1]], [p.name.split(' ')[0], reply]].slice(-8) as Row[];
   card(p.name, rows, topic === 'bye' ? [{ label: 'О жителе', run: () => citizen(id) }] : ASK.map(([t, label]) => ({ label, run: () => talk(id, t, rows) })), true);
   if (topic === 'bye') endTalk();
@@ -614,8 +620,8 @@ async function launch(fresh:boolean):Promise<void> {
 }
 $('#create').onclick=()=>void launch(true);
 $('#fresh').onclick=()=>void launch(false);
-$<HTMLSelectElement>('#kind').innerHTML = BUILDINGS.map((n, k) => `<option value="${k}"${k === kind ? ' selected' : ''}>${n}</option>`).join('');
-$('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value); };
+fillBuildingPicker($<HTMLSelectElement>('#kind'), kind);
+$('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value); if (tool === 'build') say(`${BUILDINGS[kind]}: нажми на свободное место рядом с дорогой`); };
 
 const pad = $('#stick'), knob = $('#knob');
 const steer = (x: number, y: number): void => { engine.controls.stick.x = x; engine.controls.stick.y = y; knob.style.transform = `translate(${x * 34}px,${y * 34}px)`; };

@@ -18,7 +18,7 @@ h1{letter-spacing:-.4px}h1 small{margin-left:6px;letter-spacing:0}
 #groups #states svg{color:#8dcaff}
 #groups #views[aria-pressed=false] svg{color:#bfafff}
 #tray{align-items:center}
-#kind{max-width:90vw}
+#kind{width:min(285px,90vw);max-width:90vw;text-overflow:ellipsis;font-weight:600}
 #modes{position:fixed;bottom:calc(76px + var(--base));left:50%;transform:translateX(-50%)}
 #layer{position:fixed;right:max(12px,env(safe-area-inset-right));top:76px;width:48px;padding:10px}
 #layer[aria-pressed=true]{background:var(--y)}
@@ -68,7 +68,7 @@ aside h2{margin:0;font-size:16px}
  #menu{padding:6px}
  #groups button,#tools button,#modes button{min-height:46px;width:min(14vw,68px);font-size:11px}
  #panel svg,#modes svg{width:20px;height:20px;margin-bottom:1px}
- #kind{max-width:150px}
+ #kind{width:auto;max-width:min(255px,42vw)}
  #card{top:65px;max-height:calc(100dvh - 140px)}
  #note{top:68px;font-size:12px;padding:6px 10px}
 }

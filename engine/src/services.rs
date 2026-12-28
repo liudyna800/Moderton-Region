@@ -1,5 +1,5 @@
 //! City crews. Residents ride out from their workplace, do the job on foot and ride back.
-use crate::catalog::{kind::*, MATERIALS};
+use crate::catalog::{kind::*, MATERIALS, Role};
 use crate::destruction::Stage;
 use crate::map::terrain;
 use crate::people::WALK;
@@ -620,6 +620,18 @@ impl World {
         first.max(self.decision(i).1) + p.days * p.left as f32 / p.total.max(1) as f32 * self.pace(i)
     }
 
+    /// Temporary weatherproofing protects residents and essential civilian
+    /// public services first. This never authorizes work in an unsafe site.
+    fn urgent_boarding(&self, i: usize) -> bool {
+        matches!(self.def(&self.buildings[i]).role, Role::Home | Role::Hospital | Role::School
+            | Role::Fire | Role::ThermalPower | Role::NuclearPower)
+    }
+
+    fn board_materials(&self, i: usize) -> bool {
+        self.cities.get(self.buildings[i].city.wrapping_sub(1) as usize)
+            .is_some_and(|c| c.stock[MATERIALS] >= Self::job_price(4).0)
+    }
+
     /// Jobs for the next shift and the pause after it.
     fn shift(&self, h: Handle) -> (u32, u32) {
         let i = slot(h);
@@ -629,6 +641,11 @@ impl World {
             let g = self.buildings[i].grid();
             let open = (0..g.nx * g.nz * g.floors).filter(|&j| self.jobs(i, j)[2] > 0).count() as f32;
             let days = (p.first - (self.tick - p.since) as f32 / day).max(0.4);
+            if self.urgent_boarding(i) {
+                // A crew focuses its shift on closing the remaining openings,
+                // but each bay still needs a worker, a walk and real materials.
+                return (open.ceil().clamp(6.0, 48.0) as u32, (day * 0.05) as u32);
+            }
             return ((open / (days * 2.0)).ceil().clamp(6.0, 24.0) as u32, (day * 0.3) as u32);
         }
         let days = p.days * self.pace(i);
@@ -650,6 +667,7 @@ impl World {
             return None;
         }
         let state = self.repair_state(i);
+        if state == 4 && !self.board_materials(i) { return None; }
         if state == 3 && self.buildings[i].fault == u32::MAX {
             let e = self.entry(i);
             return (!self.services.claims.contains(&(h, e))).then_some((e, 3));
@@ -733,7 +751,7 @@ impl World {
             return false;
         }
         let (goods, wages) = if state == 3 && self.buildings[i].fault == u32::MAX { (1.0, 60.0) } else { Self::job_price(state) };
-        if goods > 0.0 && self.cities[k].stock[MATERIALS] < goods && state != 4 {
+        if goods > 0.0 && self.cities[k].stock[MATERIALS] < goods {
             return false;
         }
         let goods = goods.min(self.cities[k].stock[MATERIALS]);
@@ -849,11 +867,16 @@ impl World {
                 if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) && b.integrity() > 0.35 {
                     bases.entry((b.city, b.kind)).or_default().push(h);
                 }
-                if self.needs_repair(i) && (self.cities[b.city as usize - 1].stock[MATERIALS] >= 3.0 || matches!(self.repair_state(i), 2 | 4 | 5)) {
+                let state = self.repair_state(i);
+                let urgent = state == 4 && self.urgent_boarding(i);
+                let materials = if state == 4 { self.board_materials(i) }
+                    else { self.cities[b.city as usize - 1].stock[MATERIALS] >= 3.0 || matches!(state, 2 | 5) };
+                if state > 1 && self.safe(i) && materials {
                     let here = self.services.fleet.iter().any(|t| t.duty == Repair && t.target == h && matches!(t.phase, Out | Work));
-                    // Builders come for a shift and leave until the next one is due.
-                    if day && !here && self.services.plans.get(&h).is_none_or(|p| self.tick >= p.due) {
-                        if self.repair_state(i) >= 5 && self.decision(i).0 == 3 {
+                    // A new broken window at a priority site does not wait for
+                    // a slower general renovation's next scheduled shift.
+                    if day && !here && (urgent || self.services.plans.get(&h).is_none_or(|p| self.tick >= p.due)) {
+                        if state >= 5 && self.decision(i).0 == 3 {
                             later.push(h);
                         } else {
                             calls.push((Repair, b.city, h, b.access, b.door));
@@ -912,7 +935,11 @@ impl World {
                 }
             }
         }
-        calls.sort_by_key(|c| c.0);
+        // Do not alter emergency or other service ordering. Within the
+        // builders' queue, weatherproofing essential civilian buildings wins
+        // over commercial and routine renovation requests regardless of slot.
+        calls.sort_by_cached_key(|c| (c.0, if c.0 == Repair && self.repair_state(slot(c.2)) == 4
+            && self.urgent_boarding(slot(c.2)) { 0 } else { 1 }));
         let mut running: BTreeMap<(Duty, Handle), usize> = BTreeMap::new();
         let mut streets: BTreeMap<(Duty, u16), usize> = BTreeMap::new();
         for t in &self.services.fleet {
@@ -994,12 +1021,12 @@ impl World {
             let (door, out) = (start.at(9.5, 0.0), angle((-start.n.0, -start.n.1)));
             let mut load = if duty == Supply { CAPACITY } else { 0 };
             if duty == Repair {
-                let (jobs, pause) = self.shift(target);
-                load = jobs;
                 let now = self.tick;
                 if self.services.plans.get(&target).is_none() {
                     self.plan(target);
                 }
+                let (jobs, pause) = self.shift(target);
+                load = jobs;
                 if let Some(p) = self.services.plans.get_mut(&target) {
                     p.due = now + pause;
                 }
@@ -1806,7 +1833,8 @@ impl World {
                 // What is done in a shift is limited, so every job takes its time.
                 let over = t.timer > SHIFT + 1500 || self.hour() > 20.0;
                 let boards = self.b(h).is_some() && self.repair_state(slot(h)) == 4;
-                let long = if boards { 90 } else { (SHIFT * crew_size as u32 / self.shift(h).0.max(1)).clamp(120, 900) } as u16;
+                let board_time: u16 = if self.b(h).is_some() && self.urgent_boarding(slot(h)) { 60 } else { 90 };
+                let long = if boards { 90 } else { (SHIFT * crew_size as u32 / self.shift(h).0.max(1)).clamp(120, 900) as u16 };
                 let mut busy = false;
                 for (k, w) in crew.iter_mut().enumerate() {
                     let side = k as f32 - 1.5;
@@ -1839,7 +1867,7 @@ impl World {
                             }
                         }
                         CLIMB if w.t >= w.go => (w.step, w.t, w.carry) = (BUSY, 0, 0),
-                        BUSY if w.t >= long => {
+                        BUSY if w.t >= if w.job == 4 { board_time } else { long } => {
                             self.fix(h, w.bay, w.job);
                             self.services.claims.remove(&(h, w.bay));
                             // On to the next bay without going down for it.
@@ -2773,5 +2801,115 @@ mod sidewalk_tests {
         // Service vehicles, unlike their own boarding crew, yield to pedestrians.
         let ahead=site.at(KERB,3.3);w.drive(h,ahead.0,ahead.1,yaw,false);w.index_pedestrians();
         assert!(w.service_pedestrian_ahead(van,yaw,site.at(KERB,0.5),yaw,World::half(Repair)));
+    }
+}
+
+#[cfg(test)]
+mod civilian_weatherproofing54_tests {
+    use super::*;
+
+    // Only an ordinary broken-window state. No event, impact, weapon or
+    // damage-production mechanics are invoked in these tests.
+    fn window_fixture(role: Role) -> (World, usize, usize, usize, usize) {
+        let mut w = World::new(256, 7);
+        assert_eq!(w.populate(1, 1, 620), 1);
+        w.cfg.auto_war = false;
+        w.cfg.auto_growth = false;
+        w.tick = w.hour_ticks() * 9;
+        let shop = w.buildings.iter().position(|b| b.alive && w.def(b).role == Role::Shop).unwrap();
+        let base = w.buildings.iter().position(|b| b.alive && b.kind == BUILDERS).unwrap();
+        w.roads.rebuild(&w.map);
+        let priority = if role==Role::Home {
+            // Add a real accessible new home after the existing commercial
+            // building so a lower slot cannot accidentally win this test.
+            let (bx,bz)=(w.buildings[base].x as i32,w.buildings[base].z as i32);
+            let net=w.roads.net[w.buildings[base].access as usize];
+            let (x,z)= (0..w.map.n as i32).flat_map(|x| (0..w.map.n as i32).map(move |z|(x,z)))
+                .filter(|&(x,z)| w.fits(x,z,1,1).is_some_and(|(_,r,_)| w.roads.net[r]==net))
+                .min_by_key(|&(x,z)|(x-bx).abs()+(z-bz).abs()).unwrap();
+            slot(w.place(HOUSE,x,z,1,1.0).unwrap())
+        } else {
+            w.buildings.iter().enumerate().filter(|(_, b)| b.alive && w.def(b).role == role)
+                .map(|(i, _)| i).last().unwrap()
+        };
+        // Only one staffed vehicle is available; the queue must choose.
+        for p in &mut w.people {
+            if p.act == Act::Work { p.act = Act::Home; }
+        }
+        for seed in 0..4 {
+            let i = w.spawn(1, 30.0, true, seed).unwrap();
+            w.people[i].job = w.bh(base);
+            w.put_inside(i, w.bh(base), Act::Work, 3000);
+        }
+        w.roads.rebuild(&w.map);
+        let mut broken = |i: usize| {
+            let b = &w.buildings[i];
+            let g = b.grid();
+            let style = w.def(b).style;
+            let mut hp = Vec::new();
+            for y in 0..g.floors { for z in 0..g.nz { for x in 0..g.nx {
+                hp.push(if crate::destruction::shape(style, b.seed, g.nx, g.nz, g.floors, x, y, z) {255} else {0});
+            }}}
+            let layer = g.nx*g.nz;
+            let j = (0..g.nx).find(|&j| hp[j] == 255 && j != w.entry(i) as usize)
+                .or_else(|| (0..layer).find(|&j| hp[j] == 255)).unwrap();
+            let whole = hp.iter().map(|&v| v as u32).sum();
+            let mut glass=vec![0;hp.len()];
+            glass[j]=pane::BROKEN;
+            w.buildings[i].damage = Some(Box::new(Damage {whole,hp,glass,glaze:w.tick+w.cfg.day_ticks}));
+            j
+        };
+        let sj = broken(shop);
+        let pj = broken(priority);
+        assert_eq!(w.repair_state(shop),4);
+        assert_eq!(w.repair_state(priority),4);
+        (w,shop,priority,sj,pj)
+    }
+
+    #[test]
+    fn homes_outrank_commerce_even_when_queued_later_and_waiting_for_a_shift() {
+        let (mut w,shop,home,_,pj)=window_fixture(Role::Home);
+        assert!(shop<home,"priority must not depend on slot order");
+        let target=w.bh(home);
+        w.plan(target);
+        w.services.plans.get_mut(&target).unwrap().due=w.tick+w.cfg.day_ticks;
+        w.dispatch();
+        let repair=w.services.fleet.iter().find(|t| t.duty==Repair).expect("staffed repair dispatched");
+        assert_eq!(repair.target,target);
+        assert_eq!(repair.crew.len(),4);
+        assert_eq!(w.buildings[home].damage.as_ref().unwrap().glass[pj],pane::BROKEN,"dispatch does not instantly fix glass");
+        assert_eq!(w.repair_state(shop),4);
+        // Watch the real crew travel, work and install a board; only service
+        // updates run, with no unrelated simulation systems or events.
+        let stock=w.cities[0].stock[MATERIALS];
+        for _ in 0..4200 {
+            w.tick+=1;
+            w.update_services();
+            if w.buildings[home].damage.as_ref().is_some_and(|d| d.glass[pj]==pane::BOARDED) { break; }
+        }
+        assert_eq!(w.buildings[home].damage.as_ref().unwrap().glass[pj],pane::BOARDED);
+        assert_eq!(w.repair_state(shop),4);
+        assert!(w.cities[0].stock[MATERIALS]<stock,"real boards consume material");
+    }
+
+    #[test]
+    fn hospital_and_school_priorities_and_no_weatherproofing_without_materials() {
+        for role in [Role::Hospital,Role::School] {
+            let (mut w,shop,site,_,pj)=window_fixture(role);
+            let target=w.bh(site);
+            assert!(w.urgent_boarding(site)&&!w.urgent_boarding(shop));
+            w.cities[0].stock[MATERIALS]=0.0;
+            w.dispatch();
+            assert!(!w.services.fleet.iter().any(|t| t.duty==Repair));
+            assert!(w.next_job(target,OUTSIDE).is_none());
+            assert!(!w.fix(target,pj as u16,4));
+            assert_eq!(w.buildings[site].damage.as_ref().unwrap().glass[pj],pane::BROKEN);
+            w.cities[0].stock[MATERIALS]=5.0;
+            w.dispatch();
+            assert_eq!(w.services.fleet.iter().find(|t| t.duty==Repair).unwrap().target,target);
+            let restored=World::load(&w.save()).unwrap();
+            assert!(restored.urgent_boarding(site));
+            assert_eq!(restored.repair_state(site),4);
+        }
     }
 }

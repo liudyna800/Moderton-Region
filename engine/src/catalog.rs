@@ -134,6 +134,55 @@ pub mod kind {
     pub const CEMETERY: u8 = 24;
     pub const FUNERAL: u8 = 25;
     pub const WAREHOUSE: u8 = 26;
+    // 27..29 are the existing civilian automobile/parking catalogue.
+    // Append residential kinds; never change an earlier catalogue ID.
+    pub const COTTAGE: u8 = 30;
+    pub const DUPLEX: u8 = 31;
+    pub const TOWNHOUSE: u8 = 32;
+    pub const BRICK_LOWRISE: u8 = 33;
+    pub const PANEL_FIVE: u8 = 34;
+    pub const PANEL_NINE: u8 = 35;
+    pub const PANEL_TWELVE: u8 = 36;
+    pub const COURTYARD_HOME: u8 = 37;
+    pub const MODERN_COMPLEX: u8 = 38;
+    pub const COMPLEX_TOWER: u8 = 39;
+    pub const POINT_TOWER: u8 = 40;
+    pub const PANORAMA: u8 = 41;
+}
+
+// Residential variants reuse the established style-driven, physically walkable
+// room plans (0: one household, 1/2: apartments). Exact fixed floor counts
+// distinguish the named buildings and avoid accidentally inflating their budget.
+pub const HOME_VARIANTS: [[f32; DEF_FIELDS]; 12] = [
+    [0.,0.,1.,1.,1.,2.,0.,0.,0.,2.,0.,0.,0.,0.,0.,0.7,0.,15.],
+    [0.,0.,1.,1.,2.,6.,0.,0.,0.,4.,0.,0.,0.,0.,0.,0.7,0.,25.],
+    [0.,0.,2.,1.,2.,8.,0.,0.,0.,5.,0.,0.,0.,0.,0.,0.8,0.,39.],
+    [0.,1.,2.,2.,3.,24.,0.,0.,0.,24.,0.,0.,0.,0.,0.,0.9,0.,80.],
+    [0.,1.,2.,2.,5.,48.,0.,0.,0.,40.,0.,0.,0.,0.,0.,1.,0.,120.],
+    [0.,1.,2.,2.,9.,84.,0.,0.,0.,72.,0.,0.,0.,0.,0.,1.,0.,205.],
+    [0.,2.,2.,2.,12.,130.,0.,0.,0.,120.,0.,0.,0.,0.,0.,1.2,0.,300.],
+    [0.,1.,3.,3.,5.,80.,0.,0.,0.,69.,0.,0.,0.,0.,0.,1.,0.,195.],
+    [0.,1.,3.,2.,7.,90.,0.,0.,0.,88.,0.,0.,0.,0.,0.,1.1,0.,255.],
+    [0.,2.,2.,2.,16.,170.,0.,0.,0.,155.,0.,0.,0.,0.,0.,1.2,0.,410.],
+    [0.,2.,2.,2.,18.,190.,0.,0.,0.,174.,0.,0.,0.,0.,0.,1.2,0.,475.],
+    [0.,2.,2.,2.,14.,150.,0.,0.,0.,140.,0.,0.,0.,0.,0.,1.2,0.,375.],
+];
+
+pub fn home_variant(defs: &[Def], kind:u8) -> bool {
+    let Some(row)=kind.checked_sub(kind::COTTAGE).and_then(|k| HOME_VARIANTS.get(k as usize)) else { return false; };
+    defs.get(kind as usize).is_some_and(|d| d.role==Role::Home && d.style==row[1] as u8
+        && d.w==row[2] as u8 && d.d==row[3] as u8 && d.floors==row[4] as u8
+        && d.housing==row[5] as u16 && d.jobs==0 && d.demand==row[9]
+        && d.cost==row[17])
+}
+pub fn has_housing_catalog(defs: &[Def]) -> bool {
+    (kind::COTTAGE..=kind::PANORAMA).all(|k|home_variant(defs,k))
+}
+/// Saved custom kind IDs must not move or be silently replaced.
+pub fn append_housing_catalog(defs:&mut Vec<Def>) {
+    if defs.len()==kind::COTTAGE as usize {
+        defs.extend(HOME_VARIANTS.iter().map(|row|Def::from_fields(row).expect("housing definition")));
+    }
 }
 
 pub fn defaults() -> Vec<Def> {
@@ -171,5 +220,7 @@ pub fn defaults() -> Vec<Def> {
         [1.,28.,2.,2.,1., 0.,  8., 0.,0.,  20., 0.,0.,0.,0.,0.,1.,0.,90.],
         [16.,29.,2.,2.,0., 0., 0., 1.,0.,   0., 0.,0.,0.,0.,0.,1.,0.,20.],
     ];
-    rows.iter().map(|r| Def::from_fields(r).expect("built-in definition")).collect()
+    let mut defs: Vec<_> = rows.iter().map(|r| Def::from_fields(r).expect("built-in definition")).collect();
+    append_housing_catalog(&mut defs);
+    defs
 }

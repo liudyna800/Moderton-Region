@@ -44,6 +44,28 @@ const FABRIC = [0x7d4b43, 0x3f5f73, 0x5e6b4c, 0x8a7350, 0x5b4a6b, 0x9a9488].map(
 const PAPER = [0xd8cbb0, 0xc3cdbf, 0xcfd3d8, 0xdcc6b6, 0xc9c2cf, 0xe0dccf].map(rgb);
 const GOODS = [0xc94f3d, 0xe0b040, 0x4f8f56, 0x3d78a8, 0xe6e2d6, 0xa65f9c, 0xd98236].map(rgb);
 
+/** Civilian housing finish profiles, used by both genuine interiors and the
+ * cheap view through windows. The underlying room plan, doors and stairs
+ * stay unchanged. Colours are stable for a building regardless of damage. */
+interface HomeDecor { paper: readonly number[]; fabric: readonly number[]; wood: number; pine: number; accent: number; detail: number }
+const HOUSE_PLAN:readonly (readonly number[])[]=[[0,1,1,1],[0,1,1,2],[0,2,1,2],[1,2,2,3],[1,2,2,5],[1,2,2,9],[2,2,2,12],[1,3,3,5],[1,3,2,7],[2,2,2,16],[2,2,2,18],[2,2,2,14]];
+const HOUSE_DECOR: Record<number, HomeDecor> = Object.fromEntries([
+  // cottage, duplex, townhome, brick walk-up, 5-, 9-, 12-storey panel blocks
+  [[0,3],[2,3],0x856445,0xc59d70,0x66834f,0],
+  [[0,5],[0,3],0x855740,0xc5a47f,0xa36e57,1],
+  [[3,5],[1,5],0x79634c,0xba9c77,0x56798c,2],
+  [[0,3],[0,4],0x80533a,0xba875d,0xa15b44,3],
+  [[0,1],[3,5],0x856344,0xc2a076,0x797d52,4],
+  [[1,2],[1,2],0x6e6050,0xb6a78c,0x5b8188,5],
+  [[2,5],[1,4],0x67666b,0xac9a87,0x586d9b,6],
+  [[1,3],[2,3],0x776045,0xc4a476,0x567d56,7],
+  // contemporary courtyard, tower, point tower and premium complex
+  [[2,5],[1,5],0x68686c,0xc4b7a4,0x457586,8],
+  [[2,4],[4,5],0x5e5964,0xc4b2aa,0x887795,9],
+  [[1,5],[2,5],0x555e62,0xb7b9ad,0x638777,10],
+  [[4,5],[4,0],0x66565e,0xcebdad,0xa17a5d,11],
+].map(([paper,fabric,wood,pine,accent,detail],i)=>[30+i,{paper,fabric,wood:rgb(wood as number),pine:rgb(pine as number),accent:rgb(accent as number),detail}]) as [number,HomeDecor][]);
+
 /** Rooms of a floor in the order they are handed out; the number is the width in modules. */
 type Program = [RoomKind, number][];
 interface Layout { ground: Program; upper: Program; homes?: boolean }
@@ -438,11 +460,23 @@ export class Interior {
   behind(c: number, y: number, side: number): number {
     const f = this.outline(y), room = f.room[c], kind = f.rooms[room]?.kind;
     if (!kind) return 0;
-    const cloth = this.windowType(y, side) === 0 && CURTAINED.has(kind) ? 1 + hash(this.b.seed + room) % FABRIC.length : 0;
+    const cloth = this.windowType(y, side) === 0 && CURTAINED.has(kind) ? 1 + this.clothIndex(room) : 0;
     const paint = BARE.has(kind) ? 6 : TILED.has(kind) ? 7 : this.paper(room, y);
     return (BARE.has(kind) ? 2 : TILED.has(kind) ? 1 : 0) | paint << 2 | cloth << 5 | Math.min(15, side % 2 ? this.nz : this.nx) << 8 | (this.exposed(c, y) ? REAL : LOOK[kind] ?? 0) << 12;
   }
-  private paper(room: number, y: number): number { return hash(this.b.seed + room * 7 + y * 131) % PAPER.length; }
+  private decor(): HomeDecor | undefined {
+    const b=this.b,p=HOUSE_PLAN[b.kind-30];
+    // Preserve old custom catalogue entries, even if their numeric ID is new.
+    return p&&b.style===p[0]&&b.w===p[1]&&b.d===p[2]&&b.floors<=p[3]?HOUSE_DECOR[b.kind]:undefined;
+  }
+  private clothIndex(room: number): number {
+    const h=hash(this.b.seed+room),d=this.decor();
+    return d ? d.fabric[h%d.fabric.length] : h%FABRIC.length;
+  }
+  private paper(room: number, y: number): number {
+    const h=hash(this.b.seed+room*7+y*131),d=this.decor();
+    return d ? d.paper[h%d.paper.length] : h%PAPER.length;
+  }
 
   /** Rooms and doors of a floor, without walls and furniture. */
   private outline(y: number): Floor {
@@ -451,7 +485,8 @@ export class Interior {
     const { b, layer } = this;
     const f: Floor = { room: new Int16Array(layer).fill(-1), rooms: [], doors: new Uint8Array(layer), solids: [], pieces: [], panes: [], tears: [], spots: [], leaves: [] };
     const layout = LAYOUTS[b.style] ?? LAYOUTS[b.kind] ?? FALLBACK;
-    const program:Program = this.b.style===0&&this.b.floors===1?[['living',1],['bedroom',1],['kitchen',1],['bath',1]]:y ? layout.upper : layout.ground;
+    const program:Program = this.b.style===0&&this.b.floors===1?[['living',1],['bedroom',1],['kitchen',1],['bath',1]]:
+      this.decor()&&b.style===0?(y?[['bedroom',1],['bath',1],['bedroom',1]]:[['living',1],['kitchen',1],['bath',1],['bedroom',1]]):y ? layout.upper : layout.ground;
     const add = (kind: RoomKind, unit: number, cells: number[]): void => {
       cells = cells.filter((c) => this.planned(c, y) && f.room[c] < 0);
       if (!cells.length) return;
@@ -608,7 +643,7 @@ export class Interior {
         if (type === 0) {
           this.put(f, c, y, s, -w - 0.08, w + 0.08, OUTER, OUTER + 0.1, lo - 0.05, lo, C.white);
           if (CURTAINED.has(kind)) {
-            const cloth = FABRIC[hash(this.b.seed + f.room[c]) % FABRIC.length];
+            const cloth = FABRIC[this.clothIndex(f.room[c])];
             for (const k of [-1, 1]) for (let q = 0; q < 4; q++) this.put(f, c, y, s, k * (w + 0.12 - q * 0.07), k * (w + 0.05 - q * 0.07), OUTER + 0.01, OUTER + (q % 2 ? 0.05 : 0.08), 1, 2.6, cloth);
             this.put(f, c, y, s, -w - 0.2, w + 0.2, OUTER + 0.02, OUTER + 0.05, 2.6, 2.63, C.steel);
           } else this.put(f, c, y, s, -w * 0.7, w * 0.7, OUTER, OUTER + 0.09, 0.15, 0.7, C.white);
@@ -675,6 +710,8 @@ export class Interior {
   private furnish(f: Floor, c: number, y: number): void {
     const room = f.rooms[f.room[c]], kind = room.kind, i = room.cells.indexOf(c), seed = hash(this.b.seed * 3 + c * 17 + y * 1013);
     const r = (k: number): number => rand(seed + k);
+    const decor=this.decor();
+    const finish=(color:number):number=>!decor?color:color===C.wood?decor.wood:color===C.pine?decor.pine:color;
     const edges = [0, 1, 2, 3].map((s) => this.edge(f, c, y, s));
     const order = [0, 1, 2, 3].sort((a, b) => ((a + seed) % 4) - ((b + seed) % 4));
     // Tall things belong to inner walls, low ones may also stand under a window.
@@ -683,7 +720,7 @@ export class Interior {
     const at = (s: number): number => (edges[s] === 3 ? OUTER + 0.13 : WALL + 0.01);
     const len = (s: number): number => (s % 2 ? this.sz : this.sx) / 2;
     const put = (s: number, u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, color: number, solid = false, mat = In.Plain as number): void =>
-      this.put(f, c, y, s, u0, u1, at(s) + v0, at(s) + v1, h0, h1, color, mat, solid);
+      this.put(f, c, y, s, u0, u1, at(s) + v0, at(s) + v1, h0, h1, finish(color), mat, solid);
     const soft = (s: number, u0: number, u1: number, v0: number, v1: number, h0: number, h1: number, color: number, solid = false): void => put(s, u0, u1, v0, v1, h0, h1, color, solid, In.Soft);
     /** Spot in the frame of a wall; `turn` 0 looks into the room, 2 at the wall. */
     const spot = (use: Use, s: number, u: number, v: number, turn: number, seated: boolean, lift = 0): void => {
@@ -773,15 +810,20 @@ export class Interior {
       place(walls, (s, u) => { put(s, u - 0.15, u + 0.15, 0.08, 0.38, 0, 0.32, C.pot, true); put(s, u - 0.02, u + 0.02, 0.21, 0.25, 0.32, 0.6, C.dark); soft(s, u - 0.24, u + 0.24, 0, 0.47, 0.55, 1.0, C.green); soft(s, u - 0.16, u + 0.16, 0.07, 0.39, 0.95, 1.3, C.green); spot('plants',s,u,0.83,2,false); }, [far, -far]);
     };
     const picture = (): boolean => place(inner, (s, u) => { put(s, u - 0.42, u + 0.42, 0, 0.03, 1.4, 2, C.dark); put(s, u - 0.37, u + 0.37, 0.03, 0.035, 1.45, 1.95, PAPER[(seed + 3) % 6]); put(s, u - 0.25, u + 0.1, 0.035, 0.038, 1.5, 1.75, FABRIC[seed % 6]); put(s, u - 0.05, u + 0.28, 0.038, 0.041, 1.6, 1.88, FABRIC[(seed + 1) % 6]); });
-    const bed = (s: number, u: number, cloth: number, frame = C.wood, high = 0): void => {
-      const w = 0.45;
+    const bed = (s: number, u: number, cloth: number, frame = C.wood, high = 0, double = false): void => {
+      const w = double ? .53 : .45;
       for (const p of [-1, 0.94]) for (const q of [0.02, 2 * w - 0.04]) put(s, u + p, u + p + 0.06, q, q + 0.06, high ? high : 0, high + 0.3, frame);
       put(s, u - 1, u + 1, 0.02, 2 * w + 0.02, high + 0.2, high + 0.3, frame, !high);
       put(s, u - 1.03, u - 0.98, 0, 2 * w + 0.04, high + 0.15, high + 0.82, frame); put(s, u + 0.98, u + 1.02, 0, 2 * w + 0.04, high + 0.15, high + 0.5, frame);
       soft(s, u - 0.97, u + 0.97, 0.04, 2 * w, high + 0.3, high + 0.46, C.sheet);
-      soft(s, u - 0.42, u + 0.96, 0.03, 2 * w + 0.01, high + 0.43, high + 0.51, cloth); soft(s, u - 0.9, u - 0.55, 0.17, 0.77, high + 0.45, high + 0.56, C.white);
-      const [dx, dz] = DIR[s], h = len((s + 1) % 4) - at(s) - w;
-      f.spots.push({ use: 'sleep', x: cx + dx * h - dz * u, z: cz + dz * h + dx * u, y: base + high + 0.4, heading: Math.atan2(-dz, dx), seated: false, floor: y, cell: c });
+      soft(s, u - 0.42, u + 0.96, 0.03, 2 * w + 0.01, high + 0.43, high + 0.51, cloth);
+      if(double) for(const v of [.09,.62]) soft(s,u-.9,u-.55,v,v+.34,high+.45,high+.56,C.white);
+      else soft(s, u - 0.9, u - 0.55, 0.17, 0.77, high + 0.45, high + 0.56, C.white);
+      const [dx, dz] = DIR[s];
+      for(const v of double?[w-.265,w+.265]:[w]) {
+        const h=len((s+1)%4)-at(s)-v;
+        f.spots.push({ use: 'sleep', x: cx + dx * h - dz * u, z: cz + dz * h + dx * u, y: base + high + 0.4, heading: Math.atan2(-dz, dx), seated: false, floor: y, cell: c });
+      }
     };
     const chair = (s: number, u: number, v: number, turn: number, use: Use, color = C.wood): void => {
       soft(s, u - 0.2, u + 0.2, v - 0.2, v + 0.2, 0.41, 0.47, color);
@@ -820,6 +862,13 @@ export class Interior {
       for (const k of [-half, half - 0.17]) soft(s, u + k, u + k + 0.17, 0.04, 0.84, 0.22, 0.6, cloth);
       spot('sit', s, u - 0.38, 0.5, 0, true); spot('sit', s, u + 0.38, 0.5, 0, true);
       if(this.b.style<=2){spot('read',s,u-.38,.5,0,true);spot('relax',s,u+.38,.5,0,true);}
+      if(decor&&kind==='living'){
+        // A correctly oriented convertible sofa provides a guest bed.
+        // The real cushions support the body, and the reservation overlaps
+        // the ordinary seating area so nobody sits on a sleeping resident.
+        const [dx,dz]=DIR[s], h=len((s+1)%4)-at(s)-.52;
+        f.spots.push({use:'sleep',x:cx+dx*h-dz*u,z:cz+dz*h+dx*u,y:base+.40,heading:Math.atan2(-dz,dx),seated:false,floor:y,cell:c});
+      }
     };
     /** A table in each free corner, clear of the walkways between doors. */
     const tables = (use: Use, color: number, count: number): void => {
@@ -936,7 +985,7 @@ export class Interior {
     const washer=():void=>{place(walls,(s,u)=>{
       put(s,u-.28,u+.28,0,.46,.03,.77,C.white,true);put(s,u-.22,u+.22,.46,.48,.12,.57,C.steel);put(s,u-.16,u+.16,.48,.49,.19,.51,C.black);put(s,u-.21,u+.21,.46,.48,.61,.7,C.white);spot('laundry',s,u,.83,2,false);
     },[.65,-.65,0]);};
-    const cloth = FABRIC[seed % 6];
+    const cloth = FABRIC[decor ? decor.fabric[seed%decor.fabric.length] : seed%6];
     const homeFinish=this.b.kind===this.b.style&&[0,1,2,5].includes(this.b.kind)&&this.b.integrity>=.99
       &&this.fit(c,y)&&this.b.scars.every(v=>v===0)&&this.b.modules.every(v=>v===1||v===0);
     const memoryBoard=():void=>{
@@ -978,10 +1027,11 @@ export class Interior {
         spot('stand', walls[0] ?? 0, 0.3, 1.2, 0, false);
         break;
       case 'living':
-        place(walls, (s, u) => sofa(s, u, cloth));
+        if(!decor||!place(walls,(s,u)=>sofa(s,u,cloth,1.04)))place(walls, (s, u) => sofa(s, u, cloth));
         place(walls, (s, u) => { put(s, u - 0.75, u + 0.75, 0, 0.38, 0.08, 0.45, C.wood, true); for (const k of [-0.74, -0.24, 0.26]) put(s, u + k, u + k + 0.48, 0.38, 0.39, 0.11, 0.42, C.pine); put(s, u - 0.5, u + 0.5, 0.14, 0.17, 0.53, 1.1, C.black); put(s, u - 0.48, u + 0.48, 0.17, 0.174, 0.55, 1.08, C.screen, false, In.Screen); put(s, u - 0.15, u + 0.15, 0.1, 0.22, 0.45, 0.53, C.black); });
         place(inner, books); plant(); rug(FABRIC[(seed + 3) % 6], 0.75, 0.55); picture();
         if(homeFinish)memoryBoard();
+        if(decor&&this.b.kind<=31)place(walls,(s,u)=>bed(s,u,cloth),[.35,-.35,0]);
         break;
       case 'kitchen': {
         const run = (s: number, u: number): void => {
@@ -1001,8 +1051,19 @@ export class Interior {
         break;
       }
       case 'bedroom':
-        place(walls, (s, u) => bed(s, u, cloth), [0, 0.3, -0.3, 0.5, -0.5]); place(inner, cabinet);
-        if ((i + seed) % 2 && this.b.kind) place(walls, (s, u) => bed(s, u, FABRIC[(seed + 1) % 6])); else place(walls, (s, u) => desk(s, u, 'sit'));
+        if(!decor || !place(walls,(s,u)=>bed(s,u,cloth,C.wood,0,true),[0,.3,-.3,.5,-.5]))
+          place(walls, (s, u) => bed(s, u, cloth), [0, 0.3, -0.3, 0.5, -0.5]);
+        if(decor){
+          // Prioritise a real second bed when the plan permits it; never
+          // place a second sleeper on the first anchor or occupy a doorway.
+          const extra=(this.b.kind===31&&place(walls,(s,u)=>bed(s,u,FABRIC[(seed+1)%6],C.wood,0,true),[0,.3,-.3,.5,-.5]))||
+            place(walls,(s,u)=>bed(s,u,FABRIC[(seed+1)%6]),[0,.3,-.3,.5,-.5]);
+          place(inner,cabinet);
+          if(!extra)place(walls,(s,u)=>desk(s,u,'sit'));
+        }else{
+          place(inner,cabinet);
+          if ((i + seed) % 2 && this.b.kind) place(walls, (s, u) => bed(s, u, FABRIC[(seed + 1) % 6])); else place(walls, (s, u) => desk(s, u, 'sit'));
+        }
         place(walls, (s, u) => { put(s, u - 0.2, u + 0.2, 0, 0.38, 0.05, 0.45, C.wood, true); put(s, u - 0.17, u + 0.17, 0.38, 0.39, 0.25, 0.42, C.pine); put(s, u - 0.02, u + 0.02, 0.17, 0.21, 0.45, 0.62, C.steel); put(s, u - 0.09, u + 0.09, 0.1, 0.28, 0.6, 0.76, C.lamp, false, In.Lamp); }, [1.25, -1.25, 0.9, -0.9]);
         rug(FABRIC[(seed + 2) % 6], 0.5, 0.5); picture();
         if(homeFinish)memoryBoard();
@@ -1203,6 +1264,32 @@ export class Interior {
           spot('work',q,u,1.15,2,false);
         });
         break;
+    }
+    // A mounted feature per main room makes the interiors recognisable
+    // across housing types without creating new collisions, task spots or LODs.
+    // All composite pieces pass the existing whole-item fitting/door checks.
+    if(decor && i===0 && ['living','bedroom','hall','corridor'].includes(kind)){
+      place(inner,(s,u)=>{
+        const d=decor.detail, h=d>=8?1.40:1.34;
+        if(kind==='corridor'||kind==='hall'){
+          // Narrow mail/key notice rail on the wall, no protruding floor unit.
+          put(s,u-.44,u+.44,.015,.045,h,h+.30,decor.wood);
+          for(let k=0;k<3;k++){const x=u-.37+k*.25;put(s,x,x+.17,.045,.060,h+.06,h+.23,decor.accent);}
+        }else if(d<4||d===7){
+          // Timber display shelf and personal decor in cottages/brick homes.
+          put(s,u-.57,u+.57,.018,.24,h,h+.045,decor.pine);
+          for(let k=0;k<3;k++){const x=u-.48+k*.30;put(s,x,x+.16,.04,.19,h+.045,h+.18+(k===d%3?.12:0),k===d%3?decor.accent:C.sheet);}
+        }else{
+          // Simple prints in panel blocks; wide paired frames in modern ЖК.
+          const n=d>=8?2:1, w=d>=8?.36:.45;
+          for(let k=0;k<n;k++){
+            const x=u+(k-(n-1)/2)*(2*w+.09);
+            put(s,x-w,x+w,.012,.042,h,h+.52,decor.wood);
+            put(s,x-w+.035,x+w-.035,.042,.052,h+.035,h+.485,C.sheet);
+            put(s,x-w+.07,x+w-.10,.052,.058,h+.10,h+.34,decor.accent);
+          }
+        }
+      },[0,.72,-.72,1.08,-1.08]);
     }
     // Farm storage rooms may have crates on every outer wall. Their old
     // fixed wall-side worker could stand inside a crate; the reserved centre

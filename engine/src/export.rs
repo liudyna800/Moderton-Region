@@ -346,7 +346,7 @@ impl World {
                 };
                 write!(
                     s,
-                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"towed":{},"vehicleLimit":{},"motorKinds":[{},{},{}]}}"#,
+                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"towed":{},"vehicleLimit":{},"motorKinds":[{},{},{}],"housingKinds":[{}]}}"#,
                     self.frontier,
                     self.tick,
                     self.day(),
@@ -361,7 +361,8 @@ impl World {
                     list(self.cities.len(), &|i| self.cities[i].alive),
                     list(self.countries.len(), &|i| self.countries[i].alive),
                     self.traffic.vehicles.len(), self.traffic.rules.towed, crate::traffic::MAX_CARS,
-                    self.motor_kind(27), self.motor_kind(28), self.motor_kind(29)
+                    self.motor_kind(27), self.motor_kind(28), self.motor_kind(29),
+                    if crate::catalog::has_housing_catalog(&self.defs){(crate::catalog::kind::COTTAGE..=crate::catalog::kind::PANORAMA).map(|k|k.to_string()).collect::<Vec<_>>().join(",")}else{String::new()}
                 )
             }
             // Conversations near a camera cell (id = cell+1), or global

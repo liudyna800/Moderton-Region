@@ -364,7 +364,7 @@ impl World {
             self.rng.next()
         };
         let floors = match def.role {
-            Role::Home | Role::Producer if def.floors > 1 && def.w == 2 => {
+            Role::Home | Role::Producer if def.floors > 1 && def.w == 2 && !catalog::home_variant(&self.defs,kind) => {
                 (def.floors as i32 + (seed % (def.floors as u32 / 3 + 1)) as i32).clamp(1, 60) as u8
             }
             _ => def.floors,
@@ -564,7 +564,7 @@ impl World {
             world
         } else {
             let mut world: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
-            if world.defs.len() == 23 { world.defs.extend(catalog::defaults().into_iter().skip(23)); }
+            if world.defs.len() == 23 { world.defs.extend(catalog::defaults().into_iter().skip(23).take(7)); }
             world.restore_sites();
             world
         };
@@ -573,7 +573,7 @@ impl World {
         if traffic.is_some() {
             w.repair_legacy_traffic();
         } else if rules.is_none() {
-            for def in catalog::defaults().into_iter().skip(27) {
+            for def in catalog::defaults().into_iter().skip(27).take(3) {
                 if !w.defs.iter().any(|d| d.style == def.style) && w.defs.len() < 256 { w.defs.push(def); }
             }
             if !w.frontier {
@@ -592,6 +592,7 @@ impl World {
                 }
             }
         }
+        catalog::append_housing_catalog(&mut w.defs);
         for i in 0..w.people.len() {
             w.people[i].has_car = w.traffic.owned.contains_key(&w.ph(i));
         }

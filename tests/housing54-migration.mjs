@@ -1,0 +1,20 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {Simulation} from '../web/src/sim.ts';
+const Subject={World:0};
+const legacy=await readFile(new URL('../assets/engine-C19pyEsS.wasm',import.meta.url));
+const current=await readFile(new URL('../web/wasm/engine.wasm',import.meta.url));
+const settings={size:384,seed:7,countries:1,cities:6,people:900};
+const before=await Simulation.create(legacy,settings);
+before.command([15,0,0]);
+const previous=before.save();
+const after=await Simulation.create(current,{...settings,countries:0,cities:0,people:0});
+assert.ok(after.load(previous),'0.0.53 save loads');
+const oldWorld=before.describe(Subject.World,0),newWorld=after.describe(Subject.World,0);
+assert.deepEqual(newWorld.cities,oldWorld.cities);
+assert.deepEqual(newWorld.countries,oldWorld.countries);
+assert.deepEqual(newWorld.housingKinds,Array.from({length:12},(_,i)=>i+30));
+for(const key of ['population','buildings','vehicles','tick'])assert.equal(newWorld[key],oldWorld[key],key+' retained');
+for(let kind=30;kind<=41;kind++){let placed=false;for(let z=2;z<380&&!placed;z+=5)for(let x=2;x<380&&!placed;x+=5)placed=!!after.command([7,kind,x,z,-1,1]);assert.ok(placed,'new housing kind available in migrated save '+kind);}
+const migratedSave=after.save();assert.ok(after.load(migratedSave),'new residential buildings save and load');
+console.log(JSON.stringify({legacyBytes:previous.length,loadedBytes:after.save().length,oldWorld,newWorld}));

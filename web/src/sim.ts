@@ -43,7 +43,8 @@ export class Simulation {
   snapshot(v: ViewRequest): Uint32Array {
     return this.words(this.core.snapshot(v.x, v.z, v.dx, v.dz, v.near, v.far, v.follow, v.limit));
   }
-  fleet(): Float32Array { const data = this.words(this.core.fleet()); return new Float32Array(data.buffer,data.byteOffset,data.length).slice(); }
+  fleetView(): Float32Array { const data = this.words(this.core.fleet()); return new Float32Array(data.buffer,data.byteOffset,data.length); }
+  fleet(): Float32Array { return this.fleetView().slice(); }
   flags(): Uint8Array { return this.bytes(this.core.building_flags()); }
   chunks(limit: number): Uint32Array { return this.words(this.core.take_chunks(limit)); }
   buildings(limit: number): Uint32Array { return this.words(this.core.take_buildings(limit)); }

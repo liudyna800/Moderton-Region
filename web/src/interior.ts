@@ -116,11 +116,21 @@ export class Interior {
   private alongX = true;
   private readonly floors: (Floor | undefined)[] = [];
   private readonly outlines: (Floor | undefined)[] = [];
+  // Per-instance caches are valid for an immutable renderer Building snapshot.
+  private readonly neighbours: Int32Array;
+  private edgeBits?: Uint8Array;
+  private damagedBits?: Uint8Array;
+  private exposedBits?: Uint8Array;
 
   constructor(readonly b: Building) {
     this.nx = b.w * 2; this.nz = b.d * 2; this.layer = this.nx * this.nz;
     this.sx = (b.w * CELL - 2 * INSET) / this.nx; this.sz = (b.d * CELL - 2 * INSET) / this.nz;
     this.x0 = b.x * CELL + INSET; this.z0 = b.z * CELL + INSET;
+    this.neighbours = new Int32Array(this.layer * 4);
+    for (let c=0; c<this.layer; c++) for(let side=0;side<4;side++) {
+      const x=c%this.nx+DIR[side][0], z=Math.floor(c/this.nx)+DIR[side][1];
+      this.neighbours[c*4+side] = x<0 || z<0 || x>=this.nx || z>=this.nz ? -1 : z*this.nx+x;
+    }
     this.entry = this.layout();
   }
 
@@ -134,6 +144,7 @@ export class Interior {
   planned(c: number, y: number): boolean { return c >= 0 && y >= 0 && y < this.b.floors && (this.b.modules[y * this.layer + c] & 129) !== 0; }
   present(c: number, y: number): boolean { return c >= 0 && y >= 0 && y < this.b.floors && (this.b.modules[y * this.layer + c] & 1) !== 0; }
   next(c: number, side: number): number {
+    if (c>=0 && c<this.layer) return this.neighbours[c*4+side];
     const x = (c % this.nx) + DIR[side][0], z = Math.floor(c / this.nx) + DIR[side][1];
     return x < 0 || z < 0 || x >= this.nx || z >= this.nz ? -1 : z * this.nx + x;
   }
@@ -309,12 +320,29 @@ export class Interior {
         }
       }
     }
-    if ((this.present(c,y) || this.present(c,y-1)) && this.edges(c,y).includes(true)) return 3;
-    return this.spans[y*this.layer+c];
+    const index=y*this.layer+c, span=this.spans[index];
+    if(span&4) return span&3;
+    // Cache the final edge decision, not just the supporting span stress.
+    const state=(this.present(c,y)||this.present(c,y-1))&&this.edgeMask(c,y)?3:span;
+    this.spans[index]=state|4;
+    return state;
   }
   /** Sides on which the floor of level `y` has broken away from this module. */
+  private edgeMask(c: number, y: number): number {
+    const cache = this.edgeBits ??= new Uint8Array((this.b.floors+1)*this.layer);
+    const key=y*this.layer+c, known=cache[key];
+    if(known) return known-1;
+    let bits=0;
+    for(let s=0;s<4;s++) {
+      const n=this.next(c,s);
+      if((this.planned(n,y)||this.planned(n,y-1))&&!this.present(n,y)&&!this.present(n,y-1)) bits|=1<<s;
+    }
+    cache[key]=bits+1;
+    return bits;
+  }
   private edges(c: number, y: number): boolean[] {
-    return [0,1,2,3].map((s) => { const n=this.next(c,s); return (this.planned(n,y) || this.planned(n,y-1)) && !this.present(n,y) && !this.present(n,y-1); });
+    const bits=this.edgeMask(c,y);
+    return [!!(bits&1),!!(bits&2),!!(bits&4),!!(bits&8)];
   }
   private lost(c: number, y: number, side: number): boolean { const n=this.next(c,side); return this.planned(n,y) && !this.present(n,y); }
   private holed(c:number,y:number):boolean { return this.slab(c,y)===2; }
@@ -377,14 +405,30 @@ export class Interior {
     return roll<.39 ? 'bow' : roll<.77 ? 'tear':'fall';
   }
   private wrecked(c: number, y: number): boolean {
-    return this.present(c, y) && ((this.scar(c, y) & 2) !== 0 || this.scar(c, y) > 3 || this.slab(c,y)>0 || this.slab(c,y+1)>0 || [0, 1, 2, 3].some((s) => this.breached(c, y, s) || this.lost(c, y, s)));
+    if(!this.present(c,y)) return false;
+    const cache=this.damagedBits ??= new Uint8Array(this.b.floors*this.layer), key=y*this.layer+c;
+    if(cache[key]) return cache[key]===2;
+    const scar=this.scar(c,y);
+    let damaged=(scar&2)!==0 || scar>3 || this.slab(c,y)>0 || this.slab(c,y+1)>0;
+    if(!damaged) for(let s=0;s<4;s++) if(this.breached(c,y,s)||this.lost(c,y,s)){damaged=true;break;}
+    cache[key]=damaged?2:1;
+    return damaged;
   }
   /** Whether the real room has to be drawn although nobody is close: it can be seen through holes and empty frames. */
   exposed(c: number, y: number): boolean {
     if (!this.present(c, y)) return false;
-    if (this.wrecked(c, y)) return true;
-    const f = this.outline(y);
-    return [0, 1, 2, 3].some((s) => { const n = this.next(c, s); return n >= 0 && this.wrecked(n, y) && (this.edge(f, c, y, s) !== 1 || (this.scar(n, y) & 64) !== 0); });
+    const cache=this.exposedBits ??= new Uint8Array(this.b.floors*this.layer), key=y*this.layer+c;
+    if(cache[key]) return cache[key]===2;
+    let exposed=this.wrecked(c,y);
+    if(!exposed){
+      const f=this.outline(y);
+      for(let s=0;s<4;s++){
+        const n=this.next(c,s);
+        if(n>=0&&this.wrecked(n,y)&&(this.edge(f,c,y,s)!==1||(this.scar(n,y)&64)!==0)){exposed=true;break;}
+      }
+    }
+    cache[key]=exposed?2:1;
+    return exposed;
   }
 
   /** Outer walls by the staircase have no windows: the flights would cross them. */

@@ -1,24 +1,19 @@
 import { FRAME_MS, type FromWorker, type ToWorker, type ViewRequest } from './protocol';
 import { Simulation } from './sim';
 import { FrameWindow } from './lifecycle';
+import { FrameBuffers, StaticDelta, buildingRecordWords, chunkRecordWords } from './frame-transport';
 import wasmUrl from '../wasm/engine.wasm?url';
 
 const scope = self as unknown as { postMessage(m: FromWorker, transfer?: Transferable[]): void };
-const pool: ArrayBuffer[] = [];
+const pool = new FrameBuffers();
+const chunkDelta = new StaticDelta(chunkRecordWords);
+const buildingDelta = new StaticDelta(buildingRecordWords);
 let sim: Simulation | null = null;
 let speed = 1;
 let owed = 0;
 const frames = new FrameWindow();
 let next = 0;
 let view: ViewRequest = { x: 0, z: 0, dx: 0, dz: 0, near: 0, far: 1e6, follow: 0, limit: 60000 };
-
-function copy(words: Uint32Array): Uint32Array {
-  const at = pool.findIndex((b) => b.byteLength >= words.byteLength);
-  const buffer = at >= 0 ? pool.splice(at, 1)[0] : new ArrayBuffer(Math.ceil(words.byteLength * 1.25 / 65536) * 65536);
-  const out = new Uint32Array(buffer);
-  out.set(words);
-  return out;
-}
 
 function frame(): void {
   if (!sim || !frames.available) return;
@@ -35,13 +30,11 @@ function frame(): void {
   if (owed > speed) owed = 0;
   const raw = sim.snapshot(view);
   const length = raw.length;
-  const words = copy(raw);
-  const flags = sim.flags().slice();
-  const c = sim.chunks(64);
-  const chunks = c[0] > 0 ? c.slice() : null;
-  const b = sim.buildings(400);
-  const buildings = b[0] > 0 ? b.slice() : null;
-  const fleet=sim.fleet();
+  const words = pool.copy(raw);
+  const flags = pool.copy(sim.flags());
+  const chunks = chunkDelta.apply(sim.chunks(64));
+  const buildings = buildingDelta.apply(sim.buildings(400));
+  const fleet=pool.copy(sim.fleetView());
   const transfer: Transferable[] = [fleet.buffer as ArrayBuffer,words.buffer as ArrayBuffer, flags.buffer as ArrayBuffer];
   if (chunks) transfer.push(chunks.buffer as ArrayBuffer);
   if (buildings) transfer.push(buildings.buffer as ArrayBuffer);
@@ -75,13 +68,14 @@ self.onmessage = async ({ data: m }: MessageEvent<ToWorker>) => {
     if (m.type === 'speed') speed = m.value;
     else if (m.type === 'view') view = m.view;
     else if (m.type === 'consumed') frames.consumed();
-    else if (m.type === 'recycle') { if (pool.length < 4) pool.push(m.buffer); }
+    else if (m.type === 'recycle') pool.recycle(m.buffers);
     else if (!sim) return;
     else if (m.type === 'command') scope.postMessage({ type: 'reply', id: m.id, value: sim.command(m.args) });
     else if (m.type === 'describe') scope.postMessage({ type: 'reply', id: m.id, value: sim.describe(m.what, m.key) });
     else if (m.type === 'save') scope.postMessage({ type: 'reply', id: m.id, value: sim.save() });
     else if (m.type === 'load') {
       const ok = sim.load(new Uint8Array(m.data));
+      if (ok) { chunkDelta.clear(); buildingDelta.clear(); pool.clear(); }
       scope.postMessage({ type: 'reply', id: m.id, value: ok ? sim.size : 0 });
     }
   } catch (e) {

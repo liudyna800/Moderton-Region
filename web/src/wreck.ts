@@ -44,19 +44,29 @@ export function tornPlate(m: MeshWriter, at: Surface, w: number, h: number, thic
   const p = outline(seed, w, h, front?.normal[1] === 1, width), n = p.length;
   const sub = (a: P3, b: P3): P3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
   const lamp = m.lamp;
+  // Adjacent quads share these mapped corners. Curved slabs otherwise
+  // repeat the same coordinate transforms and trigonometry on every edge.
+  const inner0=p.map(a=>at(a.u,a.h,0)), inner1=p.map(a=>at(a.u,a.h,thick));
+  const outer0=front?p.map(a=>at(a.bu,a.bh,0)):null;
+  const outer1=back?p.map(a=>at(a.bu,a.bh,thick)):null;
+  const centre=at(0,0,0), barOdds=.1+.24*rand(seed+99);
   for (let k = 0; k < n; k++) {
-    const a = p[k], b = p[(k + 1) % n];
-    for (const [skin, v] of [[front, 0], [back, thick]] as const) if (skin) {
-      m.lamp = skin.lamp;
-      m.quad(at(b.bu, b.bh, v), at(a.bu, a.bh, v), at(a.u, a.h, v), at(b.u, b.h, v), skin.normal, skin.color, skin.mat, skin.uv ?? [0, 0, 1, 1]);
+    const next=(k+1)%n, a=p[k], b=p[next];
+    if(front&&outer0){
+      m.lamp=front.lamp;
+      m.quad(outer0[next],outer0[k],inner0[k],inner0[next],front.normal,front.color,front.mat,front.uv??[0,0,1,1]);
     }
-    const mid = at((a.u + b.u) / 2, (a.h + b.h) / 2, 0), to = sub(at(0, 0, 0), mid), l = Math.hypot(...to) || 1;
+    if(back&&outer1){
+      m.lamp=back.lamp;
+      m.quad(outer1[next],outer1[k],inner1[k],inner1[next],back.normal,back.color,back.mat,back.uv??[0,0,1,1]);
+    }
+    const mid = at((a.u + b.u) / 2, (a.h + b.h) / 2, 0), to = sub(centre, mid), l = Math.hypot(...to) || 1;
     m.lamp = (front ?? back)!.lamp;
-    m.quad(at(a.u, a.h, 0), at(b.u, b.h, 0), at(b.u, b.h, thick), at(a.u, a.h, thick), [to[0] / l, to[1] / l, to[2] / l], core.color, core.mat, [0, 0, 1, 1]);
+    m.quad(inner0[k],inner0[next],inner1[next],inner1[k], [to[0] / l, to[1] / l, to[2] / l], core.color, core.mat, [0, 0, 1, 1]);
     // Sparse snapped bars and longer hanging cables. Bend in world Y
     // so gravity still works on horizontal slabs.
     const key = seed + 200 + k * 10;
-    if (m.light || rand(key) > .1 + .24 * rand(seed + 99)) continue;
+    if (m.light || rand(key) > barOdds) continue;
     const cable = rand(key + 1) < .28 && (a.h > 0 || front?.normal[1]);
     const steps = cable ? 5 : 2;
     const length = .13 + rand(key + 2) * (cable ? .68 : .43);
@@ -113,8 +123,8 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
   const prev = m.lamp, uv: [number,number,number,number] = [0,0,1,1];
   const p = (x: number, y: number, d: number) => at(w*x/2, h*y/2, d + depth*deflection(x,y));
   const normal = (a: P3, b: P3, c: P3, ref: P3): P3 => {
-    const u = b.map((v,i)=>v-a[i]), v = c.map((q,i)=>q-a[i]);
-    const x=u[1]*v[2]-u[2]*v[1], y=u[2]*v[0]-u[0]*v[2], z=u[0]*v[1]-u[1]*v[0];
+    const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+    const x=uy*vz-uz*vy,y=uz*vx-ux*vz,z=ux*vy-uy*vx;
     const scale = (x*ref[0]+y*ref[1]+z*ref[2]<0 ? -1 : 1) / (Math.hypot(x,y,z)||1);
     return [x*scale,y*scale,z*scale];
   };
@@ -123,6 +133,8 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
   const cuts = (lo: number, hi: number): number[] => [-1, (lo-1)/2, lo, lo+(hi-lo)/3, hi-(hi-lo)/3, hi, (hi+1)/2, 1];
   const even = [-1, -2/3, -1/3, 0, 1/3, 2/3, 1];
   const xs = hole ? cuts(-hole.x, hole.x) : even, ys = hole ? cuts(hole.y0, hole.y1) : even;
+  const grid=(d:number)=>xs.map(x=>ys.map(y=>p(x,y,d)));
+  const frontGrid=grid(0), backGrid=grid(thick);
   if (hole) {
     m.lamp = front.lamp;
     const o = at(0,0,0), sub = (q: P3): P3 => [q[0]-o[0], q[1]-o[1], q[2]-o[2]], U = sub(at(1,0,0)), H = sub(at(0,1,0));
@@ -140,8 +152,8 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
     const chipped = hole===undefined && i>=offset && i<=offset+1 && (j===0 || j===-1 && rand(seed+i+10)>.38);
     for (const skin of [front,back]) {
       m.lamp=skin.lamp;
-      const d=skin===front ? 0 : thick;
-      const a=p(x,y,d), b=p(X,y,d), c=p(X,Y,d), e=p(x,Y,d);
+      const points=skin===front?frontGrid:backGrid;
+      const a=points[s][t],b=points[s+1][t],c=points[s+1][t+1],e=points[s][t+1];
       const n=normal(a,b,e,skin.normal);
       const color=chipped && skin===front ? 0x514c49 : skin.color;
       m.quad(a,b,c,e,n,color,skin.mat,[(x+1)/2, .72*(1-Math.abs(y)), (X+1)/2, .72*(1-Math.abs(Y))]);
@@ -159,8 +171,14 @@ export function bowedPlate(m: MeshWriter, at: Surface, w: number, h: number, thi
   m.lamp=prev;
 }
 
+/** Reuse the exact deterministic slab boundary for debris and its visible
+ * mesh. Bound the cache so cities with many older wrecks cannot retain every ring. */
+const ledges = new Map<string, { x: number; z: number; s: number }[]>();
 /** Outline of a slab broken off along the given sides (N, E, S, W). */
 function ledge(w: number, d: number, sides: boolean[], seed: number): { x: number; z: number; s: number }[] {
+  const mask=(sides[0]?1:0)|(sides[1]?2:0)|(sides[2]?4:0)|(sides[3]?8:0);
+  const key= w+':'+d+':'+mask+':'+seed, cached=ledges.get(key);
+  if(cached) return cached;
   const n = 7, ring: { x: number; z: number; s: number }[] = [];
   const bite = (s: number, j: number): number => sides[s] ? .08 + rand(seed + s * 31 + 7) * .5 + rand(seed + s * 31 + j * 3) * .75 : 0;
   for (let s = 0; s < 4; s++) for (let j = 0; j < n; j++) {
@@ -169,6 +187,8 @@ function ledge(w: number, d: number, sides: boolean[], seed: number): { x: numbe
     const [x, z] = [[t * w, -d / 2], [w / 2, t * d], [-t * w, d / 2], [-w / 2, -t * d]][s];
     ring.push({ x: x + o[3] - o[1], z: z + o[0] - o[2], s });
   }
+  if(ledges.size>=512) ledges.delete(ledges.keys().next().value!);
+  ledges.set(key,ring);
   return ring;
 }
 /** Whether what is left of a broken slab still carries a point, relative to its middle. */

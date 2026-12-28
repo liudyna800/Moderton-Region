@@ -1,4 +1,5 @@
 import { bake, type Baked, type Order } from './bake';
+import { sameBuildingPicture, sameMeshLayout } from './mesh-cache';
 import { Fleet, serviceModels } from './fleet';
 import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
@@ -31,8 +32,8 @@ interface Chunk {
   x: number; z: number; lo: number; hi: number;
   vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
   street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number } | null;
-  dirty: boolean; slots: Set<number>; ranges: BuildingRange[]; propsDirty: boolean;
-  props: { model: Model; count: number; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
+  dirty: boolean; slots: Set<number>; ranges: BuildingRange[]; uploaded: Map<number,NonNullable<Building['mesh']>>; propsDirty: boolean; streetDirty: boolean; received: boolean;
+  props: { model: Model; count: number; data: Float32Array; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
 }
 export interface Hud { fps: number; draws: number; triangles: number; scale: number }
 
@@ -220,7 +221,7 @@ export class Renderer {
     this.cells = new Uint32Array(size * size);
     for (const b of this.buildings.values()) this.freeWreck(b);
     this.buildings.clear();
-    this.waiting.clear(); this.baking.clear();
+    this.waiting.clear(); this.baking.clear(); this.bakingSlots.clear();
     this.occupantGroups.clear(); this.noOccupants.clear(); this.focusSlot=-1;
     for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
     this.rooms.clear();
@@ -235,7 +236,7 @@ export class Renderer {
     this.roomLights=new RoomLights();
     this.chunks = [];
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
-      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), ranges: [], propsDirty: true, props: [], street: null });
+      this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), ranges: [], uploaded: new Map(), propsDirty: true, streetDirty: true, received: false, props: [], street: null });
     }
   }
 
@@ -292,34 +293,62 @@ export class Renderer {
   }
 
   private applyChunks(data: Uint32Array): void {
-    const gl = this.gl, floats = new Float32Array(data.buffer), n = this.size, w = n + 1;
+    const gl = this.gl, floats = new Float32Array(data.buffer, data.byteOffset, data.length), n = this.size, w = n + 1;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     let at = 1;
     for (let k = 0; k < data[0]; k++) {
       const c = this.chunks[data[at++]];
       const x0 = c.x * CHUNK, z0 = c.z * CHUNK;
       const cells = data.subarray(at, at + CHUNK * CHUNK);
-      gl.bindTexture(gl.TEXTURE_2D, this.cellTex);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, CHUNK, CHUNK, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer, data.byteOffset + at * 4, CHUNK * CHUNK * 4));
-      let trees = false;
+      let cellChanged = !c.received, heightChanged = !c.received, propsChanged = false;
       for (let z = 0; z < CHUNK; z++) for (let x = 0; x < CHUNK; x++) {
-        const v = cells[z * CHUNK + x], i = (z0 + z) * n + x0 + x;
-        // Lamps going dark must not rebuild the forest.
-        if ((this.cells[i] ^ v) & 0x5fff) trees = true;
+        const v = cells[z * CHUNK + x], i = (z0 + z) * n + x0 + x, old = this.cells[i], diff = old ^ v;
+        if (!diff) continue;
+        cellChanged = true;
+        // Lamps going dark must not rebuild the forest, and rubble must not
+        // reconstruct a street whose road mask and heights haven't changed.
+        if (diff & 0x5fff) propsChanged = true;
+        if (((old | v) & 0x1000) && (diff & 0x1f00)) c.streetDirty = true;
+        if (diff & 0x1000) {
+          // Kerb endcaps depend on the adjacent road even across chunks.
+          if (x === 0 && c.x > 0) this.chunks[c.z * this.per + c.x - 1].streetDirty = true;
+          if (x === CHUNK - 1 && c.x + 1 < this.per) this.chunks[c.z * this.per + c.x + 1].streetDirty = true;
+          if (z === 0 && c.z > 0) this.chunks[(c.z - 1) * this.per + c.x].streetDirty = true;
+          if (z === CHUNK - 1 && c.z + 1 < this.per) this.chunks[(c.z + 1) * this.per + c.x].streetDirty = true;
+        }
         this.cells[i] = v;
+      }
+      if (cellChanged) {
+        gl.bindTexture(gl.TEXTURE_2D, this.cellTex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, CHUNK, CHUNK, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer, data.byteOffset + at * 4, CHUNK * CHUNK * 4));
       }
       at += CHUNK * CHUNK;
       const side = CHUNK + 1, h = floats.subarray(at, at + side * side);
-      gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, side, side, gl.RED, gl.FLOAT, h);
       c.lo = 1e9; c.hi = -1e9;
       for (let z = 0; z < side; z++) for (let x = 0; x < side; x++) {
         const v = h[z * side + x], i = (z0 + z) * w + x0 + x;
-        if (this.heights[i] !== v) trees = true;
-        this.heights[i] = v;
+        if (this.heights[i] !== v) {
+          heightChanged = propsChanged = true;
+          // The surrounding cells use this corner. Mark neighbours too:
+          // the first packet that changes a shared vertex updates heights
+          // before the next chunk gets its copy of the same value.
+          for (let dz = -1; dz <= 0; dz++) for (let dx = -1; dx <= 0; dx++) {
+            const cx = x0 + x + dx, cz = z0 + z + dz;
+            if (cx < 0 || cz < 0 || cx >= n || cz >= n) continue;
+            const owner = this.chunks[Math.floor(cz / CHUNK) * this.per + Math.floor(cx / CHUNK)];
+            owner.propsDirty = true;
+            if (this.cells[cz * n + cx] & 0x1000) owner.streetDirty = true;
+          }
+          this.heights[i] = v;
+        }
         c.lo = Math.min(c.lo, v); c.hi = Math.max(c.hi, v);
       }
-      if (trees) c.propsDirty = true;
+      if (heightChanged) {
+        gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, side, side, gl.RED, gl.FLOAT, h);
+      }
+      if (propsChanged) c.propsDirty = true;
+      c.received = true;
       at += side * side;
     }
   }
@@ -354,7 +383,7 @@ export class Renderer {
     for (let k = 0; k < d[0]; k++) {
       const slot = d[at];
       const old = this.buildings.get(slot);
-      if (old) { this.waiting.delete(old); const c = this.chunkOf(old); c.slots.delete(slot); c.dirty = true; this.buildings.delete(slot); this.smokers.delete(slot); }
+
       const alive = d[at + 1] === 1;
       if (alive) {
         const total = d[at + 6] * 2 * d[at + 7] * 2 * d[at + 8];
@@ -374,22 +403,44 @@ export class Renderer {
           for(const key of ['modules','glass','scars'] as const) b[key]=b[key].subarray(0,keep);
         }
         at += 17 + Math.ceil(total / 4) * (extra >>> 16 ? 4 : 3);
-        if (old) this.releaseSlabs(old,b);
+        // Preserve the slot's packed buffer and in-flight job if the
+        // simulation merely repeated an unchanged building record.
         b.hurt = b.scars.some((s) => s > 1);
-        b.shellDue = true; b.roomsDue = b.hurt;
-        if (old?.handle === b.handle) {
+        const same = !!old && sameBuildingPicture(old,b);
+        if (same) continue; // Preserve interior identity and every pending bake.
+        const current = old?.handle === b.handle;
+        const c = this.chunkOf(b);
+        if (old) {
+          this.waiting.delete(old);
+          const previous=this.chunkOf(old);
+          if (previous!==c || !current) { previous.slots.delete(slot); previous.dirty=true; }
+        }
+        if (current && old) {
           b.mesh = old.mesh; b.open = old.open; b.detail = old.detail; b.asked = old.asked;
           if (b.hurt) { b.wreck = old.wreck; old.wreck = undefined; }
+          this.releaseSlabs(old,b);
+          b.shellDue = true;
+          b.roomsDue = b.hurt;
+        } else {
+          b.shellDue=true; b.roomsDue=b.hurt;
         }
-        this.waiting.add(b);
+        if (b.shellDue || b.roomsDue) this.waiting.add(b);
         if (old) this.freeWreck(old);
-        this.buildings.set(slot, b);
-        const c = this.chunkOf(b);
+        this.buildings.set(slot,b);
         c.slots.add(slot);
-        c.dirty = true;
+        // A shell update marks this chunk only when the replacement
+        // vertices arrive. Never repack the unchanged old picture twice.
+        this.smokers.delete(slot);
         const smoke = smokeSources(b);
-        if (smoke.length) this.smokers.set(slot, smoke);
-      } else { if (old) this.freeWreck(old); at += 17; }
+        if (smoke.length) this.smokers.set(slot,smoke);
+      } else {
+        if (old) {
+          this.waiting.delete(old);
+          const c=this.chunkOf(old); c.slots.delete(slot); c.dirty=true;
+          this.buildings.delete(slot); this.smokers.delete(slot); this.freeWreck(old);
+        }
+        at += 17;
+      }
     }
   }
   private freeWreck(b: Building): void {
@@ -639,6 +690,7 @@ export class Renderer {
   /** Buildings whose picture is out of date, and orders the worker has not answered yet. */
   private readonly waiting = new Set<Building>();
   private readonly baking = new Map<number, Building>();
+  private readonly bakingSlots = new Set<number>();
   private orders = 0;
   private worker: Worker | null = null;
   private broken = false;
@@ -648,8 +700,8 @@ export class Renderer {
     const fail = (): void => {
       // Without a worker everything is built right here, a little at a time.
       this.worker?.terminate(); this.worker = null; this.broken = true;
-      for (const b of this.baking.values()) if (this.buildings.get(b.slot) === b) { b.shellDue = true; b.roomsDue = b.hurt; this.waiting.add(b); }
-      this.baking.clear();
+      for (const old of this.baking.values()) { const b=this.buildings.get(old.slot); if (b) { b.shellDue=true; b.roomsDue=b.hurt; this.waiting.add(b); } }
+      this.baking.clear(); this.bakingSlots.clear();
     };
     try {
       this.worker = new Worker(new URL('./mesh.worker.ts', import.meta.url), { type: 'module' });
@@ -663,7 +715,8 @@ export class Renderer {
   private baked(r: Baked): void {
     const asked = this.baking.get(r.id), b = asked && this.buildings.get(asked.slot), gl = this.gl;
     this.baking.delete(r.id);
-    if (!b || b.handle !== asked.handle) return;
+    if (asked) this.bakingSlots.delete(asked.slot);
+    if (!b || !asked || b.handle !== asked.handle) return;
     if (r.near && r.far) { b.mesh = { near: r.near, far: r.far }; this.chunkOf(b).dirty = true; }
     if (r.wreck && b.hurt) {
       if (!b.wreck) { const vbo = gl.createBuffer()!; b.wreck = { vbo, vao: this.buildingVao(vbo), count: 0 }; }
@@ -683,14 +736,14 @@ export class Renderer {
       let b: Building | undefined, least = Infinity;
       for (const o of this.waiting) {
         const d = this.away(o);
-        if (d < least && !(this.clock - (o.asked ?? -9) < 0.5)) { least = d; b = o; }
+        if (d < least && !this.bakingSlots.has(o.slot) && !(this.clock - (o.asked ?? -9) < 0.5)) { least = d; b = o; }
       }
       if (!b) break;
       b.asked = this.clock;
       this.waiting.delete(b);
       const { mesh, wreck, ...plain } = b, order: Order = { id: ++this.orders, b: plain, shell: !!b.shellDue || !mesh, rooms: !!b.roomsDue && !!b.hurt };
       b.shellDue = b.roomsDue = false;
-      this.baking.set(order.id, b);
+      this.baking.set(order.id, b); this.bakingSlots.add(b.slot);
       if (worker) worker.postMessage(order);
       else { this.baked(bake(order)); if (performance.now() - start > 5) break; }
     }
@@ -716,8 +769,64 @@ export class Renderer {
       const m = this.writer;
       m.reset();
       const list=[...c.slots].map(slot=>this.buildings.get(slot)).filter((b):b is Building=>!!b?.mesh);
-      c.ranges=[];
-      for(const b of list){const at=m.count;m.append(b.mesh!.near);c.ranges.push({slot:b.slot,nearAt:at,nearCount:m.count-at,farAt:0,farCount:0,x0:b.x*CELL-4,z0:b.z*CELL-4,x1:(b.x+b.w)*CELL+4,z1:(b.z+b.d)*CELL+4,y0:b.y-3,y1:b.y+b.floors*3+30});}
+      // If replacement geometry has the same lengths, patch precisely the
+      // affected building's two vertex ranges. Its neighbours are untouched.
+      const bounds=(b:Building)=>({x0:b.x*CELL-4,z0:b.z*CELL-4,x1:(b.x+b.w)*CELL+4,z1:(b.z+b.d)*CELL+4,y0:b.y-3,y1:b.y+b.floors*3+30});
+      if (c.vbo && sameMeshLayout(c.ranges,list.map(b=>({slot:b.slot,mesh:b.mesh!})),MeshWriter.STRIDE)) {
+        gl.bindBuffer(gl.ARRAY_BUFFER,c.vbo);
+        for (let k=0;k<list.length;k++) {
+          const b=list[k], r=c.ranges[k], mesh=b.mesh!;
+          if(c.uploaded.get(b.slot)!==mesh){
+            if(mesh.near.byteLength)gl.bufferSubData(gl.ARRAY_BUFFER,r.nearAt*MeshWriter.STRIDE,mesh.near);
+            if(mesh.far.byteLength)gl.bufferSubData(gl.ARRAY_BUFFER,r.farAt*MeshWriter.STRIDE,mesh.far);
+            c.uploaded.set(b.slot,mesh);
+          }
+          Object.assign(r,bounds(b));
+        }
+        c.dirty=false;
+        if (performance.now()-start>3) break;
+        continue;
+      }
+      // Length-changing repairs/destruction shift later ranges. Rather than
+      // read and concatenate all unchanged JavaScript meshes again, resize
+      // on the GPU and copy their old packed ranges directly. Keep the same
+      // contiguous near/far layout, so rendering uses exactly the same draws.
+      if(c.vbo && c.vao && typeof gl.copyBufferSubData==='function' && list.some(b=>c.uploaded.get(b.slot)===b.mesh)){
+        const previous=new Map(c.ranges.map(r=>[r.slot,r]));
+        let end=0;
+        const ranges=list.map(b=>{
+          const nearAt=end,nearCount=b.mesh!.near.byteLength/MeshWriter.STRIDE;
+          end+=nearCount;return {slot:b.slot,nearAt,nearCount,farAt:0,farCount:0,...bounds(b)};
+        });
+        const count=end;
+        for(let k=0;k<list.length;k++){const r=ranges[k];r.farAt=end;r.farCount=list[k].mesh!.far.byteLength/MeshWriter.STRIDE;end+=r.farCount;}
+        const vbo=gl.createBuffer()!;
+        gl.bindBuffer(gl.COPY_READ_BUFFER,c.vbo);
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER,vbo);
+        gl.bufferData(gl.COPY_WRITE_BUFFER,end*MeshWriter.STRIDE,gl.DYNAMIC_DRAW);
+        let src=0,dst=0,length=0;
+        const flush=()=>{if(length)gl.copyBufferSubData(gl.COPY_READ_BUFFER,gl.COPY_WRITE_BUFFER,src,dst,length);length=0;};
+        for(const side of ['near','far'] as const)for(let k=0;k<list.length;k++){
+          const b=list[k],r=ranges[k],old=previous.get(b.slot),bytes=b.mesh![side],at=r[side==='near'?'nearAt':'farAt']*MeshWriter.STRIDE;
+          if(!bytes.byteLength)continue;
+          if(old && c.uploaded.get(b.slot)===b.mesh){
+            const from=old[side==='near'?'nearAt':'farAt']*MeshWriter.STRIDE;
+            if(length && src+length===from && dst+length===at)length+=bytes.byteLength;
+            else {flush();src=from;dst=at;length=bytes.byteLength;}
+          }else {flush();gl.bufferSubData(gl.COPY_WRITE_BUFFER,at,bytes);}
+        }
+        flush();
+        gl.bindBuffer(gl.COPY_READ_BUFFER,null);gl.bindBuffer(gl.COPY_WRITE_BUFFER,null);
+        gl.deleteBuffer(c.vbo);gl.deleteVertexArray(c.vao);
+        c.vbo=vbo;c.vao=this.buildingVao(vbo);c.ranges=ranges;
+        c.count=c.farAt=count;c.farCount=end-count;
+        c.uploaded.clear();for(const b of list)c.uploaded.set(b.slot,b.mesh!);
+        c.dirty=false;
+        if(performance.now()-start>3)break;
+        continue;
+      }
+      c.ranges=[]; c.uploaded.clear();
+      for(const b of list){const at=m.count;m.append(b.mesh!.near);c.uploaded.set(b.slot,b.mesh!);c.ranges.push({slot:b.slot,nearAt:at,nearCount:m.count-at,farAt:0,farCount:0,...bounds(b)});}
       c.count=m.count;c.farAt=c.count;
       for(let k=0;k<list.length;k++){const r=c.ranges[k];r.farAt=m.count;m.append(list[k].mesh!.far);r.farCount=m.count-r.farAt;}
       c.farCount=m.count-c.count;
@@ -733,8 +842,9 @@ export class Renderer {
 
   private buildProps(c: Chunk): void {
     const gl = this.gl;
+    if (c.streetDirty) this.buildStreet(c);
+    if (!c.propsDirty) return;
     c.propsDirty = false;
-    this.freeProps(c);
     const lists: Record<string, number[]> = { broadleaf: [], conifer: [], lamp: [], signal:[], chunk: [] };
     const n = this.size;
     for (let z = c.z * CHUNK; z < (c.z + 1) * CHUNK; z++) for (let x = c.x * CHUNK; x < (c.x + 1) * CHUNK; x++) {
@@ -765,25 +875,54 @@ export class Renderer {
           pine ? 0.20 + t * 0.06 : 0.30 + t * 0.16, pine ? 0.34 + t * 0.06 : 0.42 + t * 0.09, pine ? 0.22 : 0.17, 1);
       }
     }
+    // Keep buffers and VAOs for untouched prop categories (e.g. lamps and
+    // vegetation when only a ruin's rubble changed). Geometry and draw
+    // order are byte-for-byte the same as a full rebuild.
+    const previous = new Map(c.props.map(p => [p.model, p]));
+    c.props = [];
+    for (const [name, list] of Object.entries(lists)) {
+      if (!list.length) continue;
+      const model = this.models[name], old = previous.get(model);
+      const data = new Float32Array(list);
+      if (old) {
+        previous.delete(model);
+        if (data.length !== old.data.length || data.some((v, k) => v !== old.data[k])) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, old.vbo);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          old.data = data;
+          old.count = data.length / 12;
+        }
+        c.props.push(old);
+      } else {
+        const vbo = gl.createBuffer()!;
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        const low = this.models[`${name}Far`];
+        c.props.push({ model, data, count: data.length / 12, vbo, vao: this.propVao(model, vbo, 0), far: low && { model: low, vao: this.propVao(low, vbo, 0) } });
+      }
+    }
+    for (const p of previous.values()) { gl.deleteBuffer(p.vbo); gl.deleteVertexArray(p.vao); if (p.far) gl.deleteVertexArray(p.far.vao); }
+  }
+
+  private buildStreet(c: Chunk): void {
+    c.streetDirty = false;
+    const gl = this.gl, n = this.size;
     const mesh = writeStreets((x, z) => (x < 0 || z < 0 || x >= n || z >= n ? 0 : this.cells[z * n + x]), this.ground, c.x * CHUNK, c.z * CHUNK, CHUNK);
-    if (mesh.length) {
+    if (!mesh.length) {
+      if (c.street) { gl.deleteBuffer(c.street.vbo); gl.deleteVertexArray(c.street.vao); c.street = null; }
+      return;
+    }
+    if (!c.street) {
       const vbo = gl.createBuffer()!, vao = gl.createVertexArray()!;
       gl.bindVertexArray(vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
       for (const k of [0, 1]) { gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k, 3, gl.FLOAT, false, 24, k * 12); }
       gl.bindVertexArray(null);
-      c.street = { vao, vbo, count: mesh.length / 6 };
+      c.street = { vao, vbo, count: 0 };
     }
-    for (const [name, list] of Object.entries(lists)) {
-      if (!list.length) continue;
-      const vbo = gl.createBuffer()!;
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(list), gl.STATIC_DRAW);
-      const model = this.models[name];
-      const low = this.models[`${name}Far`];
-      c.props.push({ model, count: list.length / 12, vbo, vao: this.propVao(model, vbo, 0), far: low && { model: low, vao: this.propVao(low, vbo, 0) } });
-    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, c.street.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
+    c.street.count = mesh.length / 6;
   }
 
   private modelAttribs(vbo: WebGLBuffer): void {
@@ -1013,7 +1152,7 @@ export class Renderer {
       this.bindWorld(p);
       for (const { c, dist } of list) {
         if (dist > reach) continue;
-        if (c.propsDirty) this.buildProps(c);
+        if (c.propsDirty || c.streetDirty) this.buildProps(c);
         for (const q of c.props) {
           if ((q.model===this.models.lamp||q.model===this.models.signal)&&dist>260)continue;
           p.i('u_wind', q.model===this.models.lamp||q.model===this.models.signal?0:1);
@@ -1111,10 +1250,8 @@ export class Renderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
     this.programs.particle.use().m('u_vp', cam.vp).f('u_right', ...cam.right).f('u_up', ...cam.up).f('u_clock', this.clock).f('u_ambient', ...ambient);
-    gl.bindVertexArray(this.particles.vao);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particles.count);
+    this.hud.draws+=this.particles.draw(this.clock);
     gl.depthMask(true);
-    this.hud.draws++;
   }
 
   // ---- pixel view -------------------------------------------------------------------------------

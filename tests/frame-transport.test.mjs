@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { rolldown } from 'rolldown';
+
+const bundle=await rolldown({input:new URL('../web/src/frame-transport.ts',import.meta.url).pathname});
+const {output}=await bundle.generate({format:'esm'});
+const {FrameBuffers,StaticDelta,buildingRecordWords,chunkRecordWords}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
+
+function building(key, fill=1, works=false, alive=true){
+ const n=alive?2*3*4*(works?4:3):0;
+ const words=new Uint32Array(17+n); words[0]=key;words[1]=+alive;words[6]=2;words[7]=3;words[8]=4;words[14]=1024+key;words[16]=works?1<<16:0;
+ words.fill(fill,17);return words;
+}
+function packet(...records){
+ const out=new Uint32Array(1+records.reduce((sum,r)=>sum+r.length,0));out[0]=records.length;let at=1;
+ for(const record of records){out.set(record,at);at+=record.length;}return out;
+}
+
+test('exact building delta suppresses duplicate records, not changes in any field',()=>{
+ const d=new StaticDelta(buildingRecordWords);
+ const a=building(5,17),b=building(8,9,true);
+ assert.deepEqual(d.apply(packet(a,b)),packet(a,b));
+ assert.equal(d.apply(packet(a,b)),null);
+ // Alter every header/payload category without changing record length.
+ for(const at of [2,3,4,5,9,10,11,12,13,14,15,17,17+24,17+48,17+72]){
+   b[at]^=1;
+   assert.deepEqual(d.apply(packet(a,b)),packet(b));
+   assert.equal(d.apply(packet(a,b)),null);
+ }
+ const dead=building(5,0,false,false);
+ assert.deepEqual(d.apply(packet(dead,b)),packet(dead));
+ assert.equal(d.apply(packet(dead)),null);
+ assert.deepEqual(d.apply(packet(a,b)),packet(a));
+ d.clear();
+ assert.deepEqual(d.apply(packet(a,b)),packet(a,b));
+});
+
+test('terrain delta compares complete cell and height contents, and cache eviction always resends',()=>{
+ const d=new StaticDelta(chunkRecordWords,chunkRecordWords());
+ const a=new Uint32Array(chunkRecordWords());a[0]=1;a[3]=0xdeadbeef;
+ const b=new Uint32Array(a);b[0]=2;
+ assert.deepEqual(d.apply(packet(a)),packet(a));
+ assert.equal(d.apply(packet(a)),null);
+ a[a.length-1]=0x80000000;
+ assert.deepEqual(d.apply(packet(a)),packet(a));
+ assert.deepEqual(d.apply(packet(b)),packet(b));
+ assert.deepEqual(d.apply(packet(a)),packet(a));
+ assert.throws(()=>d.apply(Uint32Array.of(1,0)),/Некорректный/);
+});
+
+test('dynamic buffers recycle through transferable messages preserving all bit patterns and exact lengths',()=>{
+ const pool=new FrameBuffers();
+ const payload=Uint32Array.of(0xffc00001,0x7fc12345,0x80000000,0x12345678);
+ const flags=new Uint8Array([0,7,3]);
+ const source=new Float32Array(payload.buffer);
+ for(let i=0;i<100;i++){
+   const w=pool.copy(payload),f=pool.copy(source),b=pool.copy(flags);
+   assert.equal(w.length,4);assert.equal(f.length,4);assert.equal(b.length,3);
+   const received=structuredClone({w,f,b},{transfer:[w.buffer,f.buffer,b.buffer]});
+   assert.deepEqual(received.w,payload);
+   assert.deepEqual(new Uint32Array(received.f.buffer,0,4),payload);
+   assert.deepEqual(received.b,flags);
+   pool.recycle(structuredClone([received.w.buffer,received.f.buffer,received.b.buffer],{transfer:[received.w.buffer,received.f.buffer,received.b.buffer]}));
+ }
+ assert.equal(pool.allocated,3);
+});

@@ -149,9 +149,9 @@ export class ModertonEngine {
     if (!size) return false;
     this.follow(0, false);
     for (const f of this.queue.splice(0)) { this.recycle(f); this.send({ type: 'consumed' }); }
+    this.renderer.reset(size);
     if (this.current) this.recycle(this.current);
     this.current = null; this.alpha = 1;
-    this.renderer.reset(size);
     return true;
   }
 
@@ -337,14 +337,20 @@ export class ModertonEngine {
     c.eye = [x, this.renderer.surface(x, z) + (u[15] === 5 ? 0.5 : u[19] ? 1.35 : 1.62), z];
   }
 
-  private recycle(f: Frame): void { this.send({ type: 'recycle', buffer: f.words.buffer as ArrayBuffer }, [f.words.buffer as ArrayBuffer]); }
+  private recycle(f: Frame): void {
+    const buffers = [f.words.buffer, f.flags.buffer, f.fleet.buffer] as ArrayBuffer[];
+    this.send({ type: 'recycle', buffers }, buffers);
+  }
 
   private take(f: Frame): void {
     const r = this.renderer;
-    if (this.current) this.recycle(this.current);
+    const previous = this.current;
     this.current = f;
-    this.send({ type: 'consumed' });
     r.apply(f);
+    // Fleet interpolation reads the previous buffer during apply. Release
+    // dynamic arrays only after the renderer has moved to the new snapshot.
+    if (previous) this.recycle(previous);
+    this.send({ type: 'consumed' });
     const at = f.length - f.words[26] * OCCUPANT_WORDS;
     r.syncLights(f.words.subarray(at-f.words[29]*LIGHT_WORDS,at));
     r.syncOccupants(f.words[25]-1,f.words.subarray(at,f.length),f.words[0]);

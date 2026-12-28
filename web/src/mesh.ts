@@ -46,28 +46,40 @@ export class MeshWriter {
 
   private vertex(p: Vec3, n: Vec3, color: number, mat: number, u: number, v: number): void {
     const at = this.count++ * MeshWriter.STRIDE;
-    this.reserve(at + MeshWriter.STRIDE);
     const t = this.move;
+    let x = p[0], y = p[1], z = p[2], nx = n[0], ny = n[1], nz = n[2];
     if (t) {
-      p = [t[0] * p[0] + t[1] * p[1] + t[2] * p[2] + t[3], t[4] * p[0] + t[5] * p[1] + t[6] * p[2] + t[7], t[8] * p[0] + t[9] * p[1] + t[10] * p[2] + t[11]];
-      n = [t[0] * n[0] + t[1] * n[1] + t[2] * n[2], t[4] * n[0] + t[5] * n[1] + t[6] * n[2], t[8] * n[0] + t[9] * n[1] + t[10] * n[2]];
+      x = t[0] * p[0] + t[1] * p[1] + t[2] * p[2] + t[3];
+      y = t[4] * p[0] + t[5] * p[1] + t[6] * p[2] + t[7];
+      z = t[8] * p[0] + t[9] * p[1] + t[10] * p[2] + t[11];
+      nx = t[0] * n[0] + t[1] * n[1] + t[2] * n[2];
+      ny = t[4] * n[0] + t[5] * n[1] + t[6] * n[2];
+      nz = t[8] * n[0] + t[9] * n[1] + t[10] * n[2];
     }
     const w = at >> 2;
-    this.f[w] = p[0]; this.f[w + 1] = p[1]; this.f[w + 2] = p[2];
-    this.i8[at + 12] = n[0] * 127; this.i8[at + 13] = n[1] * 127; this.i8[at + 14] = n[2] * 127; this.i8[at + 15] = this.flags;
+    this.f[w] = x; this.f[w + 1] = y; this.f[w + 2] = z;
+    this.i8[at + 12] = nx * 127; this.i8[at + 13] = ny * 127; this.i8[at + 14] = nz * 127; this.i8[at + 15] = this.flags;
     this.u32[w + 4] = (color & 0xffffff) | (mat << 24);
     const l = this.lamp;
-    this.f[w + 5] = l ? l[0] - p[0] : u; this.f[w + 6] = l ? l[1] - p[2] : v;
+    this.f[w + 5] = l ? l[0] - x : u; this.f[w + 6] = l ? l[1] - z : v;
     this.u32[w + 7] = this.slot | this.info << 16;
   }
 
   /** Quad a-b-c-d, counter-clockwise from the outside. */
   quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3, color: number, mat: number, uv: [number, number, number, number]): void {
     const [u0, v0, u1, v1] = uv;
+    // The two triangles share A and C, including all packed attributes.
+    // Reserve once before copying their exact 32-byte representation.
+    const at = this.count * (MeshWriter.STRIDE >> 2);
+    this.reserve((this.count + 6) * MeshWriter.STRIDE);
     this.vertex(a, n, color, mat, u0, v0); this.vertex(b, n, color, mat, u1, v0); this.vertex(c, n, color, mat, u1, v1);
-    this.vertex(a, n, color, mat, u0, v0); this.vertex(c, n, color, mat, u1, v1); this.vertex(d, n, color, mat, u0, v1);
+    this.u32.copyWithin(at + 24, at, at + 8);
+    this.u32.copyWithin(at + 32, at + 16, at + 24);
+    this.count += 2;
+    this.vertex(d, n, color, mat, u0, v1);
   }
   tri(a: Vec3, b: Vec3, c: Vec3, n: Vec3, color: number, mat: number): void {
+    this.reserve((this.count + 3) * MeshWriter.STRIDE);
     this.vertex(a, n, color, mat, 0, 0); this.vertex(b, n, color, mat, 1, 0); this.vertex(c, n, color, mat, 0.5, 1);
   }
 

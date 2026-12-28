@@ -1,4 +1,5 @@
 import { hash } from './math';
+import { intParam } from './lifecycle';
 import { answer, ASK, dialogue, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
@@ -14,7 +15,7 @@ const params = new URLSearchParams(location.search);
 const phone = matchMedia('(pointer: coarse)').matches;
 const num = (v: number): string => Math.round(v).toLocaleString('ru');
 const percent = (v: number): string => `${Math.round(v * 100)}%`;
-const safe = (s: string): string => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+const safe = (s: unknown): string => String(s ?? '—').replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
 const BUILDINGS = ['Частный дом', 'Многоэтажка', 'Башня', 'Магазин', 'Ресторан', 'Офис', 'Завод', 'Ферма', 'Шахта', 'ТЭЦ', 'АЭС', 'Больница', 'Школа', 'Пожарная часть', 'Полиция', 'Мэрия', 'Дом правительства', 'Казарма', 'ПВО', 'База дронов', 'Оружейный завод', 'Парк', 'Стройбаза', 'Свалка', 'Кладбище', 'Похоронное бюро', 'Склад стройматериалов', 'Автозавод', 'Автосалон', 'Парковка'];
 let motorKinds = [27, 28, 29];
@@ -26,10 +27,13 @@ const RANKS: Record<string, string> = { Mayor: 'мэр', President: 'прези�
 interface Tool { name: string; hint: string; drag?: boolean; use: (h: Hit) => Promise<unknown> | void }
 const engine = new ModertonEngine($<HTMLCanvasElement>('#view'));
 Object.assign(window, { moderton: engine });
+engine.controls.enabled = false;
 
 let hide = 0;
 const say = (text: string): void => { $('#note').textContent = text; $('#note').hidden = false; clearTimeout(hide); hide = window.setTimeout(() => ($('#note').hidden = true), 4500); };
 engine.onError = (m) => { clearTimeout(hide); $('#note').textContent = m; $('#note').hidden = false; };
+const report = (e: unknown): void => { console.error(e); say(e instanceof Error ? e.message : String(e)); };
+window.addEventListener('unhandledrejection', (e) => { e.preventDefault(); report(e.reason); });
 
 // ---- tools --------------------------------------------------------------------------------------
 
@@ -106,7 +110,7 @@ function group(id: string): void {
   tray.hidden = open || !id; tray.dataset.group = id;
   for (const b of all('[data-group]:not(#tray)')) b.setAttribute('aria-pressed', String(!tray.hidden && b.dataset.group === id));
   if (tray.hidden) return;
-  $('#card').hidden = true;
+  closeCard();
   const tools = frontier && id === 'found' ? ['pioneers','build','road','remove','country'] : GROUPS[id];
   $('#tools').innerHTML = tools.map((k) => `<button data-tool="${k}" aria-pressed="false">${TOOLS[k].name}</button>`).join('');
   all('#tools button').forEach(decorate);
@@ -117,11 +121,13 @@ function group(id: string): void {
 
 type Row = [string, string];
 interface Action { label: string; run: () => unknown }
-function card(title: string, rows: Row[], actions: Action[] = []): void {
+function closeCard(): void { endTalk(); $('#card').hidden = true; }
+function card(title: string, rows: Row[], actions: Action[] = [], conversation = false): void {
+  if (!conversation) endTalk();
   $('#card').dataset.list='false';
   $('#title').textContent = title;
   $('#rows').innerHTML = rows.map(([a, b]) => `<dt>${safe(a)}</dt><dd>${safe(b)}</dd>`).join('');
-  const box = $('#actions');
+  const box = $('#actions'); $('#card').scrollTop = 0;
   box.replaceChildren(...actions.map((a) => { const b = document.createElement('button'); b.textContent = a.label; b.onclick = () => void a.run(); return b; }));
   $('#card').hidden = false;
 }
@@ -131,7 +137,7 @@ function stopTracking(): void { tracking = 0; $('#tracking').hidden = true; }
 /** Keeps the camera over one vehicle until its trip is over. */
 function followTrip(id: number): void {
   if (!trips().some((v) => v.id === id)) return say('Этот рейс уже закончился');
-  group(''); $('#card').hidden = true; $('#note').hidden = true;
+  group(''); closeCard(); $('#note').hidden = true;
   engine.setMode('iso'); mark(); engine.camera.zoom = 49; engine.camera.pitch = 1.04;
   tracking = id; $('#tracking').hidden = false;
   const frame = (): void => {
@@ -230,6 +236,7 @@ const map = atlas(engine, look, town, state);
 // ---- camera -------------------------------------------------------------------------------------
 
 function mark(): void {
+  engine.controls.reset(); $('#knob').style.transform = '';
   const m = engine.camera.mode;
   for (const b of all('[data-mode]')) b.setAttribute('aria-pressed', String(b.dataset.mode === m));
   $('#body').hidden = m !== 'person';
@@ -237,8 +244,9 @@ function mark(): void {
   document.body.dataset.view = m === 'person' ? (engine.controlling ? 'walk' : 'watch') : m;
 }
 async function person(id: number, control: boolean): Promise<void> {
+  endTalk();
   if (!await engine.live(id, control)) return say('Рядом нет жителей на улице');
-  group(''); $('#card').hidden = true; mark();
+  group(''); closeCard(); mark();
   if (control && !engine.controlling) say('Сейчас им нельзя управлять: он ранен, погиб или на выезде. Можно смотреть его глазами');
   else if (control) say(phone ? 'Слева джойстик, справа веди пальцем, чтобы осмотреться' : 'WASD — идти, Shift — бежать, мышь — смотреть');
 }
@@ -261,22 +269,43 @@ function look(x: number, z: number): void {
 
 const store = (type: IDBTransactionMode, act: (s: IDBObjectStore) => IDBRequest): Promise<any> => new Promise((ok, no) => {
   const r = indexedDB.open('moderton-region', 1);
+  r.onblocked = () => no(new Error('Хранилище занято другой вкладкой'));
   r.onupgradeneeded = () => r.result.createObjectStore('worlds');
   r.onerror = () => no(r.error);
-  r.onsuccess = () => { const t = r.result.transaction('worlds', type), q = act(t.objectStore('worlds')); t.oncomplete = () => { ok(q.result); r.result.close(); }; t.onabort = t.onerror = () => { no(t.error ?? q.error); r.result.close(); }; };
+  r.onsuccess = () => {
+    try { const t = r.result.transaction('worlds', type), q = act(t.objectStore('worlds')); t.oncomplete = () => { ok(q.result); r.result.close(); }; t.onabort = t.onerror = () => { no(t.error ?? q.error); r.result.close(); }; }
+    catch (e) { r.result.close(); no(e); }
+  };
 });
+let busy = false;
+async function menuTask(action: () => Promise<void>): Promise<void> {
+  if (busy) return;
+  busy = true; $('#menu').setAttribute('inert','');
+  engine.controls.reset();
+  try { await action(); } catch (e) { report(e); }
+  finally { busy = false; $('#menu').removeAttribute('inert'); }
+}
 async function save(): Promise<void> {
-  try { await store('readwrite', (s) => s.put(null, 'probe')); const data = await engine.save(); await store('readwrite', (s) => s.put(data, 'main')); say('Мир сохранён'); } catch { say('Не удалось сохранить: браузер не дал место'); }
+  await menuTask(async () => {
+    if (!engine.active) return say('Сначала запусти мир');
+    const data = await engine.save();
+    if (!(data instanceof Uint8Array) || data.length < 8) throw new Error('Симуляция вернула пустое сохранение');
+    await store('readwrite', (s) => s.put(data, 'main'));
+    say('Мир сохранён');
+  });
 }
 async function world(seed: number, countries: number, size?: number): Promise<void> {
   engine.onError('Создаю мир…');
-  const opt = (k: string, d: number): number => Number(params.get(k) ?? d);
-  await engine.start({ size: size ?? opt('size', 256), seed, countries, cities: opt('cities', 2), people: opt('people', phone ? 900 : 1500) });
+  endTalk();
+  const opt = (k: string, d: number, min: number, max: number): number => intParam(params.get(k), d, min, max);
+  const requested = size ?? opt('size', 256, 64, 1024);
+  const tiles = Math.round(requested / 32) * 32;
+  await engine.start({ size: tiles, seed, countries, cities: opt('cities', 2, 1, 8), people: opt('people', phone ? 900 : 1500, 1, 20000) });
   if (size) await engine.command(22);
   await ready();
 }
 async function ready(): Promise<void> {
-  $('#note').hidden = true; $('#menu').hidden = true;
+  endTalk(false); known.clear(); scripts.clear(); bubbles.replaceChildren();
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
   frontier = w.frontier;
   motorKinds = w.motorKinds;
@@ -285,7 +314,7 @@ async function ready(): Promise<void> {
   engine.setMode(frontier ? 'pixel' : 'iso');
   engine.camera.zoom=frontier ? 420 : 260;
   if (c) { engine.camera.x = c.x; engine.camera.z = c.z; }
-  map.reset(); group(''); $('#card').hidden=true; speed(1); mark();
+  map.reset(); group(''); closeCard(); speed(1); mark();
   if (frontier && !c) {
     const cell=await engine.command(24);
     if (cell>=0) {
@@ -294,18 +323,23 @@ async function ready(): Promise<void> {
     }
     group('found'); choose('pioneers');
   }
+  $('#note').hidden = true; $('#menu').hidden = true; engine.controls.enabled = true;
 }
 async function open(): Promise<void> {
-  const data = await store('readonly', (s) => s.get('main')).catch(() => null);
-  if (!data) return say('Сохранённого мира нет');
-  engine.onError('Загружаю мир…');
-  if (!engine.status.tick) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
-  if (!await engine.load(data)) return say('Сохранение сделано в другой версии игры и не подходит');
-  await ready();
-  if (data[4] === 15 || data[4] === 16) {
-    const world = await engine.describe(Subject.World);
-    if (world.towed > 0) say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);
-  }
+  await menuTask(async () => {
+    const data = await store('readonly', (s) => s.get('main'));
+    if (!data) return say('Сохранённого мира нет');
+    if (!(data instanceof Uint8Array) || data.length < 8) return say('Сохранение повреждено');
+    engine.onError('Загружаю мир…');
+    endTalk();
+    if (!engine.active) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
+    if (!await engine.load(data)) return say('Сохранение повреждено или сделано в несовместимой версии');
+    await ready();
+    if (data[4] === 15 || data[4] === 16) {
+      const world = await engine.describe(Subject.World);
+      if (world.towed > 0) say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);
+    }
+  });
 }
 const speed = (v: number): void => { engine.speed = v; for (const b of all('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === v)); };
 
@@ -325,11 +359,12 @@ async function news(e: GameEvent): Promise<void> {
 const bubbles = document.createElement('div');
 bubbles.id = 'bubbles'; document.body.append(bubbles);
 const known = new Map<number, Promise<any>>();
-const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id))); } return p; };
+const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id).catch((e) => { known.delete(id); throw e; }))); } return p; };
 const scripts = new Map<string, { lines: Line[]; from: number }>();
 let listening = false;
 async function listen(): Promise<void> {
   const c = engine.camera, walk = c.mode === 'person' || c.mode === 'free';
+  if (!engine.active || busy || document.hidden || !$('#menu').hidden) { bubbles.replaceChildren(); return; }
   if (listening || !(walk || c.mode === 'iso' && c.zoom < 110)) { if (!listening) bubbles.replaceChildren(); return; }
   listening = true;
   try {
@@ -338,46 +373,56 @@ async function listen(): Promise<void> {
       .map(([a, b, start, ax, az, bx, bz, place]) => ({ a, b, start, place, at: [[ax, engine.renderer.surface(ax, az), az], [bx, engine.renderer.surface(bx, bz), bz]] }));
     const inside = engine.renderer.occupants;
     if (walk) for (const [a, b, start] of inside.chats(now)) { const p = inside.people.get(a)!, q = inside.people.get(b)!; if (Math.abs(p.y + 1.6 - c.eye[1]) < 1.6) list.push({ a, b, start, place: '', at: [[p.x, p.y, p.z], [q.x, q.y, q.z]] }); }
-    const near = list.map((t) => ({ ...t, d: Math.hypot(t.at[0][0] - ex, t.at[0][2] - ez) })).filter((t) => t.d < (walk ? 26 : 45) && t.a !== talkingTo && t.b !== talkingTo).sort((p, q) => p.d - q.d).slice(0, 4);
+    const near = list.map((t) => ({ ...t, d: Math.hypot(t.at[0][0] - ex, t.at[0][2] - ez) })).filter((t) => t.a !== t.b && t.a > 0 && t.b > 0 && t.d < (walk ? 26 : 45) && t.a !== talkingTo && t.b !== talkingTo).sort((p, q) => p.d - q.d).slice(0, 4);
     for (const t of near) {
       const key = `${t.a}:${t.b}:${t.start}`;
       let s = scripts.get(key);
-      if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([who(t.a), who(t.b)]); scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
+      if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([who(t.a), who(t.b)]); if (!p || !q) continue; scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
       const k = Math.floor((now - s.from) / 3.6), line = s.lines[k];
       if (!line) continue;
       const [x, y, z] = t.at[line.who], p = engine.screen(x, y + 2.05, z);
       if (!p) continue;
       const el = document.createElement('p'); el.textContent = line.text; el.style.left = `${p[0]}px`; el.style.top = `${p[1]}px`; shown.push(el);
     }
-    bubbles.replaceChildren(...shown);
-  } finally { listening = false; }
+    if (!busy && $('#menu').hidden && engine.active) bubbles.replaceChildren(...shown);
+  } catch { bubbles.replaceChildren(); } finally { listening = false; }
 }
 setInterval(() => void listen(), 250);
 
-let talkingTo = 0;
+let talkingTo = 0, speaker = 0, talkSerial = 0;
+function endTalk(notify = true): void {
+  talkSerial++;
+  if (notify && speaker && engine.active) void engine.command(25, speaker, 0).catch(() => {});
+  talkingTo = speaker = 0;
+}
 async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promise<void> {
+  const me = engine.controlling ? engine.followed_ : 0;
+  if (me === id) return say('Нельзя разговаривать с собой');
+  if (talkingTo !== id) endTalk();
+  const token = ++talkSerial;
   const p = await engine.describe(Subject.Citizen, id);
+  if (token !== talkSerial) return;
   if (!p || p.state === 'Corpse') return say('С ним уже не поговорить');
   if (p.act === 'Sleep') return say(`${p.name} спит, не стоит будить`);
   if (p.act === 'Shelter') return say(`${p.name} прячется, сейчас не до разговоров`);
-  const me = engine.controlling ? engine.followed_ : 0;
-  if (me && me !== id) void engine.command(25, me, id, 1200);
+  if (me) { speaker = me; void engine.command(25, me, id, 1200).catch(report); }
   talkingTo = id;
   const names = async (l: number[]): Promise<string> => (await Promise.all(l.filter(Boolean).map(who))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [job, family, friends] = await Promise.all([p.job ? engine.describe(Subject.Building, p.job) : null, names([p.spouse, p.mother, p.father]), names(p.friends)]);
+  if (token !== talkSerial) return;
   const reply = answer(topic, p, { job: job ? BUILDINGS[job.style >= 27 ? job.style : job.kind] ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
   const rows: Row[] = [...said, ['Ты', ASK.find((a) => a[0] === topic)![1]], [p.name.split(' ')[0], reply]].slice(-8) as Row[];
-  const done = (): void => { talkingTo = 0; if (me) void engine.command(25, me, 0); };
-  card(p.name, rows, topic === 'bye' ? [{ label: 'О жителе', run: () => citizen(id) }] : ASK.map(([t, label]) => ({ label, run: () => talk(id, t, rows) })));
-  if (topic === 'bye') done(); else $('#close').addEventListener('click', done, { once: true });
+  card(p.name, rows, topic === 'bye' ? [{ label: 'О жителе', run: () => citizen(id) }] : ASK.map(([t, label]) => ({ label, run: () => talk(id, t, rows) })), true);
+  if (topic === 'bye') endTalk();
 }
 
 engine.onEvent = (e) => void news(e);
-engine.onLost = () => { engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
+engine.onLost = () => { endTalk(); engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
 let knocked = 0;
 engine.onLocked = () => { if (performance.now() - knocked > 4000) { knocked = performance.now(); say('Дверь закрыта на ключ'); } };
-engine.onReleased = () => say('Управление прервано: житель ранен или его забрали');
+engine.onReleased = () => { endTalk(); mark(); say('Управление прервано: житель ранен или его забрали'); };
 engine.controls.onTap = async (u, v) => {
+  if (!engine.active || busy || !$('#menu').hidden) return;
   const h = engine.pick(u, v);
   if (!h) return;
   if (TOOLS[tool]) return void TOOLS[tool].use(h);
@@ -402,32 +447,32 @@ engine.controls.onTap = async (u, v) => {
   const cell = await engine.describe(Subject.Cell, h.cell);
   if (cell?.building) return house(cell.building);
   if (cell?.city >= 0) return town(cell.city);
-  $('#card').hidden = true;
+  closeCard();
 };
 for (const b of all('[data-mode]')) b.onclick = () => { group(''); void mode(b.dataset.mode as CameraMode); };
 for (const b of all('[data-speed]')) b.onclick = () => speed(Number(b.dataset.speed));
 for (const b of all('[data-group]')) b.onclick = () => group(b.dataset.group!);
-$('#body').onclick = async () => { await engine.control(!engine.controlling); mark(); };
+$('#body').onclick = async () => { const b = $<HTMLButtonElement>('#body'); if (b.disabled) return; b.disabled = true; try { endTalk(); await engine.control(!engine.controlling); mark(); } catch (e) { report(e); } finally { b.disabled = false; } };
 all('#groups button, #modes button, #layer, #dispatch, #open').forEach(decorate);
-$('#states').onclick = () => { group(''); $('#card').hidden=true; map.open(); };
+$('#states').onclick = () => { group(''); closeCard(); map.open(); };
 $('#views').onclick = () => {
   const open = $('#modes').hidden;
-  group(''); $('#card').hidden=true; $('#modes').hidden=!open;
+  group(''); closeCard(); $('#modes').hidden=!open;
   $('#views').setAttribute('aria-pressed',String(open));
   $('#hand').setAttribute('aria-pressed',String(!open));
 };
-$('#hand').onclick = () => { group(''); $('#card').hidden=true; $('#note').hidden=true; };
+$('#hand').onclick = () => { group(''); closeCard(); $('#note').hidden=true; };
 
-$('#close').onclick = () => { $('#card').hidden = true; };
-$('#open').onclick = () => { stopTracking(); $('#menu').hidden = false; $('#back').hidden = !engine.status.tick; };
-$('#back').onclick = () => { $('#menu').hidden = true; };
+$('#close').onclick = () => { closeCard(); };
+$('#open').onclick = () => { stopTracking(); closeCard(); engine.controls.enabled = false; engine.controls.reset(); if (document.pointerLockElement === engine.canvas) document.exitPointerLock(); $('#knob').style.transform = ''; $('#menu').hidden = false; $('#back').hidden = !engine.active; };
+$('#back').onclick = () => { $('#menu').hidden = true; engine.controls.enabled = true; };
 $('#save').onclick = () => void save();
 $('#load').onclick = () => void open();
 let size=256;
 const seed=$<HTMLInputElement>('#seed');
 const randomSeed=()=>Math.floor(Math.random()*1e6)+1;
 function setup(on:boolean):void {
-  $('#setup').hidden=!on; $('#starts').hidden=on; $('#back').hidden=on || !engine.status.tick;
+  $('#setup').hidden=!on; $('#starts').hidden=on; $('#back').hidden=on || !engine.active;
 }
 function selectSize(n:number):void {
   size=n;
@@ -440,11 +485,7 @@ $('#scratch').onclick=()=>{seed.value=String(randomSeed());selectSize(size);setu
 $('#cancel').onclick=()=>setup(false);
 async function launch(fresh:boolean):Promise<void> {
   if(fresh && (!seed.value || !seed.reportValidity())) return say('Введи целый код от 1 до 2147483647');
-  $('#menu').setAttribute('inert','');
-  try {
-    await world(fresh?Number(seed.value):randomSeed(),fresh?0:Number($<HTMLSelectElement>('#count').value),fresh?size:undefined);
-  } catch { say('Не удалось создать мир. Попробуй карту поменьше.'); }
-  finally { $('#menu').removeAttribute('inert'); }
+  await menuTask(() => world(fresh?Number(seed.value):randomSeed(),fresh?0:Number($<HTMLSelectElement>('#count').value),fresh?size:undefined));
 }
 $('#create').onclick=()=>void launch(true);
 $('#fresh').onclick=()=>void launch(false);
@@ -456,11 +497,11 @@ const steer = (x: number, y: number): void => { engine.controls.stick.x = x; eng
 const touch = (e: PointerEvent): void => { const r = pad.getBoundingClientRect(), x = ((e.clientX - r.left) / r.width) * 2 - 1, y = ((e.clientY - r.top) / r.height) * 2 - 1, l = Math.max(1, Math.hypot(x, y)); steer(x / l, y / l); };
 pad.onpointerdown = (e) => { pad.setPointerCapture(e.pointerId); touch(e); };
 pad.onpointermove = (e) => { if (pad.hasPointerCapture(e.pointerId)) touch(e); };
-pad.onpointerup = pad.onpointercancel = () => steer(0, 0);
+pad.onpointerup = pad.onpointercancel = pad.onlostpointercapture = () => steer(0, 0);
 for (const [id, v] of [['#rise', 1], ['#sink', -1]] as const) {
   const b = $(id);
   b.onpointerdown = (e) => { b.setPointerCapture(e.pointerId); engine.controls.lift = v; };
-  b.onpointerup = b.onpointercancel = () => { engine.controls.lift = 0; };
+  b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => { engine.controls.lift = 0; };
 }
 for (const e of ['gesturestart', 'dblclick']) document.addEventListener(e, (x) => x.preventDefault());
 
@@ -470,6 +511,11 @@ setInterval(() => {
   if (s.tick) $('#stat').textContent = `День ${s.day}, ${String(Math.floor(s.hour)).padStart(2, '0')}:${String(m).padStart(2, '0')} · жителей ${num(s.people)} · машин ${num(s.vehicles)} · ${Math.round(s.fps)} FPS`;
 }, 400);
 
-engine.renderer.quality = (params.get('quality') as Quality) ?? (phone ? 'medium' : 'high');
-engine.renderer.adaptive = !params.has('quality');
-if (params.has('seed') || params.has('mode')) void world(Number(params.get('seed') ?? 7), Number(params.get('countries') ?? 3)).then(() => mode((params.get('mode') as CameraMode) ?? 'iso')).catch((e) => engine.onError(String(e)));
+const quality = params.get('quality') as Quality;
+const fixedQuality = ['low','medium','high'].includes(quality);
+engine.renderer.quality = fixedQuality ? quality : (phone ? 'medium' : 'high');
+engine.renderer.adaptive = !fixedQuality;
+if (params.has('seed') || params.has('mode')) {
+  const m = params.get('mode') as CameraMode;
+  void menuTask(async () => { await world(intParam(params.get('seed'), 7, 1, 2147483647), intParam(params.get('countries'), 3, 0, 5)); await mode(['iso','free','pixel','person'].includes(m) ? m : 'iso'); });
+}

@@ -1,5 +1,6 @@
 import { FRAME_MS, type FromWorker, type ToWorker, type ViewRequest } from './protocol';
 import { Simulation } from './sim';
+import { FrameWindow } from './lifecycle';
 import wasmUrl from '../wasm/engine.wasm?url';
 
 const scope = self as unknown as { postMessage(m: FromWorker, transfer?: Transferable[]): void };
@@ -7,6 +8,7 @@ const pool: ArrayBuffer[] = [];
 let sim: Simulation | null = null;
 let speed = 1;
 let owed = 0;
+const frames = new FrameWindow();
 let next = 0;
 let view: ViewRequest = { x: 0, z: 0, dx: 0, dz: 0, near: 0, far: 1e6, follow: 0, limit: 60000 };
 
@@ -19,7 +21,7 @@ function copy(words: Uint32Array): Uint32Array {
 }
 
 function frame(): void {
-  if (!sim) return;
+  if (!sim || !frames.available) return;
   const start = performance.now();
   owed += speed;
   let ticks = 0;
@@ -43,6 +45,7 @@ function frame(): void {
   const transfer: Transferable[] = [fleet.buffer as ArrayBuffer,words.buffer as ArrayBuffer, flags.buffer as ArrayBuffer];
   if (chunks) transfer.push(chunks.buffer as ArrayBuffer);
   if (buildings) transfer.push(buildings.buffer as ArrayBuffer);
+  frames.sent();
   scope.postMessage({ type: 'frame', fleet, words, length, flags, chunks, buildings, cost: performance.now() - start, ticks }, transfer);
 }
 
@@ -71,6 +74,7 @@ self.onmessage = async ({ data: m }: MessageEvent<ToWorker>) => {
     }
     if (m.type === 'speed') speed = m.value;
     else if (m.type === 'view') view = m.view;
+    else if (m.type === 'consumed') frames.consumed();
     else if (m.type === 'recycle') { if (pool.length < 4) pool.push(m.buffer); }
     else if (!sim) return;
     else if (m.type === 'command') scope.postMessage({ type: 'reply', id: m.id, value: sim.command(m.args) });

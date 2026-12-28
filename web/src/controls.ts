@@ -12,10 +12,12 @@ export class Controls {
   brush: ((u: number, v: number) => void) | null = null;
   /** Rise and descend buttons of the free camera, -1..1. */
   lift = 0;
+  enabled = true;
   private twist: number | null = null;
   private moved = 0;
   private pinch = 0;
   private yawTarget: number | null = null;
+  private lockMove = 0;
   /** On-screen stick, -1..1. */
   readonly stick = { x: 0, y: 0 };
 
@@ -26,22 +28,28 @@ export class Controls {
     c.addEventListener('pointerdown', (e) => {
       engine.sound.unlock();
       c.setPointerCapture(e.pointerId);
+      this.lockMove = 0;
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
       this.moved = this.pointers.size > 1 ? 99 : 0;
       this.pinch = 0; this.twist = null;
-      if (engine.camera.mode === 'person' && engine.controlling && e.pointerType === 'mouse') void Promise.resolve(c.requestPointerLock()).catch(() => {});
+      if (engine.camera.mode === 'person' && engine.controlling && e.pointerType === 'mouse' && document.pointerLockElement !== c && c.requestPointerLock) {
+        try { void Promise.resolve(c.requestPointerLock()).catch(() => {}); } catch { /* drag still works */ }
+        this.moved = 99;
+      }
     });
     const up = (e: PointerEvent): void => {
       const p = this.pointers.get(e.pointerId);
       this.pointers.delete(e.pointerId);
-      this.pinch = 0;
-      if (p && e.type === 'pointerup' && this.moved < 6 && p.button === 0) {
+      this.pinch = 0; this.twist = null;
+      if (p && e.type === 'pointerup' && this.moved < 6 && this.lockMove < 6 && p.button === 0) {
         const r = c.getBoundingClientRect();
-        this.onTap((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+        this.onTap(document.pointerLockElement === c ? 0.5 : (e.clientX - r.left) / r.width, document.pointerLockElement === c ? 0.5 : (e.clientY - r.top) / r.height);
       }
     };
     c.addEventListener('pointerup', up);
     c.addEventListener('pointercancel', up);
+    c.addEventListener('lostpointercapture', up);
+    document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement !== c) this.reset(); });
     c.addEventListener('pointermove', (e) => this.drag(e));
     c.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -49,19 +57,28 @@ export class Controls {
       this.zoom(Math.exp(clamp(e.deltaY, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
     }, { passive: false });
     addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement) return;
+      if (!this.enabled || e.target instanceof HTMLElement && (e.target.matches('input,select,textarea') || e.target.isContentEditable)) return;
+      if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
       this.keys.add(e.code);
       if (engine.camera.mode === 'iso' && !e.repeat && (e.code === 'KeyQ' || e.code === 'KeyE')) this.yawTarget = (this.yawTarget ?? engine.camera.yaw) + (e.code === 'KeyQ' ? 1 : -1) * Math.PI / 4;
     });
     addEventListener('keyup', (e) => this.keys.delete(e.code));
-    addEventListener('blur', () => this.keys.clear());
+    addEventListener('blur', () => this.reset());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.reset(); });
+  }
+
+  reset(): void {
+    this.keys.clear(); this.pointers.clear(); this.stick.x = this.stick.y = this.lift = 0;
+    this.pinch = this.moved = this.lockMove = 0; this.twist = this.yawTarget = null;
   }
 
   held(code: string): boolean { return this.keys.has(code); }
   /** Strafe and forward, -1..1. */
   move(): [number, number] {
+    if (!this.enabled) return [0, 0];
     const k = (a: string, b: string): number => +(this.held(a) || this.held(b));
-    return [k('KeyD', 'ArrowRight') - k('KeyA', 'ArrowLeft') + this.stick.x, k('KeyW', 'ArrowUp') - k('KeyS', 'ArrowDown') - this.stick.y];
+    const x = k('KeyD', 'ArrowRight') - k('KeyA', 'ArrowLeft') + this.stick.x, z = k('KeyW', 'ArrowUp') - k('KeyS', 'ArrowDown') - this.stick.y;
+    const l = Math.max(1, Math.hypot(x, z)); return [x / l, z / l];
   }
 
   private zoom(f: number, u: number, v: number): void {
@@ -82,7 +99,7 @@ export class Controls {
       c.lookYaw -= dx * 0.0032;
       c.lookPitch = clamp(c.lookPitch - dy * 0.0032, -1.5, 1.5);
     };
-    if (document.pointerLockElement === canvas) return look(e.movementX, e.movementY);
+    if (document.pointerLockElement === canvas) { this.lockMove += Math.abs(e.movementX) + Math.abs(e.movementY); return look(e.movementX, e.movementY); }
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
@@ -91,7 +108,7 @@ export class Controls {
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y), r = canvas.getBoundingClientRect();
-      if (this.pinch) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
+      if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
       // Turning two fingers turns the city.
       const angle = Math.atan2(b.y - a.y, b.x - a.x);
       if (c.mode === 'iso' && this.twist !== null) { this.yawTarget = null; c.yaw += Math.atan2(Math.sin(angle - this.twist), Math.cos(angle - this.twist)); }
@@ -100,6 +117,7 @@ export class Controls {
       this.pan(dx / 2, dy / 2);
       return;
     }
+    if (this.pointers.size > 2) return;
     if (this.brush && p.button === 0 && c.mode !== 'person') { const r = canvas.getBoundingClientRect(); return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
     if (c.mode === 'person' || c.mode === 'free') return e.pointerType === 'touch' ? look(dx * 1.6, dy * 1.6) : look(dx, dy);
     if (p.button === 2 && c.mode === 'iso') {
@@ -124,6 +142,7 @@ export class Controls {
   }
 
   update(dt: number): void {
+    if (!this.enabled) return;
     const { camera: c, renderer } = this.engine;
     const [mx, mz] = this.move();
     if (c.mode === 'pixel') { c.x += mx * c.zoom * 0.8 * dt; c.z -= mz * c.zoom * 0.8 * dt; }

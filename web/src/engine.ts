@@ -5,6 +5,7 @@ import { clamp, lerp, norm, type Vec3 } from './math';
 import { CELL, FRAME_MS, HEADER, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
 import { Renderer } from './renderer';
 import { Sound } from './audio';
+import { Requests } from './lifecycle';
 
 /** `describe` subjects. */
 export enum Subject { World, Citizen, Building, City, Country, Company, Cell, Territories, Services, Vehicle, Talks }
@@ -42,8 +43,10 @@ export class ModertonEngine {
   followed: Followed | null = null;
 
   private worker: Worker | null = null;
-  private readonly replies = new Map<number, (v: any) => void>();
-  private nextId = 1;
+  private readonly replies = new Requests();
+  private startFailure: ((error: Error) => void) | null = null;
+  private animation = 0;
+  get active(): boolean { return this.running && this.worker !== null; }
   private readonly queue: Frame[] = [];
   private current: Frame | null = null;
   private alpha = 1;
@@ -61,37 +64,54 @@ export class ModertonEngine {
   constructor(readonly canvas: HTMLCanvasElement) {
     this.renderer = new Renderer(canvas);
     this.controls = new Controls(this);
-    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.running = false; this.onError('Видеокарта сбросила контекст, обновите страницу'); });
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.stop(new Error('Видеокарта сбросила контекст, обновите страницу')); this.onError('Видеокарта сбросила контекст, обновите страницу'); });
+  }
+
+  private stop(error: Error): void {
+    this.worker?.terminate(); this.worker = null;
+    this.running = false; cancelAnimationFrame(this.animation);
+    this.startFailure?.(error); this.startFailure = null;
+    this.replies.reset(error);
+    this.queue.length = 0; this.current = null;
+    this.follow(0, false);
   }
 
   start(options: WorldOptions): Promise<void> {
-    this.worker?.terminate();
-    this.replies.clear();
-    this.queue.length = 0;
-    this.current = null;
-    this.follow(0);
-    const worker = (this.worker = new Worker(new URL('./sim.worker.ts', import.meta.url), { type: 'module' }));
+    this.stop(new Error('Мир сменился'));
+    this.status = { tick: 0, day: 0, hour: 0, people: 0, outdoors: 0, births: 0, deaths: 0, vehicles: 0, fps: 0, draws: 0, triangles: 0, simMs: 0, ticksPerSecond: 0 };
+    this.alpha = 1;
     return new Promise((resolve, reject) => {
-      worker.onerror = (e) => { this.onError(e.message); reject(new Error(e.message)); };
-      worker.onmessage = ({ data: m }: MessageEvent<FromWorker>) => {
-        if (m.type === 'ready') {
-          this.renderer.reset(m.size);
-          this.camera.x = this.camera.z = (m.size * CELL) / 2;
-          this.speed = this.speedValue;
-          if (!this.running) { this.running = true; this.last = performance.now(); requestAnimationFrame(this.tick); }
-          resolve();
-        } else if (m.type === 'frame') this.queue.push(m);
-        else if (m.type === 'reply') { this.replies.get(m.id)?.(m.value); this.replies.delete(m.id); }
-        else { this.onError(m.message); reject(new Error(m.message)); }
+      const worker = (this.worker = new Worker(new URL('./sim.worker.ts', import.meta.url), { type: 'module' }));
+      const timeout = setTimeout(() => fail(new Error('Не удалось загрузить симуляцию за 60 секунд')), 60_000);
+      this.startFailure = (error) => { clearTimeout(timeout); reject(error); };
+      const fail = (error: Error): void => {
+        if (this.worker !== worker) return;
+        this.stop(error); this.onError(error.message);
       };
-      this.send({ type: 'init', options });
+      worker.onerror = (e) => fail(new Error(e.message || 'Ошибка симуляции'));
+      worker.onmessageerror = () => fail(new Error('Ошибка передачи данных симуляции'));
+      worker.onmessage = ({ data: m }: MessageEvent<FromWorker>) => {
+        if (this.worker !== worker) return;
+        try {
+          if (m.type === 'ready') {
+            this.renderer.reset(m.size);
+            this.camera.x = this.camera.z = (m.size * CELL) / 2;
+            this.speed = this.speedValue;
+            this.running = true; this.last = performance.now(); this.animation = requestAnimationFrame(this.tick);
+            clearTimeout(timeout); this.startFailure = null; resolve();
+          } else if (m.type === 'frame') this.queue.push(m);
+          else if (m.type === 'reply') this.replies.reply(m.id, m.value);
+          else fail(new Error(m.message));
+        } catch (e) { fail(e instanceof Error ? e : new Error(String(e))); }
+      };
+      try { this.send({ type: 'init', options }); } catch (e) { fail(e instanceof Error ? e : new Error(String(e))); }
     });
   }
 
   private send(m: ToWorker, transfer: Transferable[] = []): void { this.worker?.postMessage(m, transfer); }
   private ask<T>(make: (id: number) => ToWorker, transfer: Transferable[] = []): Promise<T> {
-    const id = this.nextId++;
-    return new Promise((resolve) => { this.replies.set(id, resolve); this.send(make(id), transfer); });
+    if (!this.worker) return Promise.reject(new Error('Симуляция не запущена'));
+    return this.replies.ask((id) => this.send(make(id), transfer));
   }
 
   get speed(): number { return this.speedValue; }
@@ -127,9 +147,10 @@ export class ModertonEngine {
     const copy = data.slice().buffer as ArrayBuffer;
     const size = await this.ask<number>((id) => ({ type: 'load', id, data: copy }), [copy]);
     if (!size) return false;
-    this.follow(0);
-    for (const f of this.queue.splice(0)) this.recycle(f);
-    this.current = null;
+    this.follow(0, false);
+    for (const f of this.queue.splice(0)) { this.recycle(f); this.send({ type: 'consumed' }); }
+    if (this.current) this.recycle(this.current);
+    this.current = null; this.alpha = 1;
     this.renderer.reset(size);
     return true;
   }
@@ -142,7 +163,9 @@ export class ModertonEngine {
   }
   /** Looks through the eyes of a citizen; `control` hands the body over to the player. */
   async live(id: number, control: boolean): Promise<boolean> {
-    if (!id) return false;
+    if (!id || !this.active) return false;
+    const worker = this.worker, person = await this.describe(Subject.Citizen, id);
+    if (worker !== this.worker || !person || person.state === 'Corpse') return false;
     this.follow(id);
     this.camera.switchTo('person', this.renderer.ground);
     if (control) await this.control(true);
@@ -150,14 +173,20 @@ export class ModertonEngine {
   }
   async control(on: boolean): Promise<void> {
     if (!this.followId) return;
-    const ok = await this.command(on ? 12 : 13, this.followId);
+    const id = this.followId, worker = this.worker;
+    const ok = await this.command(on ? 12 : 13, id);
+    if (worker !== this.worker) return;
+    if (id !== this.followId) { if (on && ok === 1) await this.command(13, id); return; }
     this.possessed = on && ok === 1;
-    if (this.possessed) this.keys = (await this.describe(Subject.Citizen, this.followId)) ?? this.keys;
+    if (this.possessed) { const keys = await this.describe(Subject.Citizen, id); if (worker !== this.worker || id !== this.followId) return; this.keys = keys ?? { home: 0, job: 0, flat: 0 }; }
     this.body = null;
   }
   get controlling(): boolean { return this.possessed; }
-  private follow(id: number): void {
-    if (this.possessed) void this.command(13, this.followId);
+  private follow(id: number, release = true): void {
+    if (release && this.possessed) void this.command(13, this.followId).catch(() => {});
+    this.keys = { home: 0, job: 0, flat: 0 };
+    this.controls.reset();
+    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.possessed = false;
     this.body = null;
     this.followId = id;
@@ -276,7 +305,7 @@ export class ModertonEngine {
     if (!f || !u || !this.followId) return;
     const c = this.camera;
     if (u[15] === 0 || u[15] === CORPSE) {
-      if (this.followed) { this.followed = null; this.onLost(); }
+      if (this.followed || u[15] === CORPSE) { this.followed = null; this.onLost(); }
       return;
     }
     const prev = this.followed;
@@ -314,6 +343,7 @@ export class ModertonEngine {
     const r = this.renderer;
     if (this.current) this.recycle(this.current);
     this.current = f;
+    this.send({ type: 'consumed' });
     r.apply(f);
     const at = f.length - f.words[26] * 3;
     r.occupants.sync(r.buildings.get(f.words[25] - 1), f.words.subarray(at, f.length), performance.now() / 1000);
@@ -338,9 +368,10 @@ export class ModertonEngine {
 
   private readonly tick = (now: number): void => {
     if (!this.running) return;
-    requestAnimationFrame(this.tick);
+    this.animation = requestAnimationFrame(this.tick);
     const dt = Math.min(0.25, (now - this.last) / 1000);
     this.last = now;
+    try {
     // Two frames are always kept apart by exactly one interval; a small backlog is caught up smoothly.
     this.alpha += (dt * 1000 * (this.queue.length > 2 ? 1.5 : 1)) / FRAME_MS;
     while (this.queue.length && (this.alpha >= 1 || !this.current)) {
@@ -356,5 +387,9 @@ export class ModertonEngine {
     this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? (this.current?.words[28] || this.followId) : 0);
     const s = this.status, h = this.renderer.hud;
     s.fps = h.fps; s.draws = h.draws; s.triangles = h.triangles;
+    } catch (e) {
+      const error = e instanceof Error ? e : new Error(String(e));
+      this.stop(error); this.onError(error.message);
+    }
   };
 }

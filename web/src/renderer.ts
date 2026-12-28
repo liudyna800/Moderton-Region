@@ -186,6 +186,9 @@ export class Renderer {
     for (const c of this.chunks) this.freeChunk(c);
     for (const t of [this.cellTex, this.heightTex, this.flagTex, this.territory]) if (t) gl.deleteTexture(t);
     this.fleet.apply(new Float32Array(0));
+    this.words = new Uint32Array(HEADER); this.floats = new Float32Array(this.words.buffer);
+    this.flags = new Uint8Array(0);
+    this.flashes.fill(0); this.flashLife.fill(0);
     this.size = size;
     this.per = Math.ceil(size / CHUNK);
     this.heights = new Float32Array((size + 1) * (size + 1));

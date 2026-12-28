@@ -33,7 +33,8 @@ export type ToWorker =
   | { type: 'describe'; id: number; what: number; key: number }
   | { type: 'save'; id: number }
   | { type: 'load'; id: number; data: ArrayBuffer }
-  | { type: 'recycle'; buffer: ArrayBuffer };
+  | { type: 'recycle'; buffer: ArrayBuffer }
+  | { type: 'consumed' };
 
 export interface Frame {
   type: 'frame';

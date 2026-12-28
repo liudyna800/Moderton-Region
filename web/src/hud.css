@@ -114,3 +114,6 @@ aside h2{margin:0;font-size:16px}
 
 #bubbles{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
 #bubbles p{position:absolute;margin:0;max-width:210px;padding:6px 10px;border-radius:12px 12px 12px 3px;background:#f5f1e4f2;color:#1b2733;font-size:13px;line-height:1.25;transform:translate(-20%,-100%);box-shadow:0 2px 8px #0006}
+
+#menu [role=alert] { display:grid; gap:12px; padding:8px; }
+#menu [role=alert] p { font-size:15px; line-height:1.5; letter-spacing:normal; text-transform:none; margin:0; }

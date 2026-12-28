@@ -23,17 +23,18 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   }
   async function refresh() {
     const token=++serial, n=r.size;
-    if(!n || (panel.hidden && !enabled())) return;
+    if(!engine.active || !n || (panel.hidden && !enabled())) return;
     const grid=new Uint16Array(await engine.describe(Subject.Territories));
     if(token!==serial || grid.length!==n*n || n!==r.size) return;
     r.setTerritories(grid);
     if(panel.hidden) return;
     const w=await engine.describe(Subject.World);
-    const [cities,countries]:[Town[],Country[]]=await Promise.all([
+    const [cityRows,countryRows]:[(Town|null)[],(Country|null)[]]=await Promise.all([
       Promise.all(w.cities.map((i:number)=>engine.describe(Subject.City,i))),
       Promise.all(w.countries.map((i:number)=>engine.describe(Subject.Country,i)))
     ]);
     if(token!==serial || panel.hidden) return;
+    const cities = cityRows.filter((c): c is Town => c !== null), countries = countryRows.filter((c): c is Country => c !== null);
     const byId=new Map(cities.map(c=>[c.id+1,c]));
     const hue=(id:number)=>Math.round((id*222.492+354)%360);
     const places=el('places'), scroll=places.scrollTop;
@@ -104,6 +105,7 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
     canvas.onclick=e=>{
       const box=canvas.getBoundingClientRect(), x=(e.clientX-box.left)*n/box.width,z=(e.clientY-box.top)*n/box.height;
       visit(x*CELL,z*CELL);
+      if (x < 0 || z < 0 || x >= n || z >= n) return;
       const c=byId.get(grid[Math.floor(z)*n+Math.floor(x)]);
       if(c) void town(c.id);
     };

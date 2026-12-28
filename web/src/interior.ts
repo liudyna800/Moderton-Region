@@ -726,6 +726,18 @@ export class Interior {
     // fitting lanes. Keep legacy distressed room fixtures byte-for-byte;
     // their repair/damage programme continues to use the existing inventory.
     const civic=this.b.integrity>=.99&&this.fit(c,y)&&!this.b.scars.some(v=>v>1)&&this.b.style===this.b.kind;
+    const publicRooms=civic&&this.b.kind>=12&&this.b.kind<=16;
+    const publicNotice=(s:number,u:number):void=>{
+      // Low-profile wall-mounted notice board. Fit rejects doors, existing
+      // furniture, and wall collisions; no new floor obstruction.
+      put(s,u-.62,u+.62,0,.035,1.18,1.91,C.wood);
+      put(s,u-.58,u+.58,.035,.045,1.22,1.87,this.b.kind===13?C.red:this.b.kind===12?C.board:C.blue);
+      for(let k=0;k<3;k++){
+        const x=u-.52+k*.37;
+        put(s,x,x+.30,.045,.055,1.30,1.76,C.white);
+        for(let q=0;q<3;q++)put(s,x+.04,x+.24,.055,.061,1.39+q*.105,1.405+q*.105,q===2?C.blue:C.steel);
+      }
+    };
     const produce = (s:number,u:number):void=>{
       // Low two-compartment display under windows, with an open customer side.
       put(s,u-.95,u+.95,.02,.62,0,.61,C.wood,true);
@@ -925,19 +937,51 @@ export class Interior {
       put(s,u-.28,u+.28,0,.46,.03,.77,C.white,true);put(s,u-.22,u+.22,.46,.48,.12,.57,C.steel);put(s,u-.16,u+.16,.48,.49,.19,.51,C.black);put(s,u-.21,u+.21,.46,.48,.61,.7,C.white);spot('laundry',s,u,.83,2,false);
     },[.65,-.65,0]);};
     const cloth = FABRIC[seed % 6];
+    const homeFinish=this.b.kind===this.b.style&&[0,1,2,5].includes(this.b.kind)&&this.b.integrity>=.99
+      &&this.fit(c,y)&&this.b.scars.every(v=>v===0)&&this.b.modules.every(v=>v===1||v===0);
+    const memoryBoard=():void=>{
+      // A fitted wall display; no footprint or change to activity spots.
+      place(inner,(s,u)=>{
+        put(s,u-.39,u+.39,.01,.04,1.36,1.98,C.wood);
+        put(s,u-.34,u+.34,.04,.06,1.41,1.93,C.sheet);
+        for(let k=0;k<3;k++){
+          const x=u-.27+k*.18,h=1.55+(k%2)*.12;
+          put(s,x,x+.13,.06,.07,h,h+.18,GOODS[(seed+k)%GOODS.length]);
+        }
+      },[.6,-.6,0]);
+    };
+    const officeFiles=():void=>{
+      place(inner,(s,u)=>{
+        put(s,u-.63,u+.63,.02,.30,1.38,1.43,C.pine);
+        for(let q=0;q<5;q++){
+          const a=u-.53+q*.21;
+          put(s,a,a+.17,.055,.25,1.43,1.74,GOODS[(seed+q)%GOODS.length]);
+          put(s,a+.025,a+.145,.25,.262,1.55,1.60,C.white);
+        }
+      },[.55,-.55,0]);
+    };
 
     switch (kind) {
       case 'corridor': case 'hall':
+        if(kind==='hall'&&this.b.style===25&&this.b.kind===25&&this.b.integrity>.99&&this.b.scars.every(v=>v===0)){
+          // Quiet, dignified waiting area in the existing funeral hall.
+          place(walls,(s,u)=>sofa(s,u,rgb(0x73776c),.76));
+          plant();picture();
+          spot('stand',walls[0]??0,.3,1.2,0,false);
+          break;
+        }
         if (i % 2 === 0) place(walls, (s, u) => { put(s, u - 0.65, u + 0.65, 0.05, 0.4, 0.4, 0.45, C.wood, true); for (const p of [-0.58, 0.54]) put(s, u + p, u + p + 0.04, 0.08, 0.37, 0, 0.4, C.black); spot('sit', s, u - 0.3, 0.25, 0, true); });
         if (kind === 'hall') place(inner, (s, u) => { put(s, u - 0.5, u + 0.5, 0, 0.03, 1.5, 1.62, C.wood); put(s, u - 0.4, u - 0.12, 0.03, 0.15, 0.85, 1.55, cloth); put(s, u + 0.05, u + 0.35, 0.03, 0.15, 0.8, 1.55, FABRIC[(seed + 2) % 6]); put(s, u - 0.45, u + 0.45, 0.02, 0.3, 0, 0.35, C.dark, true); });
         else picture();
         if (i % 3 === 1) plant();
+        if(homeFinish&&i%2===0)memoryBoard();
         spot('stand', walls[0] ?? 0, 0.3, 1.2, 0, false);
         break;
       case 'living':
         place(walls, (s, u) => sofa(s, u, cloth));
         place(walls, (s, u) => { put(s, u - 0.75, u + 0.75, 0, 0.38, 0.08, 0.45, C.wood, true); for (const k of [-0.74, -0.24, 0.26]) put(s, u + k, u + k + 0.48, 0.38, 0.39, 0.11, 0.42, C.pine); put(s, u - 0.5, u + 0.5, 0.14, 0.17, 0.53, 1.1, C.black); put(s, u - 0.48, u + 0.48, 0.17, 0.174, 0.55, 1.08, C.screen, false, In.Screen); put(s, u - 0.15, u + 0.15, 0.1, 0.22, 0.45, 0.53, C.black); });
         place(inner, books); plant(); rug(FABRIC[(seed + 3) % 6], 0.75, 0.55); picture();
+        if(homeFinish)memoryBoard();
         break;
       case 'kitchen': {
         const run = (s: number, u: number): void => {
@@ -961,6 +1005,7 @@ export class Interior {
         if ((i + seed) % 2 && this.b.kind) place(walls, (s, u) => bed(s, u, FABRIC[(seed + 1) % 6])); else place(walls, (s, u) => desk(s, u, 'sit'));
         place(walls, (s, u) => { put(s, u - 0.2, u + 0.2, 0, 0.38, 0.05, 0.45, C.wood, true); put(s, u - 0.17, u + 0.17, 0.38, 0.39, 0.25, 0.42, C.pine); put(s, u - 0.02, u + 0.02, 0.17, 0.21, 0.45, 0.62, C.steel); put(s, u - 0.09, u + 0.09, 0.1, 0.28, 0.6, 0.76, C.lamp, false, In.Lamp); }, [1.25, -1.25, 0.9, -0.9]);
         rug(FABRIC[(seed + 2) % 6], 0.5, 0.5); picture();
+        if(homeFinish)memoryBoard();
         break;
       case 'bath':
         place(walls,(s,u)=>{
@@ -981,6 +1026,7 @@ export class Interior {
         if (!walls.length) tables('work', C.pine, 4);
         for (const s of outer.concat(inner).slice(0, 2)) place([s], (q, u) => desk(q, u));
         place(inner, books); plant(); picture();
+        if(homeFinish&&this.b.style===5)officeFiles();
         break;
       case 'meeting': place(inner, (s, u) => board(s, u, C.white)); tables('sit', C.dark, 4); plant(); break;
       case 'boss':
@@ -994,6 +1040,16 @@ export class Interior {
         if (i === 0) place(walls, (s, u) => counter(s, u, C.white)); else place(walls, waiting);
         place(inner, (s, u) => { put(s, u - 0.55, u + 0.55, 0, 0.025, 1.1, 1.85, C.pine); for (let k = 0; k < 4; k++) put(s, u - 0.47 + k * 0.25, u - 0.29 + k * 0.25, 0.025, 0.03, 1.22 + r(k) * 0.1, 1.5 + r(k + 9) * 0.25, k % 2 ? C.white : GOODS[k]); });
         if(civic&&this.b.kind===11){place(inner,hospitalInfo);if(i===0)place(outer,waiting);}
+        if(civic&&this.b.kind===28){
+          // A brochure display near a showroom window, below the glass.
+          place(outer,(q,u)=>{
+            put(q,u-.65,u+.65,.03,.40,0,.68,C.blue,true);
+            put(q,u-.67,u+.67,.02,.44,.68,.73,C.steel);
+            for(let k=0;k<3;k++)put(q,u-.54+k*.4,u-.25+k*.4,.08,.33,.73,.76,GOODS[k+1]);
+            spot('browse',q,u,.83,2,false);
+          });
+        }
+        if(publicRooms){place(inner,publicNotice,[1.05,-1.05,.8,-.8,0]);if(i===0)place(outer,waiting);}
         plant(); break;
       case 'ward':
         for (const s of walls.slice(0, 3)) if (place([s], (q, u) => bed(q, u, C.sheet, C.white), [0, 0.35, -0.35])) place([s], (q, u) => { put(q, u - 0.01, u + 0.01, 0.2, 0.22, 0.04, 1.75, C.steel); put(q, u - 0.14, u + 0.14, 0.1, 0.32, 0, 0.04, C.steel); put(q, u - 0.1, u + 0.1, 0.2, 0.22, 1.73, 1.75, C.steel); soft(q, u - 0.1, u - 0.01, 0.17, 0.25, 1.45, 1.72, C.screen); }, [1.3, -1.3, 1.15, -1.15]);
@@ -1005,6 +1061,7 @@ export class Interior {
         break;
       case 'class':
         classroom();
+        if(publicRooms&&this.b.kind===12)place(inner,publicNotice,[1.05,-1.05,.8,-.8,0]);
         break;
       case 'canteen': case 'dining':
         if (i === 0) { place(walls, (s, u) => counter(s, u, C.wood)); place(inner, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.2, 1.55, 1.58, C.wood); for (let k = 0; k < 9; k++) { put(s, u - 0.64 + k * 0.15, u - 0.57 + k * 0.15, 0.06, 0.13, 1.58, 1.76, GOODS[k % 7]); put(s, u - 0.62 + k * 0.15, u - 0.59 + k * 0.15, 0.08, 0.11, 1.76, 1.84, C.dark); } }); }
@@ -1020,7 +1077,7 @@ export class Interior {
         place(outer, (s, u) => { put(s, u - 0.7, u + 0.7, 0, 0.55, 0.06, 0.75, C.white, true); put(s, u - 0.66, u + 0.66, 0.04, 0.51, 0.75, 0.77, C.sheet); put(s, u - 0.7, u + 0.7, 0.55, 0.56, 0.3, 0.42, C.blue); spot('browse', s, u, 0.88, 2, false); });
         break;
       case 'storage':
-        if(this.b.kind===26 && this.b.style===26){
+        if((this.b.kind===26 && this.b.style===26)||(this.b.kind===22&&this.b.style===22&&this.b.integrity>.99&&this.b.scars.every(v=>v===0))||(civic&&this.b.kind===27)){
           all(inner,logisticsRack); all(outer,logisticsPallet);
           break;
         }
@@ -1078,7 +1135,33 @@ export class Interior {
         all(walls, (s, u) => { put(s, u - 0.6, u + 0.6, 0.02, 0.6, 0, 0.42, C.olive, true); put(s, u - 0.62, u + 0.62, 0, 0.62, 0.42, 0.48, C.olive); for (const p of [-0.35, 0.3]) put(s, u + p, u + p + 0.05, 0.62, 0.635, 0.3, 0.46, C.steel); });
         break;
       case 'garage':
-        if(this.b.kind===26 && this.b.style===26){
+        if(civic&&(this.b.kind===27||this.b.kind===28)){
+          // An inspection or sales bench with shallow storage and a
+          // clear standing area. All pieces fit the same real collision unit.
+          place(walls,(q,u)=>{
+            const sales=this.b.kind===28, color=sales?C.blue:C.iron;
+            put(q,u-.83,u+.83,.02,.54,0,.12,color,true);
+            put(q,u-.79,u+.79,.065,.51,.12,.75,color);
+            put(q,u-.87,u+.87,.02,.58,.75,.82,C.steel);
+            for(let k=0;k<3;k++){
+              const a=u-.68+.46*k;
+              put(q,a,a+.37,.51,.55,.23,.64,C.steel);
+              put(q,a+.12,a+.24,.55,.58,.47,.505,C.black);
+              put(q,a+.04,a+.32,.14,.37,.82,.86,sales?GOODS[k]:C.pine);
+            }
+            if(edges[q]===1){
+              put(q,u-.64,u+.64,.04,.08,.82,1.43,C.black);
+              put(q,u-.58,u-.04,.08,.10,.92,1.34,C.screen,false,In.Screen);
+              for(let k=0;k<3;k++)put(q,u+.1+k*.14,u+.18+k*.14,.08,.11,1.04,1.10,GOODS[k]);
+            }
+            spot('work',q,u,.95,2,false);
+          });
+          if(this.b.kind===28)place(inner,waiting);
+          else place(inner,logisticsRack);
+          if(!f.spots.some(p=>p.cell===c&&p.use==='work'))tables('work',C.steel,4);
+          break;
+        }
+        if((this.b.kind===26 && this.b.style===26)||(this.b.kind===22&&this.b.style===22&&this.b.integrity>.99&&this.b.scars.every(v=>v===0))){
           place(walls,logisticsStation);
           place(inner,logisticsRack);
           place(outer,logisticsPallet);
@@ -1091,6 +1174,7 @@ export class Interior {
       case 'council':
         if (i === 0) { place(walls, (s, u) => { put(s, u - 0.32, u + 0.32, 0.65, 0.95, 0, 1.08, C.dark, true); put(s, u - 0.36, u + 0.36, 0.6, 1, 1.08, 1.12, C.wood); spot('work', s, u, 0.35, 0, false); }); place(walls, flag, [1.2, -1.2, 0.9, -0.9]); }
         tables('sit', C.dark, 4);
+        if(publicRooms)place(inner,publicNotice,[1.05,-1.05,.8,-.8,0]);
         break;
       case 'barn':
         // Agricultural sorting bench, produce boxes and tied straw stacks.

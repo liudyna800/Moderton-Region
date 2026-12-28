@@ -69,13 +69,19 @@ export function writeFarmLandscape(m:MeshWriter,b:Building,i:Interior,far:boolea
   plane(plan.entrance,y+.036,TRACK);
   for(const {bounds:p,crop,alongX} of plan.plots){
     plane(p,y+.026,soil[crop]);
+    // Compact headlands show where workers turn between rows. Same two
+    // ground strips in both LODs, entirely inside the reserved plot.
+    const head=rgb([0x957454,0x796446,0x8c7552][crop]);
+    if(alongX){plane(rect(p.x0,p.z0,p.x0+.20,p.z1),y+.030,head);plane(rect(p.x1-.20,p.z0,p.x1,p.z1),y+.030,head);}
+    else{plane(rect(p.x0,p.z0,p.x1,p.z0+.20),y+.030,head);plane(rect(p.x0,p.z1-.20,p.x1,p.z1),y+.030,head);}
     // Narrow wet irrigation furrow along the plot edge, below the crops.
     const edge=alongX?rect(p.x0+.22,p.z0+.17,p.x1-.22,p.z0+.28):rect(p.x0+.17,p.z0+.22,p.x0+.28,p.z1-.22);
     plane(edge,y+.031,WATER,PLAIN);
     const low=(alongX?p.z0:p.x0)+.58,high=(alongX?p.z1:p.x1)-.3;
     const start=(alongX?p.x0:p.z0)+.24,end=(alongX?p.x1:p.z1)-.24;
     const n=Math.max(1,Math.min(12,Math.floor((high-low)/.76)));
-    const step=(high-low)/n,half=Math.min(step*.32,.29),ridge=crop===0?.145:crop===1?.105:.085;
+    // Distinct crop profiles rather than identical strips recoloured.
+    const step=(high-low)/n,half=Math.min(step*[.29,.42,.34][crop],[.28,.36,.30][crop]),ridge=[.18,.095,.12][crop];
     const point=(a:number,d:number,h:number):[number,number,number]=>alongX?[d,h,a]:[a,h,d];
     for(let k=0;k<n;k++){
       const a=low+(k+.5)*step,c=colors[crop][hash(b.seed+k*97+crop*19)%4];

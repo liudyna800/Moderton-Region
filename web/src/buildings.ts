@@ -3,6 +3,7 @@ import { clamp, hash, rand } from './math';
 import { FLOOR, INSET, Interior } from './interior';
 import type { MeshWriter } from './mesh';
 import { writeFarmLandscape } from './farm-landscape';
+import { writeParking } from './parking-landscape';
 import { bowedPlate, heap, tornPlate } from './wreck';
 
 
@@ -91,22 +92,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const y0 = b.y, h = hash(b.seed), wall = wallColor(b.style, b.seed);
   const built = b.progress >= 1;
   if (b.style === 29) {
-    if (!built) return;
-    const cx = (b.x + b.w / 2) * CELL, cz = (b.z + b.d / 2) * CELL;
-    const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][b.side];
-    const at = (a: number, d: number): [number, number] => [cx - dz * a + dx * d, cz + dx * a + dz * d];
-    const strip = (a0: number, d0: number, a1: number, d1: number, h: number, color: number): void => {
-      const [x0, z0] = at(a0, d0), [x1, z1] = at(a1, d1);
-      m.quad([Math.min(x0,x1), h, Math.max(z0,z1)], [Math.max(x0,x1), h, Math.max(z0,z1)],
-        [Math.max(x0,x1), h, Math.min(z0,z1)], [Math.min(x0,x1), h, Math.min(z0,z1)], [0, 1, 0], color, Mat.Concrete, [0, 0, Math.abs(x1-x0), Math.abs(z1-z0)]);
-    };
-    strip(-12, -12, 12, 12, y0 + 0.012, rgb(0x424850));
-    if (!far) for (const side of [-1, 1]) {
-      for (let x = -12; x <= 12; x += 3) {
-        if (side > 0 && Math.abs(x - (b.parkingEntrance ?? 0)) < 3) continue;
-        strip(x - 0.055, 4.45 * side, x + 0.055, 9.55 * side, y0 + 0.021, WHITE);
-      }
-    }
+    if (built) writeParking(m,b,far);
     return;
   }
   const floors = built ? b.floors : Math.min(b.floors, Math.ceil(b.progress * b.floors));
@@ -379,11 +365,28 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   // identifying sign. All decoration above 2.4 m, inside the existing lot:
   // leave the actual front door, footway, window grid and collision plan alone.
   function civicEntrance(): boolean {
-    if(!inside||!solid||b.integrity<.99||torn||!([3,4,11].includes(b.kind)&&b.style===b.kind))return false;
+    if(!inside||!solid||b.integrity<.99||torn||!([3,4,11,12,13,14,15,16,27,28].includes(b.kind)&&b.style===b.kind))return false;
     const [px,pz]=inside.front(),tx=ez,tz=-ex,span=ex?sz:sx;
-    const width=Math.min(2.2,span*.5-.12);
-    const accent=b.kind===3?rgb(0x286c4a):b.kind===4?rgb(0x83472e):rgb(0x31648a);
+    // Shorter civic canopy stays between the existing columns.
+    const width=Math.min(b.kind===15||b.kind===16?1.65:2.2,span*.5-.12);
+    const accents:Record<number,number>={3:0x286c4a,4:0x83472e,11:0x31648a,12:0x376b79,13:0xa3342d,14:0x25548b,15:0x365d56,16:0x414f70,27:0x545f6c,28:0x244f86};
+    const palette=b.kind===3?[0x286c4a,0x356b60,0x526b33]:b.kind===4?[0x83472e,0x864f62,0x856431]:b.kind===11?[0x31648a,0x2c6d80,0x405e85]:[accents[b.kind]];
+    const accent=rgb(palette[h%palette.length]);
     const light=rgb(0xf6f3e8),trim=rgb(0x374954);
+    if(b.kind>=12&&b.kind<=16){
+      // An institution-specific plinth and colored wall band, below every
+      // real window. Only exposed, present façade modules get the trim;
+      // skip the full entry bay and never alter any door/stair geometry.
+      for(let z=0;z<nz;z++)for(let x=0;x<nx;x++)if(has(x,0,z))for(let side=0;side<4;side++){
+        const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][side];
+        if(has(x+dx,0,z+dz)||(side===b.side&&inside.entry===z*nx+x))continue;
+        const w=(dx?sz:sx)*.5-.006, o=(dx?sx:sz)*.5+.09;
+        const X=x0+(x+.5)*sx+dx*o,Z=z0+(z+.5)*sz+dz*o;
+        const pt=(u:number,h:number):[number,number,number]=>[X+dz*u,y0+h,Z-dx*u];
+        m.quad(pt(-w,.08),pt(w,.08),pt(w,.35),pt(-w,.35),[dx,0,dz],trim,Mat.Concrete,[0,0,w*2,.27]);
+        m.quad(pt(-w,.35),pt(w,.35),pt(w,.50),pt(-w,.50),[dx,0,dz],accent,Mat.Metal,[0,0,w*2,.15]);
+      }
+    }
     const block=(a:number,c:number,d:number,e:number,l:number,u:number,col:number,mat:Mat):void=>{
       const x=px+tx*a+ex*d,z=pz+tz*a+ez*d,X=px+tx*c+ex*e,Z=pz+tz*c+ez*e;
       m.box(Math.min(x,X),y0+l,Math.min(z,Z),Math.max(x,X),y0+u,Math.max(z,Z),col,mat,true);
@@ -396,6 +399,9 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     // head height, and a recessed illuminated sign. No poles in walking space.
     block(-width,width,.02,1.14,2.42,2.55,trim,Mat.Metal);
     block(-width,width,1.14,1.24,2.42,2.62,accent,Mat.Metal);
+    // A thin illuminated edge reads as a recognisable entrance at city LOD.
+    face(-width+.12,width-.12,2.46,2.51,1.32,light,Mat.Sign);
+    if(!far)for(const a of [-width+.23,width-.53])face(a,a+.30,2.53,2.59,1.32,trim,Mat.Metal);
     block(-width+.06,width-.06,.035,.24,2.62,3.18,accent,Mat.Metal);
     block(-width+.06,width-.06,.035,.25,3.18,3.24,trim,Mat.Metal);
     if(!far)for(const x of [-width+.18,width-.26])block(x,x+.08,.035,.8,2.28,2.42,trim,Mat.Metal);
@@ -412,9 +418,21 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       Ф:['00100','01110','10101','10101','01110','00100','00100'],
       Д:['01110','01010','01010','01010','01010','11111','10001'],
       Ц:['10010','10010','10010','10010','10010','11111','00001'],
-      Н:['10001','10001','10001','11111','10001','10001','10001']
+      Н:['10001','10001','10001','11111','10001','10001','10001'],
+      Ш:['10101','10101','10101','10101','10101','10101','11111'],
+      О:['01110','10001','10001','10001','10001','10001','01110'],
+      Л:['00111','01001','01001','01001','01001','10001','10001'],
+      П:['11111','10001','10001','10001','10001','10001','10001'],
+      Ж:['10101','10101','01110','00100','01110','10101','10101'],
+      Я:['01111','10001','10001','01111','00101','01001','10001'],
+      И:['10001','10011','10011','10101','11001','11001','10001'],
+      Э:['01110','00001','00001','01111','00001','00001','01110'],
+      С:['01111','10000','10000','10000','10000','10000','01111'],
+      В:['11110','10001','10001','11110','10001','10001','11110'],
+      З:['11110','00001','00001','01110','00001','00001','11110']
     };
-    const label=b.kind===3?'МАРКЕТ':b.kind===4?'КАФЕ':'МЕДЦЕНТР';
+    const labels:Record<number,string>={3:'МАРКЕТ',4:'КАФЕ',11:'МЕДЦЕНТР',12:'ШКОЛА',13:'ПОЖАРНАЯ',14:'ПОЛИЦИЯ',15:'МЭРИЯ',16:'СОВЕТ',27:'АВТОЗАВОД',28:'АВТОСАЛОН'};
+    const label=labels[b.kind];
     const pixel=Math.min(.068,(width*2-.75)/(label.length*6-1));
     let start=-(label.length*6-1)*pixel/2+.17;
     for(const char of label){
@@ -435,12 +453,156 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       face(u,u+.26,2.75,2.96,.326,light,Mat.Sign);
       face(u+.26,u+.35,2.80,2.91,.326,light,Mat.Sign);
       face(u-.025,u+.30,2.71,2.735,.326,light,Mat.Sign);
-    }else{ // hospital's blue directional plaque with a plus
+    }else if(b.kind===27||b.kind===28){ // car silhouette, not a false door
+      face(u,u+.35,2.76,2.94,.326,light,Mat.Sign);
+      face(u+.07,u+.28,2.94,3.02,.326,light,Mat.Sign);
+      face(u+.045,u+.12,2.71,2.76,.326,light,Mat.Sign);
+      face(u+.23,u+.305,2.71,2.76,.326,light,Mat.Sign);
+    }else if(b.kind===11){ // hospital's blue directional plaque with a plus
       face(u+.12,u+.23,2.72,3.08,.326,light,Mat.Sign);
       face(u,u+.12,2.84,2.95,.326,light,Mat.Sign);
       face(u+.23,u+.35,2.84,2.95,.326,light,Mat.Sign);
+    }else if(b.kind===12){ // pictogram: open book
+      face(u,u+.15,2.76,3.02,.326,light,Mat.Sign);
+      face(u+.20,u+.35,2.76,3.02,.326,light,Mat.Sign);
+      face(u+.15,u+.20,2.78,2.82,.326,light,Mat.Sign);
+    }else if(b.kind===13){ // station number plaque; stripes identify the public service
+      face(u,u+.35,2.75,2.82,.326,light,Mat.Sign);
+      face(u,u+.35,2.87,2.94,.326,light,Mat.Sign);
+      face(u,u+.35,2.99,3.06,.326,light,Mat.Sign);
+    }else if(b.kind===14){ // simple geometric civil-service emblem
+      face(u,u+.35,2.77,3.01,.326,light,Mat.Sign);
+      face(u+.08,u+.27,2.72,2.77,.326,light,Mat.Sign);
+    }else{ // miniature classical civic colonnade
+      face(u,u+.35,2.99,3.06,.326,light,Mat.Sign);
+      face(u,u+.35,2.72,2.78,.326,light,Mat.Sign);
+      for(const p of [0,.14,.28])face(u+p,u+p+.06,2.78,2.99,.326,light,Mat.Sign);
+    }
+    if(b.kind===15||b.kind===16){
+      // Join the existing order of columns to an actual attached
+      // entablature over them. Between floor/window bands, outside the
+      // façade, covering the column capitals without changing passage.
+      const H=y0+Math.min(b.floors,2)*FLOOR;
+      const lo=ex?(ex>0?x1:x0):ez>0?z1:z0;
+      const a=Math.min(lo,lo+(ex||ez)*.86),d=Math.max(lo,lo+(ex||ez)*.86);
+      if(ex){
+        m.box(a,H-.01,z0,d,H+.25,z1,rgb(0xe8e1d5),Mat.Concrete,true);
+        m.box(a,H+.25,z0,d,H+.34,z1,accent,Mat.Metal,true);
+      }else{
+        m.box(x0,H-.01,a,x1,H+.25,d,rgb(0xe8e1d5),Mat.Concrete,true);
+        m.box(x0,H+.25,a,x1,H+.34,d,accent,Mat.Metal,true);
+      }
     }
     return true;
+  }
+  // Civilian residential and office skins. The old shell is the only
+  // structural wall; these mounted details leave openings and roof slabs alone.
+  // Damaged and unfinished geometry is kept on its established repair path.
+  const homeFinish=solid&&b.integrity>=.99&&b.kind===b.style&&[0,1,2,5].includes(b.kind)
+    &&b.modules.every(v=>v===1||v===0)&&b.scars.every(v=>v===0);
+  if(homeFinish&&inside){
+    const dark=rgb([0x5d625a,0x606d76,0x5c717d,0x46616b][b.style===5?3:b.style]);
+    const accent=rgb([0x9b7551,0x6a8995,0x798f97,0x6b909e][b.style===5?3:b.style]);
+    const [px,pz]=inside.front();
+    // Offices and homes may have intentional atrium/setback voids. Follow the
+    // real exposed bay edges, rather than drawing across missing modules.
+    if(b.kind===5||b.modules.includes(0)){
+      for(let y=0;y<floors;y++)for(let z=0;z<nz;z++)for(let x=0;x<nx;x++){
+        if(!has(x,y,z))continue;
+        for(let side=0;side<4;side++){
+          const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][side];
+          if(has(x+dx,y,z+dz))continue;
+          const a=(side%2?z0+z*sz:x0+x*sx), c=a+(side%2?sz:sx);
+          const edge=dx?x0+(x+(dx>0?1:0))*sx+dx*.06:z0+(z+(dz>0?1:0))*sz+dz*.06;
+          const band=(u:number,v:number,l:number,h:number,col:number):void=>{
+            if(v<=u)return;
+            if(side===0)m.quad([v,l,edge],[u,l,edge],[u,h,edge],[v,h,edge],[0,0,-1],col,Mat.Metal,[0,0,v-u,h-l]);
+            else if(side===2)m.quad([u,l,edge],[v,l,edge],[v,h,edge],[u,h,edge],[0,0,1],col,Mat.Metal,[0,0,v-u,h-l]);
+            else if(side===1)m.quad([edge,l,v],[edge,l,u],[edge,h,u],[edge,h,v],[1,0,0],col,Mat.Metal,[0,0,v-u,h-l]);
+            else m.quad([edge,l,u],[edge,l,v],[edge,h,v],[edge,h,u],[-1,0,0],col,Mat.Metal,[0,0,v-u,h-l]);
+          };
+          const base=y0+y*FLOOR;
+          band(a+.025,c-.025,base+2.69,base+2.84,y===floors-1?accent:dark);
+          if(y===0){
+            if(side===b.side&&inside.entry===z*nx+x){
+              const mid=side%2?pz:px;
+              band(a+.025,mid-.8,base+.06,base+.33,dark);
+              band(mid+.8,c-.025,base+.06,base+.33,dark);
+            }else band(a+.025,c-.025,base+.06,base+.33,dark);
+          }
+        }
+      }
+    }else
+    // Four thin exterior panels with seam clearance at the corners.
+    for(let side=0;side<4;side++){
+      const along=side%2===0, start=along?x0:z0, end=along?x1:z1;
+      const edge=side===0?z0:side===2?z1:side===1?x1:x0, sign=side===0||side===3?-1:1;
+      const panel=(a:number,c:number,lo:number,hi:number,col:number,offset=.06):void=>{
+        if(c<=a)return;
+        const d=edge+sign*offset;
+        if(side===0)m.quad([c,lo,d],[a,lo,d],[a,hi,d],[c,hi,d],[0,0,-1],col,Mat.Metal,[0,0,c-a,hi-lo]);
+        else if(side===2)m.quad([a,lo,d],[c,lo,d],[c,hi,d],[a,hi,d],[0,0,1],col,Mat.Metal,[0,0,c-a,hi-lo]);
+        else if(side===1)m.quad([d,lo,c],[d,lo,a],[d,hi,a],[d,hi,c],[1,0,0],col,Mat.Metal,[0,0,c-a,hi-lo]);
+        else m.quad([d,lo,a],[d,lo,c],[d,hi,c],[d,hi,a],[-1,0,0],col,Mat.Metal,[0,0,c-a,hi-lo]);
+      };
+      if(side===b.side){
+        const middle=along?px:pz;
+        panel(start+.03,middle-.8,y0+.06,y0+.33,dark);
+        panel(middle+.8,end-.03,y0+.06,y0+.33,dark);
+      }else panel(start+.03,end-.03,y0+.06,y0+.33,dark);
+      // Upper slab trims are shallow spandrels, not a second façade.
+      for(let f=0;f<floors;f++) {
+        const y=y0+f*FLOOR, roof=f===floors-1;
+        panel(start+.03,end-.03,y+2.69,y+2.84,roof?accent:dark);
+      }
+      if(!far&&b.style===0){
+        // Corner trim on masonry, entirely inside the window bay margins.
+        for(const a of [start+.02,end-.12])panel(a,a+.1,y0+.35,top-.34,accent,.075);
+      }
+    }
+    // Lobby lights and the entrance number are above head height and fixed
+    // to the facade, independent of the leaf's real open/closed state.
+    const tx=ez,tz=-ex;
+    const mounted=(a:number,c:number,d:number,e:number,lo:number,hi:number,col:number,mat:Mat):void=>{
+      const x=px+tx*a+ex*d,z=pz+tz*a+ez*d,X=px+tx*c+ex*e,Z=pz+tz*c+ez*e;
+      m.box(Math.min(x,X),y0+lo,Math.min(z,Z),Math.max(x,X),y0+hi,Math.max(z,Z),col,mat,true);
+    };
+    mounted(-.96,.96,.085,.21,2.35,2.45,dark,Mat.Metal);
+    mounted(-.45,.45,.21,.32,2.36,2.43,rgb(0xffe9c5),Mat.Glow);
+    if(!far){
+      mounted(.78,1.04,.05,.12,2.10,2.26,accent,Mat.Metal);
+      mounted(.81,1.01,.12,.15,2.14,2.22,rgb(0xf4efe1),Mat.Glow);
+    }
+  }
+  // Entrance upgrades for ordinary civilian service buildings. No machinery,
+  // production, room plan or simulation changes: all attachment points derive
+  // from the existing door and intact facade of the rendered building.
+  const utilityHealthy = b.integrity >= .99 && !torn && b.kind === b.style;
+  function serviceEntrance(accent:number, second:number, badge:number):void {
+    if(!inside || !solid || !utilityHealthy) return;
+    const [px,pz]=inside.front(), tx=ez,tz=-ex;
+    if(!roofless(px-ex,pz-ez)) return;
+    const span=ex?sz:sx,w=Math.min(2.12,span*.48);
+    const box=(a:number,c:number,d:number,e:number,l:number,u:number,col:number,mat=Mat.Metal)=>{
+      const x=px+tx*a+ex*d,z=pz+tz*a+ez*d,X=px+tx*c+ex*e,Z=pz+tz*c+ez*e;
+      m.box(Math.min(x,X),y0+l,Math.min(z,Z),Math.max(x,X),y0+u,Math.max(z,Z),col,mat,true);
+    };
+    // A continuous shallow canopy with metal brackets above head height.
+    box(-w,w,.025,1.32,2.48,2.60,second);
+    box(-w,w,1.32,1.42,2.48,2.68,accent);
+    box(-w+.05,w-.05,.025,.28,2.68,3.14,accent);
+    if(!far)for(const a of [-w+.18,w-.25])box(a,a+.07,.025,.94,2.31,2.48,second);
+    const panel=(a:number,c:number,l:number,u:number,col:number)=>{
+      const pt=(t:number,y:number):[number,number,number]=>[px+tx*t+ex*.36,y0+y,pz+tz*t+ez*.36];
+      m.quad(pt(a,l),pt(c,l),pt(c,u),pt(a,u),[ex,0,ez],col,Mat.Sign,[0,0,c-a,u-l]);
+    };
+    // Bold abstract wayfinding icon and stripes (no equipment diagram).
+    panel(-w+.18,-w+.48,2.76,3.06,badge);
+    panel(-w+.60,w-.14,2.80,2.87,badge);
+    panel(-w+.60,w*.68,2.96,3.03,badge);
+    // Painted small ground-level markings either side of the existing path;
+    // they are flush with pavement and do not introduce collision obstacles.
+    for(const a of [-w,w-.16])box(a,a+.16,1.53,2.38,.055,.066,accent,Mat.Concrete);
   }
   switch (b.style) {
     case 0: {
@@ -536,6 +698,9 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
           if(side===b.side&&inside){
             const [px,pz]=inside.front(), u=(along?px:pz)-run;
             strip(u-.58,u+.58,y0+2.42,y0+2.59,rgb(0xd7e8e4),Mat.Concrete);
+            // Two wide identification blocks beside the entrance lintel.
+            // Mounted above the actual window/door head; not extra wall geometry.
+            for(const a of [-1.28,.84])strip(u+a,u+a+.44,y0+2.44,y0+2.57,accent,Mat.Metal);
           }
         }
         // Existing chimney outlets retain their position and height. Their
@@ -571,6 +736,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       for (const [dx, dz] of [[-2, -2], [2, -2], [-2, 2], [2, 2]]) beam(m, [px + dx, y0, pz + dz], [px + dx * 0.25, y0 + 13, pz + dz * 0.25], 0.22, STEEL);
       m.box(px - 1.2, y0 + 13, pz - 0.5, px + 1.2, y0 + 14.4, pz + 0.5, RED, Mat.Metal, true);
       m.lathe(x0 + 3, y0, z1 - 3.4, [[3, 0], [1.2, 2.2], [0, 2.7]], 9, rgb(0x2a2a2c), Mat.Concrete);
+      if(b.kind===8)serviceEntrance(rgb(0xb77432),rgb(0x434c50),rgb(0xf4e6c6));
       break;
     }
     case 9: {
@@ -578,6 +744,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       for (const k of [0.62, 0.86]) coolingTower(m, x0 + w * k, y0, z0 + 5.6, 4.6, 17);
       for (const k of [0.1, 0.3]) m.lathe(x0 + w * k, y0, z0 + 4, [[1.6, 0], [1.05, 34], [0.8, 34]], 14, RED, Mat.Stripes);
       m.lathe(x0 + w * 0.2, y0, z0 + 8.6, [[4, 0], [1.6, 2.6], [0, 3.1]], 10, rgb(0x232325), Mat.Concrete);
+      if(b.kind===9)serviceEntrance(rgb(0x587e8e),rgb(0x444f58),rgb(0xf1e9d6));
       break;
     }
     case 10: {
@@ -592,6 +759,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       coolingTower(m, x0 + w * 0.85, y0, z0 + 5.4, 4.9, 24);
       coolingTower(m, x0 + w * 0.85, y0, z0 + 15.6, 4.9, 24);
       m.lathe(x0 + w * 0.36, y0, z0 + 4, [[0.8, 0], [0.6, 26], [0.5, 26]], 10, RED, Mat.Stripes);
+      if(b.kind===10)serviceEntrance(rgb(0x3e6c96),rgb(0x6c7e8d),rgb(0xe5eced));
       break;
     }
     case 11:
@@ -605,17 +773,17 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       break;
     case 12:
       parapetIf();
-      porch(2.4, 2.4);
+      if(!civicEntrance())porch(2.4, 2.4);
       flag(m, x0 - 0.2, y0, z1 + 0.3, 8, rgb(0x3f79b5));
       break;
     case 13:
       if (solid) m.box(x1 - 3, top, z0, x1, top + 5, z0 + 3, wall, Mat.Concrete);
-      for (const k of [0.2, 0.5, 0.8]) if (ez) m.box(x0 + (x1 - x0) * k - 1.5, y0, (ez > 0 ? z1 : z0) - 0.08, x0 + (x1 - x0) * k + 1.5, y0 + 2.7, (ez > 0 ? z1 : z0) + 0.08, WHITE, Mat.Metal);
+      if(!civicEntrance())for (const k of [0.2, 0.5, 0.8]) if (ez) m.box(x0 + (x1 - x0) * k - 1.5, y0, (ez > 0 ? z1 : z0) - 0.08, x0 + (x1 - x0) * k + 1.5, y0 + 2.7, (ez > 0 ? z1 : z0) + 0.08, WHITE, Mat.Metal);
       break;
     case 14:
       parapetIf();
       if (solid) m.box(cx - 1.2, top, cz - 0.3, cx + 1.2, top + 0.45, cz + 0.3, rgb(0x2b5fd0), Mat.Glow);
-      porch(1.8, 2.3);
+      if(!civicEntrance())porch(1.8, 2.3);
       break;
     case 15:
       if (solid) {
@@ -624,7 +792,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         m.box(cx - 1, top + 3.4, cz - 2.06, cx + 1, top + 5.4, cz + 2.06, WHITE, Mat.Glow);
       }
       columns(m, b, x0, x1, z0, z1, y0, ex, ez);
-      porch(2.4, 2.6);
+      if(!civicEntrance())porch(2.4, 2.6);
       break;
     case 16:
       if (solid) {
@@ -632,6 +800,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         flag(m, cx, top + 7, cz, 4, RED);
       }
       columns(m, b, x0, x1, z0, z1, y0, ex, ez);
+      civicEntrance();
       break;
     case 17:
       if (solid || roofDamage) pitchedRoof(x1,z1,2.4,rgb(0x4f5941));
@@ -660,11 +829,30 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       const span = (along ? z1 - z0 : x1 - x0), wide = (along ? x1 - x0 : z1 - z0) / 2;
       const slab = (a0: number, d0: number, a1: number, d1: number, y: number, h2: number, c: number, mat: Mat): void => { const [p, q] = L(a0, d0), [r, s] = L(a1, d1); m.box(Math.min(p, r), y0 + y, Math.min(q, s), Math.max(p, r), y0 + y + h2, Math.max(q, s), c, mat); };
       slab(-3.4, 0, 3.4, span * 0.82, 0, 0.06, CONCRETE, Mat.Paving);
+      const cleanLayout=b.kind===23&&utilityHealthy;
+      if(cleanLayout){
+        const asphalt=rgb(0x666a65),line=rgb(0xcab659),curb=rgb(0x989a88);
+        // Flush loading-zone markings. The central service lane remains 6.8m
+        // clear, including all actual unload points and turning approaches.
+        for(const side of [-1,1]){
+          const lo=side<0?-wide+.6:4.1,hi=side<0?-4.1:wide-.6;
+          for(let d=5;d+5<span-1;d+=8){
+            slab(lo,d,hi,d+5,.015,.035,asphalt,Mat.Concrete);
+            slab(lo,d,hi,d+.11,.052,.012,line,Mat.Concrete);
+            slab(lo,d+4.89,hi,d+5,.052,.012,line,Mat.Concrete);
+          }
+          const a=side<0?-3.37:3.25;
+          slab(a,.3,a+.12,span*.82,.061,.012,line,Mat.Concrete);
+        }
+        // Low front edge markers outside the lane; no street obstruction.
+        for(const side of [-1,1])slab(side<0?-wide+.4:wide-2.4,.2,side<0?-wide+2.4:wide-.4,.38,0,.10,curb,Mat.Concrete);
+      }
+
       const spots = 6 + Math.min(26, b.level ?? 0);
       for (let k = 0; k < spots; k++) {
         const s = hash(h + k * 131), deep = 5 + rand(s) * (span - 8), side = k % 7 === 6 ? 0 : k % 2 ? 1 : -1;
-        const [x, z] = side ? L(side * (6.2 + rand(s + 1) * (wide - 8)), deep) : L((rand(s + 1) - 0.5) * 8, span - 2.5);
-        const r = 1.6 + rand(s + 2) * 1.7 + (b.level ?? 0) * 0.03, tall = r * (0.45 + rand(s + 3) * 0.25);
+        const [x, z] = cleanLayout ? L((k%2?1:-1)*(8.0+rand(s+1)*Math.max(0,wide-12)), 6+Math.floor(k/2)%3*8+rand(s+3)*2) : side ? L(side * (6.2 + rand(s + 1) * (wide - 8)), deep) : L((rand(s + 1) - 0.5) * 8, span - 2.5);
+        const r = cleanLayout ? 1.2 + rand(s+2)*1.5 + (b.level??0)*.02 : 1.6 + rand(s + 2) * 1.7 + (b.level ?? 0) * 0.03, tall = r * (0.45 + rand(s + 3) * 0.25);
         m.lathe(x, y0 - 0.1, z, [[r, 0], [r * 0.82, tall * 0.42], [r * 0.4, tall * 0.85], [0, tall]], 7, [rgb(0x837a6d), rgb(0x756d63), rgb(0x8a6f5e)][s % 3], Mat.Concrete);
       }
       for (const a of [-wide + 0.1, wide - 0.2]) for (let k = 0; k < span; k += 3) slab(a, k, a + 0.08, k + 0.08, 0, 1.9, STEEL, Mat.Metal);
@@ -676,7 +864,24 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       const along = b.side % 2 === 0, L = (across: number, deep: number): [number, number] => along ? [cx + across, b.side === 2 ? z1 - deep : z0 + deep] : [b.side === 1 ? x1 - deep : x0 + deep, cz + across];
       const span = (along ? z1 - z0 : x1 - x0), wide = (along ? x1 - x0 : z1 - z0) / 2;
       const slab = (a: number, d: number, w: number, l: number, y: number, h2: number, c: number, mat: Mat): void => { const [p, q] = L(a - w / 2, d), [r, s] = L(a + w / 2, d + l); m.box(Math.min(p, r), y0 + y, Math.min(q, s), Math.max(p, r), y0 + y + h2, Math.max(q, s), c, mat); };
-      slab(0, 0, 4, span * 0.6, 0, 0.05, rgb(0xb4a990), Mat.Paving); slab(0, span * 0.6, 1.6, span * 0.3, 0, 0.05, rgb(0xb4a990), Mat.Paving);
+      if(b.kind===24&&utilityHealthy){
+        // Axial path to the existing hearse stopping point. Cross paths
+        // occupy the 1.5m strips between rows, never the plot rectangles.
+        slab(0,0,4,span*.9,0,.05,rgb(0xb4a990),Mat.Paving);
+        for(let d=5.25;d+1.05<span-2;d+=3.6){
+          for(const side of [-1,1]){
+            const edge=wide-2.1,near=2.0;
+            slab(side*(edge+near)/2,d,edge-near,1.05,0,.05,rgb(0xbdb49f),Mat.Paving);
+          }
+        }
+        for(const side of [-1,1]){
+          slab(side*(wide-1.6),0,1.0,span*.9,0,.05,rgb(0x9b9b83),Mat.Paving);
+          // Flower border is a low ground-level accent, not a wall path.
+          slab(side*(wide-.95),2.8,.35,span-4.5,0,.07,rgb(0x6d8051),Mat.Concrete);
+        }
+      }else{
+        slab(0, 0, 4, span * 0.6, 0, 0.05, rgb(0xb4a990), Mat.Paving); slab(0, span * 0.6, 1.6, span * 0.3, 0, 0.05, rgb(0xb4a990), Mat.Paving);
+      }
       const graves = 6 + (b.level ?? 0) * 2;
       for (let k = 0, made = 0; made < graves && k < 120; k++) {
         const col = k % 8, a = (col < 4 ? -1 : 1) * (4 + (col % 4) * 2.4), d = 3 + Math.floor(k / 8) * 3.6;
@@ -684,6 +889,10 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
         made++;
         const s = hash(h + k * 17), stone = [rgb(0x565b61), rgb(0x8c8a84), rgb(0x3d4146)][s % 3];
         slab(a, d, 1.0, 2.1, 0, 0.16, rgb(0x6d6250), Mat.Concrete);
+        if(b.kind===24&&utilityHealthy){
+          slab(a,d+.10,.85,1.78,.16,.035,rgb(0xa9a28e),Mat.Concrete);
+          if(k%3===0)slab(a,d+.20,.58,.38,.20,.10,rgb(0x688251),Mat.Concrete);
+        }
         if (s % 4) slab(a, d + 1.95, 0.75, 0.16, 0, 0.75 + rand(s) * 0.4, stone, Mat.Concrete);
         else { slab(a, d + 2.0, 0.1, 0.1, 0, 1.3, stone, Mat.Concrete); slab(a, d + 2.0, 0.6, 0.1, 0.85, 0.1, stone, Mat.Concrete); }
       }
@@ -693,11 +902,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     case 25:
       if(solid) pitchedRoof(x1,z1,2.1,rgb(0x3f4554));
-      columns(m,b,x0,x1,z0,z1,y0,ex,ez);porch(2,2.5);
+      columns(m,b,x0,x1,z0,z1,y0,ex,ez);
+      if(b.kind===25&&utilityHealthy)serviceEntrance(rgb(0x4b5c56),rgb(0x716f66),rgb(0xe3dcce));else porch(2,2.5);
       break;
     case 27:
       if (solid) pitchedRoof(x1, z1, 1.4, rgb(0x40566a));
-      porch(3.2, 2.5);
+      if(!civicEntrance())porch(3.2, 2.5);
       units(3);
       break;
     case 26: {
@@ -731,6 +941,14 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       };
       const trim=rgb(0x405567), yellow=rgb(0xe8b743), apron=rgb(0x535e65);
       const half=Math.min(1.95,span-.2);
+      // Seeded logistics branding, kept on a shallow roofline fascia and
+      // clear of every window. Full-width fronts survive the distant LOD.
+      const fascia=rgb([0x457586,0x786647,0x55735e][h%3]);
+      // Oriented projection of the full facade in the same door-relative frame.
+      const ends=b.side%2?[(z0-pz)*ex,(z1-pz)*ex]:[(x0-px)*-ez,(x1-px)*-ez];
+      box(Math.min(...ends)+.08,Math.max(...ends)-.08,.015,.10,2.72,2.90,fascia,Mat.Metal);
+      // A small colour-coded badge on the canopy front, not a fake bay.
+      box(-.52,.52,1.39,1.45,2.64,2.78,fascia,Mat.Metal);
       // Wall-mounted cantilever: no ground posts in the real approach.
       box(-half,half,0,1.36,2.49,2.64,trim,Mat.Metal);
       box(-half,half,1.30,1.38,2.64,2.82,STEEL,Mat.Metal);
@@ -756,6 +974,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     }
     case 22:
       if (b.integrity > 0.3) crane(m, x1 - 2, y0, z1 - 2, 17, h);
+      if(b.kind===22)serviceEntrance(rgb(0xb98530),rgb(0x454d52),rgb(0xfff0bd));
       break;
   }
 
@@ -772,7 +991,8 @@ type At = (x: number, y: number, z: number) => number;
  * either inside the central island or outside the annulus/spokes. */
 function park(m: MeshWriter, type: number, h: number, cx: number, cz: number, x0: number, z0: number, x1: number, z1: number, y: number): void {
   const WOOD=rgb(0x8a5939), IRON=rgb(0x36464b), GREEN=rgb(0x648841), GRASS=rgb(0x779e52), SOIL=rgb(0x6f5740), STONE=rgb(0xb2aaa0);
-  const PAVE=rgb(0xc7bba6), EDGE=rgb(0x969086), WATER=rgb(0x438fa9), RED=rgb(0xc85d4a), YELLOW=rgb(0xe1b44e), BLUE=rgb(0x4c91b0);
+  const pavingThemes=[0xc7bba6,0xd4b6a0,0xb1b9b4,0xc0c3ac,0xd2bcb5];
+  const PAVE=rgb(pavingThemes[(type+(h>>>7)%3)%pavingThemes.length]), EDGE=rgb(0x969086), WATER=rgb(0x438fa9), RED=rgb(0xc85d4a), YELLOW=rgb(0xe1b44e), BLUE=rgb(0x4c91b0);
   const hx=(x1-x0)/2+INSET,hz=(z1-z0)/2+INSET;
   const box=(x:number,z:number,w:number,d:number,lo:number,hi:number,c:number,mat=Mat.Concrete):void=>{
     if(w>0&&d>0&&hi>lo)m.box(cx+x-w/2,y+lo,cz+z-d/2,cx+x+w/2,y+hi,cz+z+d/2,c,mat);
@@ -796,6 +1016,9 @@ function park(m: MeshWriter, type: number, h: number, cx: number, cz: number, x0
   floor(-hx+.12,-hz+.12,hx-.12,hz-.12,.018,GRASS,Mat.Concrete);
   const outer=Math.min(6.25,hx-.18,hz-.18);
   ring(3.30,3.45,.085,EDGE); ring(3.45,outer,.07,PAVE); ring(outer,outer+.15,.085,EDGE);
+  // A low, continuous contrasting inlay helps the walking loop remain
+  // recognizable overhead without introducing an obstacle.
+  ring(5.71,5.84,.077,rgb(0xe0d7c5));
   // Angled approach paths point at every potential road-cell door, not
   // a middle-of-lot point that actually misses the sidewalk connection.
   const gates:[number,number][]=[];
@@ -823,6 +1046,7 @@ function park(m: MeshWriter, type: number, h: number, cx: number, cz: number, x0
       const xx=x+(along?k:0),zz=z+(along?0:k);
       box(xx,zz,along?.09:.46,along?.46:.09,0,.43,IRON,Mat.Metal);
       box(xx+(along?0:back*.27),zz+(along?back*.27:0),.075,.075,.43,.96,IRON,Mat.Metal);
+      if(!m.coarse){box(xx,zz,along?.065:.41,along?.41:.065,.67,.73,IRON,Mat.Metal);box(xx,zz,.06,.06,.50,.67,IRON,Mat.Metal);}
     }
   };
   const bin=(x:number,z:number):void=>{
@@ -950,6 +1174,7 @@ function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number,
 function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => boolean, b: Building, nx: number, nz: number, floors: number, x0: number, z0: number, sx: number, sz: number, y0: number): void {
   const side = b.side, color = b.style === 1 ? rgb(0x9fb0b5) : rgb(0xdadfe2);
   const alongX = side % 2 === 0;
+  const refined=b.kind===b.style&&(b.kind===1||b.kind===2)&&b.integrity>=.99&&b.modules.every(v=>v===1||v===0)&&b.scars.every(v=>v===0);
   for (let y = 1; y < floors; y++) for (let k = 0; k < (alongX ? nx : nz); k += 3) {
     const x = alongX ? k : side === 1 ? nx - 1 : 0, z = alongX ? (side === 2 ? nz - 1 : 0) : k;
     if (!has(x, y, z) || Interior.of(b)?.breached(z * nx + x, y, side) || Interior.of(b)?.blank(z * nx + x, y)) continue;
@@ -957,7 +1182,37 @@ function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => bool
     const a = x0 + x * sx, p = z0 + z * sz;
     const q: [number, number, number, number] = side === 2 ? [a + 0.5, p + sz, a + sx - 0.5, p + sz + 1]
       : side === 0 ? [a + 0.5, p - 1, a + sx - 0.5, p] : side === 1 ? [a + sx, p + 0.5, a + sx + 1, p + sz - 0.5] : [a - 1, p + 0.5, a, p + sz - 0.5];
-    m.box(q[0], lo, q[1], q[2], lo + 0.95, q[3], color, Mat.Metal, true);
+    if(refined){
+      // Preserve the established envelope, but replace the solid balcony
+      // cube with an actual slab and three thin perimeter balustrades.
+      const [a,p,c,r]=q, floorColor=rgb(0xa8adb0), rail=rgb(0x536b77), glass=rgb(0x9fb8bf);
+      m.box(a,lo,p,c,lo+.13,r,floorColor,Mat.Concrete,true);
+      const sidePanel=(x:number,z:number,X:number,Z:number):void=>{
+        if(!m.coarse){
+          m.box(x,lo+.13,z,X,lo+.86,Z,glass,Mat.Metal,true);
+          m.box(x,lo+.86,z,X,lo+.95,Z,rail,Mat.Metal,true);
+          return;
+        }
+        // The distant surface keeps the same outer edge and palette, without
+        // internal/rear rail faces that are invisible outside the balcony.
+        const vertical=X-x<Z-z, negative=vertical?x===a:z===p;
+        const face=(l:number,h:number,col:number):void=>{
+          if(vertical&&negative)m.quad([x,l,z],[x,l,Z],[x,h,Z],[x,h,z],[-1,0,0],col,Mat.Metal,[0,0,Z-z,h-l]);
+          else if(vertical)m.quad([X,l,Z],[X,l,z],[X,h,z],[X,h,Z],[1,0,0],col,Mat.Metal,[0,0,Z-z,h-l]);
+          else if(negative)m.quad([X,l,z],[x,l,z],[x,h,z],[X,h,z],[0,0,-1],col,Mat.Metal,[0,0,X-x,h-l]);
+          else m.quad([x,l,Z],[X,l,Z],[X,h,Z],[x,h,Z],[0,0,1],col,Mat.Metal,[0,0,X-x,h-l]);
+        };
+        face(lo+.13,lo+.86,glass);face(lo+.86,lo+.95,rail);
+        m.quad([x,lo+.95,Z],[X,lo+.95,Z],[X,lo+.95,z],[x,lo+.95,z],[0,1,0],rail,Mat.Metal,[0,0,X-x,Z-z]);
+      };
+      if(alongX){
+        sidePanel(a,p,a+.07,r);sidePanel(c-.07,p,c,r);
+        if(side===0)sidePanel(a+.07,p,c-.07,p+.07);else sidePanel(a+.07,r-.07,c-.07,r);
+      }else{
+        sidePanel(a,p,c,p+.07);sidePanel(a,r-.07,c,r);
+        if(side===1)sidePanel(c-.07,p+.07,c,r-.07);else sidePanel(a,p+.07,a+.07,r-.07);
+      }
+    }else m.box(q[0], lo, q[1], q[2], lo + 0.95, q[3], color, Mat.Metal, true);
   }
 }
 

@@ -150,6 +150,9 @@ fn opposing_commuters_share_one_driveway_without_an_everlasting_jam() {
     let mut w = test_city();
     w.draw_road(36, 15, 36, 26);
     w.roads.rebuild(&w.map);
+    // The test uses mixed-use housing: the opposite block is a genuinely
+    // assigned workplace, not a private apartment strangers can enter.
+    w.defs[kind::APARTMENT as usize].jobs=12;
     let left = w.place(kind::APARTMENT, 20, 21, 1, 1.0).unwrap();
     let right = w.place(kind::APARTMENT, 51, 21, 1, 1.0).unwrap();
     let lots = [
@@ -160,6 +163,8 @@ fn opposing_commuters_share_one_driveway_without_an_everlasting_jam() {
     for (home, job, lot) in [(left, right, lots[0]), (right, left, lots[1])] {
         for _ in 0..6 {
             let i = resident(&mut w, home);
+            w.people[i].job=job;
+            w.b_mut(job).unwrap().workers+=1;
             let h = w.ph(i);
             let id = w.add_vehicle(Owner::Citizen(h), lot).unwrap();
             w.leave(i);

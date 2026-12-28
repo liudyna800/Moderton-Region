@@ -1,6 +1,6 @@
 import { hash } from './math';
 import { intParam } from './lifecycle';
-import { answer, ASK, dialogue, canHear, hearingDistance, type Line, type Topic } from './talk';
+import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK_LINE_TICKS, TALK_LINES, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
@@ -360,7 +360,7 @@ const bubbles = document.createElement('div');
 bubbles.id = 'bubbles'; document.body.append(bubbles);
 const known = new Map<number, Promise<any>>();
 const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id).catch((e) => { known.delete(id); throw e; }))); } return p; };
-const scripts = new Map<string, { lines: Line[]; from: number }>();
+const scripts = new Map<string, { lines: Line[]; end: number }>();
 let listening = false, bubbleEpoch = 0;
 const canSpeak = (p: any): boolean => !!p && p.health > 0 && !['Corpse','Hurt','Transit'].includes(p.state) && !['Sleep','Shelter','Bathe','Wash','Cook','Clean','Laundry','Dishes','Phone'].includes(p.act);
 function invalidateBubbles(): void { bubbleEpoch++; bubbles.replaceChildren(); }
@@ -373,24 +373,54 @@ async function listen(): Promise<void> {
   listening = true;
   const epoch = bubbleEpoch;
   try {
-    const now = performance.now() / 1000, shown: HTMLElement[] = [];
-    const list = ((await engine.describe(Subject.Talks)) as [number, number, number, number, number, number, number, string][])
-      .map(([a, b, start, ax, az, bx, bz, place]) => ({ a, b, start, place, at: [[ax, engine.renderer.surface(ax, az), az], [bx, engine.renderer.surface(bx, bz), bz]] }));
-    const inside = engine.renderer.occupants;
-    if (walk) for (const [a, b, start] of inside.chats(now)) { const p = inside.people.get(a)!, q = inside.people.get(b)!; if (Math.abs(p.y + 1.6 - c.eye[1]) < 1.6) list.push({ a, b, start, place: '', at: [[p.x, p.y, p.z], [q.x, q.y, q.z]] }); }
-    const near = list.map((t) => ({ ...t, d: hearingDistance(c,t.at) })).filter((t) => t.a !== t.b && t.a > 0 && t.b > 0 && t.d <= 7 && t.a !== talkingTo && t.b !== talkingTo).sort((p, q) => p.d - q.d).slice(0, 4);
-    for (const t of near) {
-      const key = `${t.a}:${t.b}:${t.start}`;
-      let s = scripts.get(key);
-      if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([engine.describe(Subject.Citizen,t.a), engine.describe(Subject.Citizen,t.b)]); if (!canSpeak(p) || !canSpeak(q)) continue; scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
-      const k = Math.floor((now - s.from) / 3.6), line = s.lines[k];
-      if (!line) continue;
-      if(hearingDistance(engine.camera,t.at)>7)continue;
-      const [x, y, z] = t.at[line.who], p = engine.screen(x, y + 2.05, z);
-      if (!p) continue;
-      const el = document.createElement('p'); el.textContent = line.text; el.style.left = `${p[0]}px`; el.style.top = `${p[1]}px`; shown.push(el);
+    const shown:HTMLElement[]=[],tick=engine.status.tick;
+    type Conversation={a:number;b:number;start:number;end:number;place:string;at:number[][];inside:boolean};
+    const x=walk?c.eye[0]:c.x,z=walk?c.eye[2]:c.z,n=engine.renderer.size,cx=Math.floor(x/CELL),cz=Math.floor(z/CELL);
+    const cell=cx>=0&&cz>=0&&cx<n&&cz<n?cz*n+cx+1:0;
+    const raw=(cell?await engine.describe(Subject.Talks,cell):[]) as [number,number,number,number,number,number,number,string,number][];
+    const list:Conversation[]=raw.map(([a,b,start,ax,az,bx,bz,place,end])=>({a,b,start,end,place,inside:false,at:[[ax,engine.renderer.surface(ax,az),az],[bx,engine.renderer.surface(bx,bz),bz]]}));
+    const inside=engine.renderer.occupants;
+    if(walk)for(const [a,b,start] of inside.chats(inside.talkTick)){
+      const p=inside.people.get(a),q=inside.people.get(b);
+      if(p&&q&&Math.abs(p.y+1.6-c.eye[1])<1.6)list.push({a,b,start,end:start+TALK_LINE_TICKS*TALK_LINES,place:'',inside:true,at:[[p.x,p.y,p.z],[q.x,q.y,q.z]]});
     }
-    if (epoch === bubbleEpoch && !busy && $('#menu').hidden && engine.active && canHear(engine.camera)) bubbles.replaceChildren(...shown);
+    const near=list.map(t=>({...t,d:hearingDistance(c,t.at)})).filter(t=>t.a!==t.b&&t.a>0&&t.b>0&&t.d<=7&&t.a!==talkingTo&&t.b!==talkingTo&&conversationLine(t.inside?inside.talkTick:tick,t.start,t.end)>=0).sort((p,q)=>p.d-q.d).slice(0,4);
+    // Keep text tied to the simulation turn, not the time the camera happened
+    // to arrive. Fetch details asynchronously, then check live render state again.
+    for(const t of near){
+      const key=`${t.a}:${t.b}:${t.start}`;
+      if(!scripts.has(key)){
+        if(scripts.size>60)for(const [k,s] of scripts)if(s.end<tick||scripts.size>60)scripts.delete(k);
+        const [p,q]=await Promise.all([engine.describe(Subject.Citizen,t.a),engine.describe(Subject.Citizen,t.b)]);
+        if(!canSpeak(p)||!canSpeak(q))continue;
+        scripts.set(key,{lines:dialogue(t.a*31+t.b+t.start,p,q,t.place),end:t.end});
+      }
+    }
+    const ids=new Set<number>();for(const t of near)if(!t.inside){ids.add(t.a);ids.add(t.b);}
+    const visual=engine.renderer.conversationActors(ids),liveTick=engine.status.tick;
+    const indoorPairs=new Set(inside.chats(inside.talkTick).map(([a,b,start])=>`${a}:${b}:${start}`));
+    for(const t of near){
+      const key=`${t.a}:${t.b}:${t.start}`,s=scripts.get(key);
+      if(!s)continue;
+      const k=conversationLine(t.inside?inside.talkTick:liveTick,t.start,t.end),line=s.lines[k];if(!line)continue;
+      let at:number[][],head:number;
+      if(t.inside){
+        if(!indoorPairs.has(key))continue;
+        const p=inside.people.get(t.a),q=inside.people.get(t.b);if(!p||!q)continue;
+        at=[[p.x,p.y,p.z],[q.x,q.y,q.z]];
+        const actor=line.who===0?p:q;
+        head=actor.pose===7?(actor.info&0x40000000?1.18:1.57):(actor.info&0x40000000?1.35:1.95);
+      }else{
+        const p=visual.get(t.a),q=visual.get(t.b);if(!p||!q)continue;
+        const actor=line.who===0?p:q;
+        if(!actor.speaking)continue;
+        at=[p.at,q.at];head=actor.head;
+      }
+      if(hearingDistance(engine.camera,at)>7)continue;
+      const [x,y,z]=at[line.who],p=engine.screen(x,y+head,z);if(!p)continue;
+      const el=document.createElement('p');el.textContent=line.text;el.style.left=`${p[0]}px`;el.style.top=`${p[1]}px`;shown.push(el);
+    }
+    if (epoch === bubbleEpoch && !busy && !document.hidden && $('#menu').hidden && engine.active && canHear(engine.camera)) bubbles.replaceChildren(...shown);
   } catch { bubbles.replaceChildren(); } finally { listening = false; }
 }
 setInterval(() => void listen(), 250);

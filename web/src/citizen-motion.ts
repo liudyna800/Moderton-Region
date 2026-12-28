@@ -36,11 +36,15 @@ export class CitizenMotion {
     if(this.output.length<total*4)this.output=new Float32Array(Math.max(total*4,this.output.length*2));
     const floats=new Float32Array(words.buffer,words.byteOffset,words.length);
     for(let k=0;k<n;k++){
-      const at=HEADER+k*AGENT_WORDS,id=words[at+4],slot=id&0xfffff,info=words[at+5],target=(info&255)/256*TAU,anim=info>>>8&15;
+      const at=HEADER+k*AGENT_WORDS,id=words[at+4],slot=id&0xfffff,info=words[at+5],rawTarget=(info&255)/256*TAU,anim=info>>>8&15;
       this.grow(slot);
       const same=this.ids[slot]===id&&this.seen[slot]===serial-1;
-      const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:target;
+      const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:rawTarget;
       const distance=Math.hypot(floats[at+2]-floats[at],floats[at+3]-floats[at+1]);
+      // During an ordinary stationary wait the simulation may momentarily
+      // report a fresh route heading or a zero-length step. Retain body
+      // orientation until actual travel resumes; a conversation still faces its partner.
+      const target=same&&distance<.012&&(anim===0||anim===1||anim===2)?this.to[slot]:rawTarget;
       const down=anim===4||anim===5||anim===12;
       const gaitTarget=down?0:Math.min(1,distance/.085);
       const gait0=same?this.startGait[slot]+(this.endGait[slot]-this.startGait[slot])*a:gaitTarget;

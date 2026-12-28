@@ -1,0 +1,63 @@
+import type { IndoorPoint } from './indoor-motion';
+
+export interface IndoorBody { x:number; y:number; z:number; }
+const BIN=.72, HEIGHT=1.35, BASE=32768;
+const bin=(x:number)=>Math.floor(x/BIN);
+const level=(y:number)=>Math.floor(y/HEIGHT);
+const key=(x:number,z:number,y:number)=>((y*BASE+z)*BASE+x);
+const bucket=(p:IndoorBody)=>key(bin(p.x),bin(p.z),level(p.y));
+
+/** Building-local broad phase. Only neighbouring bins are checked during each
+ * step; seated and talking residents occupy the same space as walkers. */
+export class IndoorTraffic {
+  private bins=new Map<number,Set<number>>();
+  private bodies=new Map<number,IndoorBody>();
+  private keys=new Map<number,number>();
+  private spare:Set<number>[]=[];
+  clear():void{this.bins.clear();this.bodies.clear();this.keys.clear();this.spare.length=0;}
+  /** Sync actual positions and roster incrementally. Stationary residents
+   * never allocate a new bucket each frame, and a moving body only changes
+   * bins when crossing a cell boundary. */
+  reset(people:ReadonlyMap<number,IndoorBody>):void{
+    for(const id of this.bodies.keys())if(!people.has(id)){
+      this.remove(id);this.bodies.delete(id);this.keys.delete(id);
+    }
+    for(const [id,p] of people)this.put(id,p);
+  }
+  private remove(id:number):void{
+    const k=this.keys.get(id);if(k===undefined)return;
+    const ids=this.bins.get(k);if(!ids)return;
+    ids.delete(id);if(!ids.size){this.bins.delete(k);if(this.spare.length<128)this.spare.push(ids);}
+  }
+  private put(id:number,p:IndoorBody):void{
+    const k=bucket(p),old=this.keys.get(id);this.bodies.set(id,p);
+    if(old===k)return;
+    if(old!==undefined)this.remove(id);
+    let ids=this.bins.get(k);if(!ids)this.bins.set(k,ids=this.spare.pop()??new Set());
+    ids.add(id);this.keys.set(id,k);
+  }
+  move(id:number,x:number,y:number,z:number):void{
+    const p=this.bodies.get(id);if(!p)return;
+    p.x=x;p.y=y;p.z=z;this.put(id,p);
+  }
+  /** Swept personal space, not merely the final point. Existing overlaps from
+   * an old save may disperse, but new movement cannot deepen an overlap. */
+  free(id:number,from:IndoorPoint,to:IndoorPoint,gap=.49):boolean{
+    const [x,y,z]=from,[tx,ty,tz]=to,dx=tx-x,dz=tz-z,l=dx*dx+dz*dz,r2=gap*gap;
+    const minx=bin(Math.min(x,tx)-gap),maxx=bin(Math.max(x,tx)+gap);
+    const minz=bin(Math.min(z,tz)-gap),maxz=bin(Math.max(z,tz)+gap);
+    for(let h=level(Math.min(y,ty)-1.2);h<=level(Math.max(y,ty)+1.2);h++)for(let a=minx;a<=maxx;a++)for(let b=minz;b<=maxz;b++){
+      const ids=this.bins.get(key(a,b,h));if(!ids)continue;
+      for(const other of ids){
+        if(other===id)continue;const p=this.bodies.get(other)!;
+        const ox=x-p.x,oz=z-p.z,ex=tx-p.x,ez=tz-p.z;
+        const t=l>1e-9?Math.max(0,Math.min(1,-(ox*dx+oz*dz)/l)):0;
+        if(Math.abs(p.y-(y+(ty-y)*t))>=1.2)continue;
+        const dist=(ox+dx*t)**2+(oz+dz*t)**2,initial=ox*ox+oz*oz,end=ex*ex+ez*ez;
+        if(dist<r2-1e-6&&!(initial<r2&&end>initial+1e-7&&t<.03))return false;
+      }
+    }
+    return true;
+  }
+  at(id:number,x:number,y:number,z:number,gap=.49):boolean{return this.free(id,[x,y,z],[x,y,z],gap);}
+}

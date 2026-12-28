@@ -5,7 +5,8 @@ import { hash } from './math';
 import { OCCUPANT_WORDS } from './protocol';
 import { journeyFraction, sampleRoute, withDoorStops, routeLength, type Journey, type IndoorPoint } from './indoor-motion';
 import { SpotReservations } from './crowd';
-import { turnToward, strideFactor, wrapAngle, packGait } from './citizen-motion';
+import { IndoorTraffic } from './indoor-traffic';
+import { angleDelta, turnToward, strideFactor, wrapAngle, packGait } from './citizen-motion';
 
 const enum Act { Home, Sleep, Work, Eat, Shop, Leisure, Study, Heal, Shelter, Repair, Build, Visit, Cook, Wash, Bathe, Clean, Dishes, Read, Relax, Laundry, Plants, Walk, Phone, Leave }
 const WANTS: Record<number, Use[]> = {
@@ -13,7 +14,7 @@ const WANTS: Record<number, Use[]> = {
   [Act.Cook]: ['cook','work'], [Act.Wash]: ['wash','dishes'], [Act.Bathe]: ['bathe','wash'], [Act.Clean]: ['clean','stand'], [Act.Dishes]: ['dishes','wash'], [Act.Read]: ['read','sit','study'], [Act.Relax]: ['relax','sit'], [Act.Laundry]: ['laundry','wash'], [Act.Plants]: ['plants','clean'], [Act.Phone]: ['relax','sit','read','stand'],
   [Act.Leisure]: ['eat', 'sit', 'browse'], [Act.Study]: ['study', 'sit'], [Act.Heal]: ['sleep', 'sit'], [Act.Shelter]: ['stand', 'sit'], [Act.Repair]: ['stand', 'work'], [Act.Visit]: ['sit', 'eat', 'stand'],
 };
-const WALK = 1, SLEEP = 5, SIT = 7, STAND = 0, HANDS = 14, CLEANING = 15;
+const WALK = 1, TALK=13, SLEEP = 5, SIT = 7, STAND = 0, HANDS = 14, CLEANING = 15;
 // Two spare packed-animation IDs reuse the same instanced models and mesh.
 function restingPose(p:Person):number {
   if(p.act===Act.Sleep&&p.spot.use==='sleep')return SLEEP;
@@ -23,7 +24,7 @@ function restingPose(p:Person):number {
   return STAND;
 }
 
-export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number }
+export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;waiting?:number;detour?:IndoorPoint[];retry?:number}; fresh?:boolean }
 
 /** People inside the building the camera is in: the core says who and why, this finds them a place and walks them there. */
 export class Occupants {
@@ -41,22 +42,55 @@ export class Occupants {
   private doors:Leaf[]=[];
   private readonly doorDemand=new Map<Leaf,number>();
   private readonly taken = new SpotReservations();
+  private readonly traffic=new IndoorTraffic();
+  private readonly doorOwners=new Map<Leaf,number>();
+  private readonly talkPairs=new Map<number,{other:number;start:number;first:boolean}>();
+  private talkTurn=-1;
   /** Building the people are in, -1 when it is empty or has no rooms. */
   get place(): number { return this.slot; }
+  get talkTick():number{return this.atTick;}
 
-  /** Neighbours in one room who have something to tell each other. */
-  chats(clock: number): [number, number, number][] {
-    const i = this.inside, rooms = new Map<string, number[]>(), out: [number, number, number][] = [];
-    if (!i) return out;
-    for (const [id, p] of this.people) {
-      if (p.journey.phase || p.path.length || [Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone].includes(p.act)) continue;
-      const room = i.room(p.spot.cell, p.spot.floor);
-      if (!room) continue;
-      const key = `${p.spot.floor}:${room.id}`;
-      const ids=rooms.get(key);if(ids)ids.push(id);else rooms.set(key,[id]);
+  /** Stable simulation-clock conversations between nearby resting neighbours.
+   * No conversations at doors or on stairs, and no chair swivels. */
+  private eligible(p:Person):boolean{
+    const i=this.inside;
+    if(!i||p.journey.phase||p.local||p.path.length||[Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone,Act.Work,Act.Study].includes(p.act))return false;
+    const c=i.cellAt(p.x,p.z);if(c<0||c===i.stairs||c===i.landing)return false;
+    // Circulation space around a real door is reserved for people walking.
+    return !this.doors.some(l=>l.floor===p.spot.floor&&(l.x-p.x)**2+(l.z-p.z)**2<1.15**2);
+  }
+  private chatValid(p:Person,q:Person):boolean{
+    const i=this.inside;
+    return !!(i&&this.eligible(p)&&this.eligible(q)&&p.spot.floor===q.spot.floor&&i.room(p.spot.cell,p.spot.floor)?.id===i.room(q.spot.cell,q.spot.floor)?.id&&Math.hypot(p.x-q.x,p.z-q.z)<=3.2);
+  }
+  private refreshChats(tick:number):void{
+    const i=this.inside,turn=Math.floor(tick/340);
+    if(!i)return;
+    if(turn===this.talkTurn){
+      for(const [id,t] of this.talkPairs)if(t.first){
+        const p=this.people.get(id),q=this.people.get(t.other);
+        if(!p||!q||!this.chatValid(p,q)){this.talkPairs.delete(id);this.talkPairs.delete(t.other);}
+      }
+      return;
     }
-    const turn = Math.floor(clock / 34);
-    for (const ids of rooms.values()) if (ids.length > 1 && hash(ids[0] + turn) % 3) { const a = hash(turn + ids[1]) % ids.length; const b = ids[(a + 1) % ids.length], p = this.people.get(ids[a])!, q = this.people.get(b)!; if (Math.hypot(p.x-q.x,p.z-q.z) < 5.0) out.push([ids[a], b, turn * 34]); }
+    this.talkTurn=turn;this.talkPairs.clear();
+    const rooms=new Map<string,number[]>();
+    for(const [id,p] of this.people){
+      if(!this.eligible(p))continue;
+      const room=i.room(p.spot.cell,p.spot.floor);if(!room)continue;
+      const key=p.spot.floor+':'+room.id;let ids=rooms.get(key);if(!ids)rooms.set(key,ids=[]);ids.push(id);
+    }
+    for(const ids of rooms.values()){
+      if(ids.length<2||hash(ids[0]+turn)%3===0)continue;
+      const at=hash(turn+ids[0])%ids.length,a=ids[at],p=this.people.get(a)!;
+      let other=0,best=3.2;
+      for(let k=1;k<ids.length;k++){const id=ids[(at+k)%ids.length],q=this.people.get(id)!,d=Math.hypot(p.x-q.x,p.z-q.z);if(d>.48&&d<best){best=d;other=id;}}
+      if(other){const first=Math.min(a,other),second=Math.max(a,other);this.talkPairs.set(first,{other:second,start:turn*340,first:true});this.talkPairs.set(second,{other:first,start:turn*340,first:false});}
+    }
+  }
+  chats(_clock:number):[number,number,number][]{
+    this.refreshChats(this.atTick);const out:[number,number,number][]=[];
+    for(const [id,t] of this.talkPairs)if(t.first&&this.atTick-t.start<288){const p=this.people.get(id),q=this.people.get(t.other);if(p&&q&&this.chatValid(p,q))out.push([id,t.other,t.start]);}
     return out;
   }
 
@@ -80,7 +114,7 @@ export class Occupants {
     }
   }
 
-  clear(): void { this.people.clear(); this.taken.clear();this.lastList=new Uint32Array(0); this.slot = -1; this.inside = null; this.count = 0; this.doors=[];this.doorDemand.clear(); }
+  clear(): void { this.people.clear(); this.taken.clear();this.lastList=new Uint32Array(0); this.slot = -1; this.inside = null; this.count = 0; this.doors=[];this.doorDemand.clear();this.traffic.clear();this.doorOwners.clear();this.talkPairs.clear();this.talkTurn=-1; }
 
   /** The real simulation owns the roster and transition clock; the camera never spawns a substitute crowd. */
   sync(b: Building | undefined, list: Uint32Array, tick: number, immediate=true): void {
@@ -104,13 +138,12 @@ export class Occupants {
       let p=this.people.get(id);
       if(!p) {
         const spot=this.choose(id,act,0,info,j.floor) ?? this.waitingSpot(id);
-        p={x:spot.x,y:spot.y,z:spot.z,heading:spot.heading,pose:STAND,info,act,spot,path:[],journey:j,route:[],seen:this.stamp};
+        p={x:spot.x,y:spot.y,z:spot.z,heading:spot.heading,pose:STAND,info,act,spot,path:[],journey:j,route:[],seen:this.stamp,fresh:!!j.phase};
         this.people.set(id,p);
         this.taken.reserve(id,spot);
-        if(j.phase){p.route=this.doorRoute(spot);if(p.route.length)p.heading=sampleRoute(p.route,journeyFraction(j,tick),j.phase!==1).heading;}
+        if(j.phase){p.route=this.doorRoute(spot);if(p.route.length){const fraction=journeyFraction(j,tick),sample=sampleRoute(p.route,fraction,j.phase!==1);p.heading=sample.heading;[p.x,p.y,p.z]=sample.point;p.cursor={route:p.route,fraction,tick,offset:0};}}
       } else {
         const was=p.journey.phase;
-        if(p.local&&tick>=p.local.end){p.local=undefined;p.path=[];[p.x,p.y,p.z]=[p.spot.x,p.spot.y,p.spot.z];}
         if(changed) {
           const same=inside.spotsOnFloor(p.spot.floor).filter(s=>s.cell===p!.spot.cell&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
           if(same&&this.taken.free(same,id)){p.spot=same;this.taken.reserve(id,same);if(p.local){p.local=undefined;p.path=[];this.send(p,same,id);}}
@@ -120,13 +153,20 @@ export class Occupants {
         if(j.phase) {
           if(!was || !p.route.length || changed) {
             const route=!was && j.phase!==1 && p.path.length ? this.doorRouteAt(p) : this.doorRoute(p.spot);
-            if(route.length) p.route=route;
+            if(route.length&&route!==p.route){p.route=route;p.cursor={route,fraction:j.phase===1?j.from:1,tick,offset:0};}
             p.local=undefined;
           }
           p.path=p.route.length ? [p.route[j.phase===1?p.route.length-1:0]] : [];
         } else if(was===1) {
-          // The previous frame ends at the same assigned spot in the room.
-          p.path=[]; p.route=[]; p.local=undefined; [p.x,p.y,p.z]=[p.spot.x,p.spot.y,p.spot.z];
+          // The core's activity begins on time. If a real queue slowed the
+          // visual arrival, finish the exact same route instead of snapping.
+          const fraction=p.cursor?.route===p.route?p.cursor.fraction:1;
+          if(p.route.length&&(fraction<.9999||Math.hypot(p.x-p.spot.x,p.z-p.spot.z)>.04)){
+            const duration=Math.max(1,routeLength(p.route)/.15);
+            p.local={route:p.route,start:tick-fraction*duration,end:tick+(1-fraction)*duration};
+            p.path=[p.route[p.route.length-1]];
+          }else{p.path=[];p.local=undefined;p.cursor=undefined;}
+          p.route=[];
           if(p.act!==act){const next=this.choose(id,act,0,info,j.floor);if(next&&next!==p.spot)this.send(p,next,id);}
         } else if(p.act!==act) {
           const next=this.choose(id,act,0,info,j.floor);
@@ -179,12 +219,16 @@ export class Occupants {
     this.taken.release(id);
     this.taken.reserve(id,to);p.spot=to;
     p.local={route,start:this.atTick,end:this.atTick+Math.max(1,routeLength(route)/.15)};
+    p.cursor={route,fraction:0,tick:this.atTick,offset:0};
     p.path=[[to.x,to.y,to.z]];
   }
 
   private choose(id: number, act: number, salt: number, info = this.people.get(id)?.info ?? 0, floor = 0): Spot | null {
     const i=this.inside!,room=i.activityRoom(id,act,info&4095,floor),h=hash(id+salt*977);
-    const desired=room?.floor??Math.min(i.top,floor),primary=room?.cells??[];
+    const desired=room?.floor??Math.min(i.top,floor);
+    const flat=info&4095,flats=i.flats(),ownFlat=flat&&flats.length?flats[(flat-1)%flats.length]:undefined;
+    const privateCell=(c:number,y:number)=>{if(!ownFlat)return true;const r=i.room(c,y);return !!r&&(r.unit<=0||y===ownFlat[0]&&r.unit===ownFlat[1]);};
+    const primary=(room?.cells??[]).filter(c=>privateCell(c,desired));
     const free=(s:Spot)=>this.taken.free(s,id);
     const pick=(list:Spot[],randomHeading=false):Spot|null=>{
       if(!list.length)return null;const start=h%list.length;
@@ -215,9 +259,15 @@ export class Occupants {
     let s=standing(primary,desired);if(s)return s;
     // Overflow uses an actual free floor position, not the same centre of one
     // hall. Other rooms/floors are searched only when the intended room is full.
+    if(ownFlat){
+      const [y,unit]=ownFlat,ownCells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&i.room(c,y)?.unit===unit&&!(y===desired&&primary.includes(c)));
+      for(const use of wants){s=pick(i.spotsOnFloor(y).filter(p=>ownCells.includes(p.cell)&&p.use===use));if(s)return s;}
+      s=standing(ownCells,y);if(s)return s;
+      s=pick(i.spotsOnFloor(y).filter(p=>ownCells.includes(p.cell)));if(s)return s;
+    }
     const levels=[desired,...Array.from({length:i.top+1},(_,y)=>y).filter(y=>y!==desired).sort((a,b)=>Math.abs(a-desired)-Math.abs(b-desired))];
     for(const y of levels){
-      const cells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&c!==i.stairs&&(y!==desired||!primary.includes(c)));
+      const cells=Array.from({length:i.layer},(_,c)=>c).filter(c=>i.present(c,y)&&c!==i.stairs&&privateCell(c,y)&&(!ownFlat||i.room(c,y)!.unit<=0)&&(y!==desired||!primary.includes(c)));
       // Preserve private-room assignment first, then find genuinely free space.
       const chairs=i.spotsOnFloor(y).filter(p=>cells.includes(p.cell)&&p.seated);
       if(act===Act.Shelter&&(h&3)===0){s=pick(chairs);if(s)return s;}
@@ -254,31 +304,222 @@ export class Occupants {
     m.move=null;m.lamp=null;m.flags=0;
   }
 
-  private lane(p:Person,id:number,sample:ReturnType<typeof sampleRoute>):void {
-    const i=this.inside;if(!i||sample.leaf||!sample.lateral)return;
-    const floor=Math.round((p.y-i.b.y)/FLOOR),cell=i.cellAt(p.x,p.z);
-    if(cell<0||cell===i.stairs||cell===i.landing||Math.abs(p.y-i.b.y-floor*FLOOR)>.14)return;
-    const offset=((hash(id)%101)/100-.5)*.64*sample.lateral;
-    const x=p.x+Math.cos(p.heading)*offset,z=p.z-Math.sin(p.heading)*offset;
-    if(i.cellAt(x,z)===cell&&i.clearStanding(x,z,p.y)){p.x=x;p.z=z;}
+  private point(p:Person):IndoorPoint{return [p.x,p.y,p.z];}
+  /** Local floor grid only for a persistently blocked last room waypoint.
+   * Search actual walkable space, avoid bodies, and accept a different free
+   * standing anchor only when the original is physically inaccessible. */
+  private floorDetour(id:number,p:Person):IndoorPoint[]|null{
+    const i=this.inside!,cell=i.cellAt(p.x,p.z);
+    if(cell<0||cell!==p.spot.cell||Math.abs(p.y-p.spot.y)>.2)return null;
+    const ox=p.x,oz=p.z,y=p.y,step=.24;
+    const nodes:[number,number,number][]=[[0,0,-1]],seen=new Set(['0:0']);
+    const world=(a:number,b:number):IndoorPoint=>[ox+a*step,y,oz+b*step];
+    const unpack=(n:number):IndoorPoint[]=>{const out:IndoorPoint[]=[];while(n>0){const [a,b,previous]=nodes[n];out.unshift(world(a,b));n=previous;}return out;};
+    let nearby:number|undefined,nearDist=Infinity;
+    for(let k=0;k<nodes.length&&k<1000;k++){
+      const [a,b]=nodes[k],from=world(a,b),d=Math.hypot(from[0]-p.spot.x,from[2]-p.spot.z);
+      if(d<.39&&this.traffic.free(id,from,[p.spot.x,p.spot.y,p.spot.z])&&
+         (p.spot.seated||i.clearStanding((from[0]+p.spot.x)/2,(from[2]+p.spot.z)/2,y))){
+        return [...unpack(k),[p.spot.x,p.spot.y,p.spot.z]];
+      }
+      if(!p.spot.seated&&p.spot.use==='stand'&&k>0&&d<nearDist){
+        const spot={...p.spot,x:from[0],y:from[1],z:from[2]};if(this.taken.free(spot,id)){nearby=k;nearDist=d;}
+      }
+      for(const [da,db] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]){
+        const x=a+da,z=b+db,key=x+':'+z;if(seen.has(key))continue;seen.add(key);
+        const to=world(x,z);
+        if(i.cellAt(to[0],to[2])!==cell||!i.clearStanding(to[0],to[2],y)||!i.clearStanding((from[0]+to[0])/2,(from[2]+to[2])/2,y)||!this.traffic.free(id,from,to))continue;
+        nodes.push([x,z,k]);
+      }
+    }
+    // A standing destination sometimes occupies an isolated sliver behind
+    // generated furniture. Settle in the same room at an accessible anchor.
+    if(!p.journey.phase&&nearby!==undefined&&nearDist<1.25){
+      const out=unpack(nearby),q=out.at(-1)!;
+      const spot={...p.spot,x:q[0],y:q[1],z:q[2]};this.taken.reserve(id,spot);p.spot=spot;return out;
+    }
+    return null;
+  }
+  /** Near a waypoint, steer to one stable side of the walking line. Never
+   * choose a random angle every frame or cross a wall to escape a neighbour. */
+  private navigate(id:number,p:Person,route:IndoorPoint[],target:number,reverse:boolean,tick:number):{sample:ReturnType<typeof sampleRoute>;moving:boolean;done:boolean}{
+    const i=this.inside!,length=Math.max(.001,routeLength(route));
+    let c=p.cursor;
+    if(!c||c.route!==route){c=p.cursor={route,fraction:target,tick,offset:0};}
+    const delta=Math.max(0,Math.min(20,tick-c.tick));c.tick=tick;
+    let sample=sampleRoute(route,c.fraction,reverse),moving=false;
+    const remaining=reverse?Math.max(0,c.fraction-target):Math.max(0,target-c.fraction);
+    // Catch up gently if a doorway or a stationary resident caused a delay.
+    const nominal=p.journey.phase?length*Math.abs((p.journey.phase===1?1:0)-p.journey.from)/Math.max(1,p.journey.end-p.journey.start):.15;
+    let budget=Math.min(3.5,delta*Math.max(.13,nominal*1.35));
+    if(!reverse&&!p.journey.phase&&c.detour?.length&&delta>0){
+      const q=c.detour[0],d=Math.hypot(q[0]-p.x,q[1]-p.y,q[2]-p.z),t=d>.001?Math.min(1,budget/d):1;
+      const to:IndoorPoint=[p.x+(q[0]-p.x)*t,p.y+(q[1]-p.y)*t,p.z+(q[2]-p.z)*t];
+      const heading=d>.005?Math.atan2(q[0]-p.x,q[2]-p.z):p.heading;
+      if(this.traffic.free(id,this.point(p),to)){this.traffic.move(id,...to);if(t>=1)c.detour.shift();moving=d>.005;
+        const done=!c.detour.length;if(done){c.fraction=1;c.offset=0;sample={point:[p.spot.x,p.spot.y,p.spot.z],heading};}
+        else sample={point:to,heading};return {sample,moving,done};
+      }else{c.detour=undefined;c.retry=tick+10;}
+    }
+    const initialFraction=c.fraction;
+    const preference=hash(id)&1?1:-1;
+    let arc=Math.min(remaining*length,budget);
+    for(let n=0;n<20&&budget>.0001;n++){
+      const step=Math.min(.23,arc),df=step/length;
+      const f=Math.max(0,Math.min(1,c.fraction+(reverse?-df:df)));
+      const next=sampleRoute(route,f,reverse),owner=next.leaf?this.doorOwners.get(next.leaf):undefined;
+      const blockedDoor=owner!==undefined&&owner!==id;
+      const base=next.point,[bx,by,bz]=base,cell=i.cellAt(bx,bz),floor=Math.round((by-i.b.y)/FLOOR);
+      const lane=!next.leaf&&cell>=0&&cell!==i.stairs&&Math.abs(by-i.b.y-floor*FLOOR)<.15&&f>.0001&&f<.9999;
+      const natural=lane?((hash(id)%101)/100-.5)*.48*(next.lateral??0):0;
+      const offsets=lane?[natural,0,preference*.48,-preference*.48,preference*.72,-preference*.72]:[0];
+      let accepted=false;
+      if(!blockedDoor)for(const wanted of offsets){
+        // Lateral adjustments are only on the actual walkable floor. The
+        // base route still goes through the exact door and stair waypoints.
+        const offset=lane?Math.max(c.offset-.16*delta,Math.min(c.offset+.16*delta,wanted)):0;
+        const x=bx+Math.cos(next.heading)*offset,z=bz-Math.sin(next.heading)*offset;
+        if(Math.abs(offset)>.015&&(!lane||i.cellAt(x,z)!==cell||!i.clearStanding(x,z,by)))continue;
+        const from=this.point(p),distance=Math.hypot(x-p.x,by-p.y,z-p.z);
+        if(distance>Math.max(.015,budget+.08))continue;
+        if(!this.traffic.free(id,from,[x,by,z]))continue;
+        if(next.leaf)this.doorOwners.set(next.leaf,id);
+        this.traffic.move(id,x,by,z);
+        moving||=distance>.005&&!next.waiting;
+        c.fraction=f;c.offset=offset;sample=next;
+        budget-=Math.max(step,distance,.012);arc=Math.max(0,arc-step);
+        accepted=true;break;
+      }
+      if(accepted){
+        if(arc<.0001&&Math.abs(c.offset-natural)<.025)break;
+        continue;
+      }
+      // The last approach to a reserved chair or free standing anchor can
+      // bypass a blocked centre waypoint, but still must physically walk to it.
+      if(!reverse&&1-c.fraction<1.6/length&&i.cellAt(p.x,p.z)===p.spot.cell&&Math.abs(p.y-p.spot.y)<.22){
+        const d=Math.hypot(p.spot.x-p.x,p.spot.z-p.z),t=d>.001?Math.min(1,budget/d):1;
+        const x=p.x+(p.spot.x-p.x)*t,z=p.z+(p.spot.z-p.z)*t,y=p.y+(p.spot.y-p.y)*t;
+        const fitting=i.clearStanding(x,z,y)||(p.spot.seated&&Math.hypot(x-p.spot.x,z-p.spot.z)<.36);
+        if(fitting&&this.traffic.free(id,this.point(p),[x,y,z])){
+          this.traffic.move(id,x,y,z);moving=true;sample=sampleRoute(route,c.fraction,reverse);
+          sample.heading=Math.atan2(p.spot.x-p.x,p.spot.z-p.z);
+          if(t>=1){c.fraction=1;c.offset=0;sample=sampleRoute(route,1);}
+          break;
+        }
+      }
+      // Rejoin the centreline at narrow doors and stair landings before
+      // advancing. A lateral detour cannot carry on through a partition.
+      if(delta>0&&Math.abs(c.offset)>.015){
+        const [x,,z]=sample.point,d=Math.hypot(x-p.x,z-p.z);
+        if(d>.001){
+          const t=Math.min(1,budget/d),nx=p.x+(x-p.x)*t,nz=p.z+(z-p.z)*t;
+          if(i.cellAt(nx,nz)===i.cellAt(p.x,p.z)&&i.clearStanding(nx,nz,p.y)&&this.traffic.free(id,this.point(p),[nx,p.y,nz])){
+            this.traffic.move(id,nx,p.y,nz);c.offset*=1-t;moving=true;break;
+          }
+        }
+      }
+      // At a blocked approach, yield into genuine free floor space to allow
+      // oncoming residents to finish crossing. Never sidestep on a stair.
+      const currentCell=i.cellAt(p.x,p.z),y=Math.round((p.y-i.b.y)/FLOOR);
+      const nearDoor=sample.leaf&&Math.hypot(p.x-sample.leaf.x,p.z-sample.leaf.z)<.43;
+      if(!nearDoor&&currentCell>=0&&currentCell!==i.stairs&&Math.abs(p.y-i.b.y-y*FLOOR)<.15&&delta>0){
+        const lateral=Math.min(.16*delta,budget,.18);
+        for(const sign of [preference,-preference]){
+          const offset=c.offset+sign*lateral;if(Math.abs(offset)>.79)continue;
+          const x=p.x+Math.cos(sample.heading)*sign*lateral,z=p.z-Math.sin(sample.heading)*sign*lateral;
+          if(i.cellAt(x,z)!==currentCell||!i.clearStanding(x,z,p.y)||!this.traffic.free(id,this.point(p),[x,p.y,z]))continue;
+          this.traffic.move(id,x,p.y,z);c.offset=offset;moving=true;break;
+        }
+      }else if(delta>0&&c.fraction<.001&&!reverse&&currentCell<0){
+        // An entrant queued outside takes the remaining approach on foot.
+        const [x,y,z]=sample.point,d=Math.hypot(x-p.x,z-p.z);
+        if(d>.001){const t=Math.min(1,budget/d),nx=p.x+(x-p.x)*t,nz=p.z+(z-p.z)*t;if(this.traffic.free(id,this.point(p),[nx,y,nz])){this.traffic.move(id,nx,y,nz);moving=true;}}
+      }
+      break;
+    }
+    if(Math.abs(c.fraction-initialFraction)<.00001)c.waiting=(c.waiting??0)+delta;else c.waiting=0;
+    if(!reverse&&!p.journey.phase&&c.waiting>8&&tick>=(c.retry??0)&&1-c.fraction<2.5/length){
+      c.detour=this.floorDetour(id,p)??undefined;c.retry=tick+20;
+    }
+    const done=(reverse?c.fraction<=.0001:c.fraction>=.9999)&&Math.hypot(p.x-sample.point[0],p.y-sample.point[1],p.z-sample.point[2])<.045;
+    return {sample,moving,done};
+  }
+  private prepareTraffic():void{
+    const i=this.inside;if(!i)return;
+    this.traffic.reset(this.people);
+    // A newly streamed entrant never materialises inside a waiting person.
+    // Seat assignments themselves stay untouched. Queue only fresh journey actors.
+    for(const [id,p] of this.people)if(p.fresh){
+      p.fresh=false;
+      if(this.traffic.at(id,p.x,p.y,p.z))continue;
+      const c=p.cursor,point=this.point(p),cell=i.cellAt(p.x,p.z);
+      if(c&&c.fraction<.03&&p.journey.phase===1){
+        const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][i.b.side],base=this.entrance()[0];
+        for(let n=1;n<=128;n++){
+          const x=base[0]+dx*n*.57,z=base[2]+dz*n*.57;
+          if(this.traffic.at(id,x,base[1],z)){this.traffic.move(id,x,base[1],z);c.fraction=0;break;}
+        }
+      }else if(cell>=0&&cell!==i.stairs&&cell!==i.landing){
+        // Camera entering an already occupied interior: use a nearby free
+        // part of the same cell, then continue the authoritative route.
+        const heading=p.heading;
+        for(const d of [.55,-.55,.78,-.78]){
+          const x=point[0]+Math.cos(heading)*d,z=point[2]-Math.sin(heading)*d;
+          if(i.cellAt(x,z)===cell&&i.clearStanding(x,z,point[1])&&this.traffic.at(id,x,point[1],z)){this.traffic.move(id,x,point[1],z);if(c)c.offset=d;break;}
+        }
+      }
+    }
+    // A leaf has one current owner across frames. Release only after its
+    // body really clears that leaf or disappears from the core roster.
+    for(const [leaf,id] of this.doorOwners){
+      const p=this.people.get(id),cur=p?.cursor;
+      if(!p||!cur||(!p.journey.phase&&!p.local)||sampleRoute(cur.route,cur.fraction,p.journey.phase>1).leaf!==leaf)this.doorOwners.delete(leaf);
+    }
+    // Bodies already passing through take precedence over fresh approaches.
+    for(const [id,p] of this.people)if(p.cursor&&(p.journey.phase||p.local)){
+      const at=sampleRoute(p.cursor.route,p.cursor.fraction,p.journey.phase>1);
+      if(at.leaf&&at.doorMode==='cross'&&!this.doorOwners.has(at.leaf))this.doorOwners.set(at.leaf,id);
+    }
   }
   update(_dt: number, tick: number, showAll = true, visibleFloors?:[number,number]): void {
-    this.count = 0;this.atTick=tick;this.doorDemand.clear();
+    this.count = 0;this.atTick=tick;this.doorDemand.clear();this.refreshChats(tick);
+    let crowded=false;for(const p of this.people.values())if(p.journey.phase||p.local){
+      // Keep an already delayed cursor continuous when other residents leave;
+      // a lone remaining walker must not snap ahead to the simulation clock.
+      const cursor=p.cursor,j=p.journey;
+      const desired=j.phase?journeyFraction(j,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
+      const behind=cursor&&Math.abs(cursor.fraction-desired)*routeLength(cursor.route)>.8;
+      const point=cursor&&sampleRoute(cursor.route,cursor.fraction,j.phase>1).point;
+      if(this.people.size>1||behind||point&&Math.hypot(p.x-point[0],p.z-point[2])>.045){crowded=true;break;}
+    }
+    if(crowded)this.prepareTraffic();
     for (const [id,p] of this.people) {
-      if(!showAll&&!p.journey.phase)continue;
+      if(!showAll&&!p.journey.phase&&!p.local)continue;
       const oldHeading=p.heading,oldX=p.x,oldZ=p.z;
       let walking=false,waiting=false,opening=false;
-      if(p.journey.phase&&p.route.length){
-        const sample=sampleRoute(p.route,journeyFraction(p.journey,tick),p.journey.phase!==1);
-        [p.x,p.y,p.z]=sample.point;p.heading=sample.heading;walking=true;waiting=!!sample.waiting;if(showAll&&this.people.size>5)this.lane(p,id,sample);
+      let travelling=false;
+      const route=p.journey.phase?p.route:p.local?.route;
+      if(route?.length){
+        travelling=true;const reverse=p.journey.phase>1,target=p.journey.phase?journeyFraction(p.journey,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
+        let result:{sample:ReturnType<typeof sampleRoute>;moving:boolean;done:boolean};
+        if(crowded)result=this.navigate(id,p,route,target,reverse,tick);
+        else{
+          // A lone resident with no delayed cursor follows the original exact
+          // simulation clock: no cost or gratuitous slowdown.
+          const sample=sampleRoute(route,target,reverse);
+          p.fresh=false;p.cursor={route,fraction:target,tick,offset:0};[p.x,p.y,p.z]=sample.point;
+          result={sample,moving:!sample.waiting,done:reverse?target<=0:target>=1};
+        }
+        const sample=result.sample;waiting=!!sample.waiting;walking=result.moving;
+        if(walking||waiting)p.heading=sample.heading;
         if(sample.leaf){this.doorDemand.set(sample.leaf,Math.max(this.doorDemand.get(sample.leaf)??0,sample.opening??0));opening=waiting;}
-      }else if(p.local){
-        const t=Math.max(0,Math.min(1,(tick-p.local.start)/Math.max(1,p.local.end-p.local.start)));
-        const sample=sampleRoute(p.local.route,t);[p.x,p.y,p.z]=sample.point;p.heading=sample.heading;if(showAll&&this.people.size>5)this.lane(p,id,sample);
-        if(sample.leaf){this.doorDemand.set(sample.leaf,Math.max(this.doorDemand.get(sample.leaf)??0,sample.opening??0));waiting=!!sample.waiting;opening=waiting;}
-        if(t>=1){p.local=undefined;p.path=[];}else walking=true;
+        if(result.done&&!p.journey.phase){p.local=undefined;p.path=[];p.cursor=undefined;travelling=false;walking=false;}
       }
-      if(!walking)p.heading=p.spot.heading;
+      if(!travelling){
+        const pair=this.talkPairs.get(id),other=pair&&tick-pair.start<288?this.people.get(pair.other):undefined;
+        if(other&&this.chatValid(p,other)&&!p.spot.seated)p.heading=Math.atan2(other.x-p.x,other.z-p.z);
+        else p.heading=p.spot.heading;
+      }
       // Route samples retain exact positions and door timing; only the model
       // rotates gradually toward its route tangent and blends its gait.
       p.heading=turnToward(oldHeading,p.heading,_dt);
@@ -286,13 +527,19 @@ export class Occupants {
       p.gait=(p.gait??gait)+Math.max(-_dt*4,Math.min(_dt*5,gait-(p.gait??gait)));
       const moved=Math.min(1,Math.hypot(p.x-oldX,p.z-oldZ));
       p.stride=wrapAngle((p.stride??((p.info>>>12)&4095)/4096*6.2831853)+(_dt>0?moved*strideFactor(!!(p.info&0x40000000),false):0));
-      p.pose=opening?HANDS:walking&&!waiting?WALK:walking?STAND:restingPose(p);
+      const pair=this.talkPairs.get(id),partner=pair&&tick-pair.start<288?this.people.get(pair.other):undefined,chat=!!(pair&&partner&&!travelling&&this.chatValid(p,partner));
+      const speaker=chat&&pair!.first===(Math.floor((tick-pair!.start)/36)%2===0);
+      // Seated residents retain the chair orientation; turn only the head.
+      const desiredGaze=chat?Math.max(-1.2,Math.min(1.2,angleDelta(p.heading,Math.atan2(partner!.x-p.x,partner!.z-p.z)))):0;
+      const gaze=p.gaze??0;p.gaze=gaze+Math.max(-_dt*3,Math.min(_dt*3,desiredGaze-gaze));
+      const gazeByte=Math.max(0,Math.min(255,Math.round((p.gaze+1.2)/2.4*255)));
+      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
       if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
       if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
       const index=this.count++,o=index*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;
       this.floats[o]=p.x;this.floats[o+1]=p.z;this.floats[o+2]=p.x+Math.sin(p.heading)*step;this.floats[o+3]=p.z+Math.cos(p.heading)*step;
       this.words[o+4]=id;const emotion=p.info>>>24&63;this.words[o+5]=(p.info&0xc0fff000)|((p.act&31|((emotion&7)<3?32:0))<<24)|turn|p.pose<<8;this.floats[o+6]=p.y;
-      const j=index*4;this.motion[j]=p.heading;this.motion[j+1]=emotion;this.motion[j+2]=packGait(p.gait,p.gait);this.motion[j+3]=p.stride;
+      const j=index*4;this.motion[j]=p.heading;this.motion[j+1]=emotion|(chat?(speaker?64:128):0)|(gazeByte<<8);this.motion[j+2]=packGait(p.gait,p.gait);this.motion[j+3]=p.stride;
     }
   }
 }

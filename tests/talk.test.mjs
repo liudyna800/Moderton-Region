@@ -27,3 +27,18 @@ test('ambient bubbles require close zoom, both speakers nearby and the same leve
  assert.ok(hearingDistance(free,[[2,0,2],[15,0,2]])>7);
  assert.equal(hearingDistance({...free,eye:[0,10,0]},near),Infinity);
 });
+
+test('speech has one synchronized speaker, stops at the real end, and does not restart on camera approach',async()=>{
+ const out=await build({configFile:false,logLevel:'silent',build:{write:false,lib:{entry:'web/src/talk.ts',formats:['es']}}});
+ const code=(Array.isArray(out)?out[0]:out).output[0].code;
+ const {dialogue,conversationLine,TALK_LINE_TICKS,TALK_LINES}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+ const s=1234,end=s+250,lines=dialogue(31,null,null,'park');
+ assert.equal(lines.length,TALK_LINES);
+ for(let k=0;k<TALK_LINES;k++)assert.equal(lines[k].who,k%2);
+ assert.equal(conversationLine(s-1,s,end),-1);
+ assert.equal(conversationLine(s,s,end),0);
+ assert.equal(conversationLine(s+36,s,end),1);
+ assert.equal(conversationLine(s+TALK_LINE_TICKS*4,s,end),4);
+ assert.equal(conversationLine(end,s,end),-1);
+ assert.equal(conversationLine(s+999,s,s+1000),-1,'no stale or looping script after the last line');
+});

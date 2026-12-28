@@ -49,9 +49,11 @@ pub(crate) struct Admissions {
     incoming_tick: Option<u32>,
     incoming: BTreeMap<Handle,u32>,
     door_next: BTreeMap<Handle,u32>,
+    exit_slots: BTreeMap<Handle,BTreeSet<(u32,Handle)>>,
     nearby: BTreeMap<usize,Vec<usize>>,
 }
 const ENTRY_GAP:u32=5;
+const EXIT_GAP:u32=9;
 fn crowd_capacity(b:&Building)->u32 {
     // Conservative usable floor area, not the number of furniture anchors.
     (b.w as u32*b.d as u32*b.floors as u32*16).max(1)
@@ -180,6 +182,7 @@ impl World {
 
     /// Takes a person out of the building they are in; does nothing outdoors.
     pub fn leave(&mut self, i: usize) {
+        self.release_exit_slot(i);
         self.indoor_journeys.remove(&self.ph(i));
         let (place, act, inside) = {
             let c = &self.people[i];
@@ -285,16 +288,65 @@ impl World {
     fn prepare_admissions(&mut self) {
         if self.admissions.tick==Some(self.tick) {return;}
         self.admissions.tick=Some(self.tick);
-        self.admissions.door_next.clear();
-        // Entry spacing is derived from transitions that are already saved.
+        self.admissions.door_next.retain(|_,until|*until>self.tick);
+        self.admissions.exit_slots.clear();
+        // Door scheduling is derived from the saved journeys and recent
+        // crossings. Reversing a journey upstairs is not a new entrance.
         for (&id,j) in &self.indoor_journeys {
-            if j.phase==1 && j.start<=self.tick && j.start.saturating_add(ENTRY_GAP)>self.tick {
-                if let Some(p)=self.p(id) {
-                    let door=self.admissions.door_next.entry(p.place).or_default();
+            if let Some(p)=self.p(id) {
+                let place=p.place;
+                if j.phase==1 && j.from==0.0 && j.start<=self.tick && j.start.saturating_add(ENTRY_GAP)>self.tick {
+                    let door=self.admissions.door_next.entry(place).or_default();
                     *door=(*door).max(j.start.saturating_add(ENTRY_GAP));
+                } else if matches!(j.phase,2|3) {
+                    self.admissions.exit_slots.entry(place).or_default().insert((j.end,id));
                 }
             }
         }
+    }
+    fn release_exit_slot(&mut self,i:usize){
+        if self.admissions.tick!=Some(self.tick){return;}
+        let id=self.ph(i);
+        let h=self.people[i].place;
+        if let Some(j)=self.indoor_journeys.get(&id).filter(|j|matches!(j.phase,2|3)){
+            if let Some(slots)=self.admissions.exit_slots.get_mut(&h){slots.remove(&(j.end,id));}
+        }
+    }
+    /// Reserve the first available door crossing at or after arrival at
+    /// the ground floor. Fill gaps rather than putting everyone behind a
+    /// distant upper-floor resident; simultaneous decisions are stable in ID order.
+    fn reserve_exit(&mut self,i:usize,earliest:u32)->u32 {
+        self.prepare_admissions();
+        self.release_exit_slot(i);
+        let h=self.people[i].place;
+        let me=self.ph(i);
+        let mut end=earliest.max(self.admissions.door_next.get(&h).copied().unwrap_or(0));
+        let slots=self.admissions.exit_slots.entry(h).or_default();
+        for &(other,_) in slots.range((end.saturating_sub(EXIT_GAP-1),0)..){
+            if other>=end.saturating_add(EXIT_GAP){break;}
+            end=end.max(other.saturating_add(EXIT_GAP));
+        }
+        slots.insert((end,me));
+        end
+    }
+    /// Older saves may contain two exit journeys ending at the same tick.
+    /// Finish the first crossing and requeue the rest without altering roster.
+    fn finish_exit_slot(&mut self,i:usize)->bool {
+        self.prepare_admissions();
+        let h=self.people[i].place;
+        let until=self.admissions.door_next.get(&h).copied().unwrap_or(0);
+        if until>self.tick{
+            let id=self.ph(i);
+            let Some(mut j)=self.indoor_journeys.get(&id).copied()else{return true;};
+            let from=j.progress(self.tick);
+            let end=self.reserve_exit(i,until);
+            j.start=self.tick;j.end=end;j.from=from;
+            self.indoor_journeys.insert(id,j);
+            self.schedule(i,end);
+            return false;
+        }
+        self.admissions.door_next.insert(h,self.tick.saturating_add(EXIT_GAP));
+        true
     }
     fn prepare_crowd(&mut self) {
         if self.admissions.incoming_tick==Some(self.tick) {return;}
@@ -302,19 +354,79 @@ impl World {
         self.admissions.incoming.clear();self.admissions.nearby.clear();
         for &id in &self.movers {
             let p=&self.people[id as usize];
-            if p.alive&&p.state==State::Moving&&p.act==Act::Shelter&&p.goal!=0{
+            if p.alive&&matches!(p.state,State::Moving|State::Transit)&&p.goal!=0&&p.goal!=p.place{
                 *self.admissions.incoming.entry(p.goal).or_default()+=1;
             }
         }
     }
+    /// Maintain the cached inbound count when a route is accepted, canceled or
+    /// reaches a door. The index is rebuilt from actual people on each new tick.
+    fn change_admission(&mut self,old:Handle,new:Handle){
+        if old==new||self.admissions.incoming_tick!=Some(self.tick){return;}
+        if old!=0 {if let Some(n)=self.admissions.incoming.get_mut(&old){*n=n.saturating_sub(1);}}
+        if new!=0 {*self.admissions.incoming.entry(new).or_default()+=1;}
+    }
+    fn inbound_goal(&self,i:usize)->Handle{
+        let p=&self.people[i];
+        if p.alive&&matches!(p.state,State::Moving|State::Transit)&&p.goal!=p.place{p.goal}else{0}
+    }
+    fn clear_destination(&mut self,i:usize){
+        let old=self.inbound_goal(i);
+        let p=&mut self.people[i];p.goal=0;p.path.clear();p.leg=0;
+        self.change_admission(old,0);
+    }
+    /// A visit is an invitation from a real resident who is still inside.
+    fn resident_invitation(&self,i:usize,to:Handle)->bool{
+        self.hosts.get(&self.ph(i)).and_then(|&h|self.p(h)).is_some_and(|p|
+            p.state==State::Inside&&p.place==to&&p.home==to)
+    }
+    fn valid_visit(&self,i:usize,to:Handle)->bool{
+        self.resident_invitation(i,to)&&self.hosts.get(&self.ph(i)).and_then(|&h|self.p(h)).is_some_and(|p|p.act!=Act::Sleep)
+    }
+    fn private_residence(&self,b:&Building)->bool{
+        let d=self.def(b);d.housing>0||d.role==Role::Home
+    }
+    /// Community destinations are the few venues which normally admit the
+    /// public. Public ownership alone does not make a restricted workplace
+    /// available to visitors, and a closed business stays closed.
+    fn community_access(&self,b:&Building)->bool{
+        !self.private_residence(b)&&b.floors>0&&
+            matches!(self.def(b).role,Role::CityHall|Role::School|Role::Shop|Role::Meal)&&
+            self.def(b).style!=crate::traffic::DEALER&&self.open_now(b)
+    }
+    fn allowed_destination(&self,i:usize,to:Handle,act:Act)->bool{
+        let Some(b)=self.b(to)else{return false;};
+        let p=&self.people[i];
+        let invited_guest_inside=p.state==State::Inside&&p.place==to&&self.resident_invitation(i,to);
+        if act==Act::Visit&&!self.valid_visit(i,to)&&!invited_guest_inside{return false;}
+        if self.private_residence(b){
+            // An assigned resident, invited guest, construction worker on an
+            // unfinished site, or assigned worker in mixed-use property.
+            return p.home==to||(act==Act::Visit&&self.valid_visit(i,to))||
+                invited_guest_inside||
+                (act==Act::Build&&b.progress<1.0)||
+                (matches!(act,Act::Work|Act::Repair)&&p.job==to);
+        }
+        if act==Act::Shelter{
+            return (p.state==State::Inside&&p.place==to)||self.community_access(b);
+        }
+        true
+    }
+    fn shelter_available(&self,i:usize,to:Handle)->bool{
+        self.b(to).is_some_and(|b|b.progress>=1.0&&b.floors>0&&b.fire<=0.0&&b.integrity()>=0.6&&
+            self.allowed_destination(i,to,Act::Shelter)&&
+            (self.people[i].home==to||(b.occupants as u32)<crowd_capacity(b)))
+    }
     fn door_clear(&mut self,h:Handle)->bool {
         self.prepare_admissions();
-        self.admissions.door_next.get(&h).copied().unwrap_or(0)<=self.tick
+        self.admissions.door_next.get(&h).copied().unwrap_or(0)<=self.tick &&
+            !self.admissions.exit_slots.get(&h).is_some_and(|slots|
+                slots.range((self.tick,0)..).next().is_some_and(|&(end,_)|end<self.tick.saturating_add(ENTRY_GAP)))
     }
     fn start_entry(&mut self,i:usize,h:Handle) {
         self.prepare_admissions();
         self.admissions.door_next.insert(h,self.tick.saturating_add(ENTRY_GAP));
-        if self.admissions.incoming_tick==Some(self.tick)&&self.people[i].act==Act::Shelter {if let Some(n)=self.admissions.incoming.get_mut(&h){*n=n.saturating_sub(1);}}
+        self.change_admission(h,0);
         let floor=self.indoor_floor(i,h);
         let duration=self.indoor_time(h,floor);
         let end=self.tick.saturating_add(duration);
@@ -329,7 +441,7 @@ impl World {
         let floor=old.map_or_else(||self.indoor_floor(i,h),|j|j.floor);
         let from=old.map_or(1.0,|j|j.progress(self.tick));
         let duration=((self.indoor_time(h,floor) as f32 * from / if evac {1.5} else {1.0}).ceil() as u32).max(4);
-        let end=self.tick.saturating_add(duration).max(after);
+        let end=self.reserve_exit(i,self.tick.saturating_add(duration).max(after));
         self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start:self.tick,end,from,floor});
         self.people[i].goal=to; self.people[i].leg=act as u16;
         self.schedule(i,end); end
@@ -344,7 +456,7 @@ impl World {
         let mut next=self.tick; let mut count=0;
         for k in people {
             if self.indoor_journeys.get(&self.ph(k)).is_some_and(|j|j.phase==3) {continue;}
-            next=self.start_exit(k,0,Act::Shelter,true,next.saturating_add(4)); count+=1;
+            next=self.start_exit(k,0,Act::Shelter,true,next.saturating_add(EXIT_GAP)); count+=1;
         }
         count
     }
@@ -367,7 +479,6 @@ impl World {
     // ---- update --------------------------------------------------------------------------
 
     pub fn update_people(&mut self) {
-        self.index_pedestrians();
         self.indoor_journeys.retain(|_,j|j.phase!=1 || j.end>self.tick);
         self.prune_talks();
         self.meet();
@@ -379,8 +490,12 @@ impl World {
             if !c.alive || c.state != State::Inside {
                 continue;
             }
+            if c.wake==self.tick && self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|matches!(j.phase,2|3)) && !self.finish_exit_slot(i as usize) {continue;}
+            let c=&self.people[i as usize];
             if c.wake == self.tick && self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|j.phase==3) {
                 self.exit_to_street(i as usize,true);
+            } else if c.wake==self.tick&&c.goal==0&&self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|j.phase==2) {
+                self.exit_to_street(i as usize,false);
             } else if c.wake == self.tick && c.goal != 0 {
                 self.depart(i as usize);
             } else if c.wake == self.tick {
@@ -395,6 +510,9 @@ impl World {
                 }
             }
         }
+        // Index after due arrivals/exits: freshly departed residents are
+        // physical neighbours in this same tick, not invisible for one step.
+        self.index_pedestrians();
         // Order of `movers` does not matter for correctness and stays deterministic.
         let mut k = 0;
         while k < self.movers.len() {
@@ -545,6 +663,15 @@ impl World {
             if self.people[i].ride==Ride::Foot && !last && (tx-x).hypot(tz-z)<8.0 && (!self.traffic.vehicles.is_empty()||!self.service_cells.is_empty()) { (tx,tz)=self.clear_walk_target(i,(tx,tz),!on_road); }
             let (dx, dz) = (tx - x, tz - z);
             let dist = (dx * dx + dz * dz).sqrt();
+            // Intermediate sidewalk nodes are points of passage, not a
+            // millimetre-wide appointment spot. Allow the shoulders of two
+            // walkers to clear a node from parallel lanes instead of forcing
+            // them to occupy the exact same point. A zebra must still be
+            // cleared onto the pavement before changing legs.
+            if self.people[i].ride==Ride::Foot&&on_road&&leg+1<self.people[i].path.len()&&dist<0.7
+                && (!self.pedestrian_roadway((x,z))||self.pedestrian_roadway((tx,tz))) {
+                self.people[i].leg+=1;self.people[i].waited=0;continue;
+            }
             if last && self.b(goal).is_some_and(|b|b.floors>0) && dist<1.15 && !self.door_clear(goal) {return;}
             if dist > 1e-3 {
                 let take = left.min(dist);
@@ -576,13 +703,26 @@ impl World {
                 }
                 if self.people[i].ride == Ride::Foot {
                     let desired = (nx, nz);
-                    let Some(next) = self.pedestrian_step(i, desired, !on_road).and_then(|next| if last || self.people[i].act==Act::Shelter {self.crowd_step(i,next,!on_road)} else {Some(next)}) else {
+                    let Some(next) = self.pedestrian_step(i,desired,!on_road) else {
                         let c = &mut self.people[i]; c.waited = c.waited.saturating_add(1);
                         if c.waited >= 180 && !self.pedestrian_roadway((x,z)) { self.people[i].waited = 0; self.repath(i); }
                         return;
                     };
-                    // A red signal is an ordinary wait, not a failed route.
-                    if next==(x,z)&&!self.pedestrian_signal_open((x,z),desired){return;}
+                    // Normal signal waits must not age a walker or cancel
+                    // their route. Prolonged *crowd* waits away from traffic
+                    // can reconsider the path without changing position or
+                    // orientation; never restart the route in a crossing.
+                    if next==(x,z){
+                        if self.pedestrian_signal_open((x,z),desired)&&!self.pedestrian_roadway((x,z)){
+                            let waited=self.people[i].waited.saturating_add(1);
+                            self.people[i].waited=waited;
+                            if waited>=220{
+                                self.people[i].waited=90;
+                                self.repath(i);
+                            }
+                        }
+                        return;
+                    }
                     (nx,nz) = next;
                     let moved = (nx-x).hypot(nz-z);
                     if (nx-desired.0).hypot(nz-desired.1) > 0.001 {
@@ -626,10 +766,35 @@ impl World {
         let lot = self.map.building[at].checked_sub(1).and_then(|b| self.buildings.get(b as usize));
         let from = lot.map_or(at, |b| b.access as usize);
         let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to, 1, 2));
+        let path=if self.people[i].ride==Ride::Foot{path.map(|p|self.walking_path(p))}else{path};
         let c = &mut self.people[i];
         if let Some(path) = path { (c.path, c.leg) = (path, 0); } else { c.path.clear(); c.leg = 0; c.goal = 0; }
     }
 
+    /// Roads compress long straight segments for cars. A pedestrian has
+    /// intermediate sidewalk anchors, particularly before and after every
+    /// zebra: this permits broad, varied lanes on an ordinary pavement but
+    /// aligns the last few metres of a crossing with its safe stripe.
+    fn walking_path(&self,path:Vec<u32>)->Vec<u32>{
+        if path.len()<2{return path;}
+        let mut out=Vec::with_capacity(path.len()+8);out.push(path[0]);
+        for pair in path.windows(2){
+            let (a,b)=(pair[0] as usize,pair[1] as usize);
+            let ((ax,az),(bx,bz))=(self.map.xz(a),self.map.xz(b));
+            let len=(ax-bx).abs()+(az-bz).abs();
+            if len>1&&(ax==bx||az==bz)&&self.map.road[a]&&self.map.road[b]{
+                let (dx,dz)=((bx-ax).signum(),(bz-az).signum());
+                for k in 1..len{
+                    let Some(cell)=self.map.idx(ax+dx*k,az+dz*k)else{break};
+                    if !self.map.road[cell]{break;}
+                    let crossing=(-1..=1).any(|d|self.map.idx(ax+dx*(k+d),az+dz*(k+d)).is_some_and(|j|crate::signals::signalized(&self.map,j)));
+                    if crossing||k%4==0 {out.push(cell as u32);}
+                }
+            }
+            out.push(pair[1]);
+        }
+        out
+    }
     /// Point of the pavement or lawn this person aims for; everybody keeps a line of their own.
     fn footstep(&self, i: usize, leg: usize) -> (f32, f32) {
         let c = &self.people[i];
@@ -637,10 +802,18 @@ impl World {
         let h = hash(c.seed ^ (cell as u32).wrapping_mul(2_654_435_761));
         let (a, b) = ((h & 255) as f32 / 255.0, (h >> 8 & 255) as f32 / 255.0);
         if self.map.road[cell] {
-            // Stay on an individual, stable sidewalk line. Varying it at
-            // every corner formerly led walkers into rounded kerbs, traffic
-            // or the nose of a stopped vehicle. 4.65–4.97 m lies inside the zebra.
-            let lane=4.65+(hash(c.seed)&255) as f32/255.0*0.32;
+            // A person's preferred lane is stable, but on ordinary roads
+            // spans most of the pavement. At zebra approaches (and legacy
+            // unexpanded long legs) keep the tested 4.65–4.97 m safe lane.
+            let here=self.map.xz(cell);
+            let adjacent=|k:usize|{
+                let there=self.map.xz(k);
+                let gap=(here.0-there.0).abs()+(here.1-there.1).abs();
+                gap>4||(gap==1&&crate::signals::signalized(&self.map,k))
+            };
+            let narrow=crate::signals::signalized(&self.map,cell)||leg.checked_sub(1).is_some_and(|j|adjacent(c.path[j] as usize))||c.path.get(leg+1).is_some_and(|&j|adjacent(j as usize));
+            let fraction=(hash(c.seed)&255) as f32/255.0;
+            let lane=if narrow{4.65+fraction*0.32}else{4.17+fraction*1.45};
             if leg>0&&leg+1<c.path.len(){
                 let here=self.map.xz(cell);
                 let incoming=sign_dir(self.map.xz(c.path[leg-1] as usize),here);
@@ -659,13 +832,14 @@ impl World {
     fn can_talk(&self, h: Handle) -> bool {
         self.p(h).is_some_and(|p| matches!(p.state, State::Moving | State::Possessed)
             && p.ride == Ride::Foot && p.act != Act::Shelter && p.health > 0.0
+            && !self.boarding_vehicle(h)
             && (p.state==State::Possessed||self.pedestrian_chat_safe((p.x,p.z))))
     }
 
     pub(crate) fn valid_talk(&self, a: Handle, b: Handle, until: u32) -> bool {
         if a == b || until <= self.tick || !self.can_talk(a) || !self.can_talk(b) { return false; }
         let (p,q) = (self.p(a).unwrap(),self.p(b).unwrap());
-        (p.x-q.x).hypot(p.z-q.z) <= 7.0 && self.talks.get(&b).is_some_and(|v| v.0 == a && v.2 == until)
+        (0.55..=7.0).contains(&(p.x-q.x).hypot(p.z-q.z)) && self.talks.get(&b).is_some_and(|v| v.0 == a && v.2 == until)
     }
 
     /// Remove dead, injured, separated, expired or asymmetric conversations, also after loading an old save.
@@ -696,7 +870,7 @@ impl World {
         if b == 0 { if self.p(a).is_some() { self.part(slot(a)); return true; } return false; }
         if a == b || ticks == 0 || !self.can_talk(a) || !self.can_talk(b) { return false; }
         let (p,q) = (self.p(a).unwrap(),self.p(b).unwrap());
-        if (p.x-q.x).hypot(p.z-q.z) > 7.0 { return false; }
+        if !(0.58..=7.0).contains(&(p.x-q.x).hypot(p.z-q.z)){return false;}
         self.part(slot(a)); self.part(slot(b));
         let until = self.tick.saturating_add(ticks.min(2000));
         self.talks.insert(a, (b, self.tick, until)); self.talks.insert(b, (a, self.tick, until));
@@ -711,7 +885,7 @@ impl World {
         for m in 0..self.movers.len() {
             let i = self.movers[m] as usize;
             let c = &self.people[i];
-            if !c.alive || c.state != State::Moving || c.ride != Ride::Foot || c.act == Act::Shelter || c.goal == 0 || c.health < 0.4 || c.hunger > 1.2 || c.energy < 0.2 || self.active_car(self.ph(i)).is_some() || self.talks.contains_key(&self.ph(i)) {
+            if !c.alive || c.state != State::Moving || c.ride != Ride::Foot || c.act == Act::Shelter || c.goal == 0 || c.health < 0.4 || c.hunger > 1.2 || c.energy < 0.2 || self.boarding_vehicle(self.ph(i)) || self.talks.contains_key(&self.ph(i)) {
                 continue;
             }
             let Some(cell) = self.map.at(c.x, c.z) else { continue };
@@ -725,6 +899,10 @@ impl World {
             if !(0.7..3.2).contains(&gap) || self.age(c) < 4.0 || self.age(p) < 4.0 || self.talks.contains_key(&self.ph(j)) {
                 continue;
             }
+            let heading=(p.x-c.x).atan2(p.z-c.z);
+            // A just-ended dialogue leaves the pair precisely facing each
+            // other. Give them a chance to walk before they can talk again.
+            if (heading-c.heading).cos()>0.9995&&(heading+std::f32::consts::PI-p.heading).cos()>0.9995{continue;}
             let close = c.family != 0 && c.family == p.family || c.home != 0 && c.home == p.home || c.job != 0 && c.job == p.job;
             let odds = if c.place == c.goal { 0.35 } else if close { 0.2 } else { 0.05 };
             if self.rng.chance(odds) {
@@ -784,63 +962,60 @@ impl World {
         }
     }
 
-    /// Runs for cover: a sound building close by, never one that lies towards the danger.
+    /// Select an available destination using normal civilian access rights.
     pub fn take_cover(&mut self, i: usize, threat: Option<(f32, f32)>) {
-        let c = &self.people[i];
-        let (me, home) = ((c.x, c.z), c.home);
-        let (cx, cz) = ((me.0 / CELL) as i32, (me.1 / CELL) as i32);
-        let far = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
-        let old_goal=c.goal;
-        let was_shelter=c.act==Act::Shelter;
+        let c=&self.people[i];
+        let (me,home,old_goal,seed,was_shelter)=((c.x,c.z),c.home,c.goal,c.seed,c.act==Act::Shelter);
+        // Keep an accepted ordinary destination rather than reassigning the
+        // same queue every update. Revalidate whenever a new destination is needed.
+        if threat.is_none()&&was_shelter&&old_goal!=0&&self.shelter_available(i,old_goal){return;}
+        let (cx,cz)=((me.0/CELL) as i32,(me.1/CELL) as i32);
+        let far=|a:(f32,f32),b:(f32,f32)|(a.0-b.0).hypot(a.1-b.1);
         self.prepare_crowd();
         let cell=self.map.idx(cx,cz);
-        let candidates=if let Some(cached)=cell.and_then(|cell|self.admissions.nearby.get(&cell)) {cached.clone()}else{
+        let mut candidates=if let Some(cached)=cell.and_then(|cell|self.admissions.nearby.get(&cell)){cached.clone()}else{
             let mut unique=BTreeSet::new();
-            for dz in -13..=13 {for dx in -13..=13 {
+            for dz in -13..=13{for dx in -13..=13{
                 if let Some(k)=self.map.idx(cx+dx,cz+dz).and_then(|k|self.map.building[k].checked_sub(1)){unique.insert(k as usize);}
             }}
             let list:Vec<_>=unique.into_iter().collect();
             if let Some(cell)=cell{self.admissions.nearby.insert(cell,list.clone());}
             list
         };
-        let mut best: Option<(f32, usize)> = None;
-        for k in candidates {
-                let b = &self.buildings[k];
-                if !b.alive || b.progress < 1.0 || b.floors == 0 || b.fire > 0.0 || b.integrity() < 0.6 {
-                    continue;
-                }
-                let h=self.bh(k);
-                let incoming=self.admissions.incoming.get(&h).copied().unwrap_or(0).saturating_sub(u32::from(was_shelter&&old_goal==h));
-                let load=b.occupants as u32+incoming;
-                let cap=crowd_capacity(b);
-                if load>=cap {continue;}
-                // People reserve space before arriving. An increasingly busy entrance
-                // naturally loses to another nearby building with room to spare.
-                let fill=load as f32/cap as f32;
-                let mut cost = far(me, b.door) - if h == home { 14.0 } else { 0.0 };
-                cost+=65.0*fill*fill + incoming as f32*2.2 + (hash(self.people[i].seed^h)%29) as f32*0.3;
-                if let Some(at) = threat {
-                    let gap = far(at, b.door);
-                    if gap < 30.0 {
-                        continue;
-                    }
-                    cost += (far(at, me) - gap).max(0.0) * 3.0;
-                }
-                if best.is_none_or(|b| cost < b.0) {
-                    best = Some((cost, k));
-                }
-        }
-        let to = match best {
-            Some((_, k)) => self.bh(k),
-            None => return,
-        };
-        let c = &self.people[i];
-        if c.act != Act::Shelter || c.goal != to {
-            self.go(i, to, Act::Shelter);
-            if self.people[i].goal==to && self.people[i].state==State::Moving {
-                if was_shelter&&old_goal!=0 {if let Some(n)=self.admissions.incoming.get_mut(&old_goal){*n=n.saturating_sub(1);}}
-                *self.admissions.incoming.entry(to).or_default()+=1;
+        if self.b(home).is_some()&&!candidates.contains(&slot(home)){candidates.push(slot(home));}
+        let old_inbound=self.inbound_goal(i);
+        let mut ranked=Vec::new();
+        for k in candidates{
+            let h=self.bh(k);
+            if !self.shelter_available(i,h){continue;}
+            let b=&self.buildings[k];
+            let incoming=self.admissions.incoming.get(&h).copied().unwrap_or(0).saturating_sub(u32::from(old_inbound==h));
+            let load=b.occupants as u32+incoming;
+            let cap=crowd_capacity(b);
+            if h!=home&&load>=cap{continue;}
+            let fill=load as f32/cap as f32;
+            let mut cost=far(me,b.door)-if h==home{14.0}else{0.0};
+            cost+=65.0*fill*fill+incoming as f32*2.2+(hash(seed^h)%29) as f32*0.3;
+            if let Some(at)=threat{
+                let gap=far(at,b.door);
+                if gap<30.0{continue;}
+                cost+=(far(at,me)-gap).max(0.0)*3.0;
             }
+            ranked.push((cost,h));
+        }
+        ranked.sort_unstable_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        // If a road/footpath to one candidate no longer exists, try another
+        // available venue instead of routing repeatedly into that same door.
+        for (_,to) in ranked.into_iter().take(8){
+            if was_shelter&&old_goal==to&&self.people[i].goal==to{return;}
+            self.go(i,to,Act::Shelter);
+            let p=&self.people[i];
+            if p.goal==to||p.state==State::Inside&&p.place==to{return;}
+        }
+        let p=&self.people[i];
+        if p.state==State::Moving&&p.ride==Ride::Foot {
+            self.clear_destination(i);
+            self.people[i].act=Act::Shelter;
         }
     }
 
@@ -912,14 +1087,17 @@ impl World {
     /// Sends a person to a building along the streets.
     pub fn go(&mut self, i: usize, to: Handle, act: Act) {
         if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {return;}
-        self.part(i);
+        if !self.allowed_destination(i,to,act) { return; }
         let Some(access) = self.b(to).map(|b| b.access as usize) else { return };
+        self.part(i);
+        let old_inbound=self.inbound_goal(i);
         let (inside, place) = (self.people[i].state == State::Inside, self.people[i].place);
         if inside && place == to {
             // If an errand is cancelled mid-descent, reverse the same route,
             // preserving the citizen's fractional position rather than jumping.
             let me=self.ph(i);
             if let Some(j)=self.indoor_journeys.get(&me).copied().filter(|j|j.phase==2){
+                self.release_exit_slot(i);
                 let from=j.progress(self.tick);let end=self.tick+((self.indoor_time(place,j.floor) as f32*(1.0-from)).ceil() as u32).max(4);
                 self.indoor_journeys.insert(me,IndoorJourney{phase:1,start:self.tick,end,from,floor:j.floor});
             }
@@ -976,13 +1154,14 @@ impl World {
             .or_else(|| self.map.detour(start?, access, 1, 2))
             .unwrap_or_default();
         if path.is_empty() && start != Some(access) {
-            self.people[i].goal = 0; self.people[i].path.clear(); self.people[i].leg = 0;
+            self.clear_destination(i);
             if inside {
                 if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==2 && j.end<=self.tick) {self.exit_to_street(i,false);}
                 else {self.schedule(i, self.tick + 120 + (self.people[i].seed % 90));}
             }
             return;
         }
+        let path=self.walking_path(path);
         self.leave(i);
         let cells: i32 = path
             .windows(2)
@@ -1003,6 +1182,7 @@ impl World {
         c.leg = 0;
         c.waited = 0;
         c.ride = Ride::Foot;
+        self.change_admission(old_inbound,to);
         if !matches!(act,Act::Shelter|Act::Walk) {
             self.start_drive(i, place, to, cells);
         }
@@ -1015,7 +1195,7 @@ impl World {
     fn depart(&mut self, i: usize) {
         const ACTS: [Act; 23] = [Act::Home, Act::Sleep, Act::Work, Act::Eat, Act::Shop, Act::Leisure, Act::Study, Act::Heal, Act::Shelter, Act::Repair, Act::Build, Act::Visit,Act::Cook,Act::Wash,Act::Bathe,Act::Clean,Act::Dishes,Act::Read,Act::Relax,Act::Laundry,Act::Plants,Act::Walk,Act::Phone];
         let (to, act) = (self.people[i].goal, ACTS[self.people[i].leg as usize % ACTS.len()]);
-        if self.b(to).is_some() {
+        if self.b(to).is_some()&&self.allowed_destination(i,to,act) {
             self.go(i, to, act);
         } else {
             self.exit_to_street(i,false);
@@ -1026,20 +1206,20 @@ impl World {
     fn arrive(&mut self, i: usize, to: Handle, door: (f32, f32)) {
         let act = self.people[i].act;
         let available = self.b(to).is_some_and(|b| b.progress >= 1.0 && b.fire <= 0.0 && b.integrity() >= 0.55 && (!matches!(act, Act::Shop|Act::Eat|Act::Study) || to == self.people[i].home || self.open_now(b)));
-        let visit = act != Act::Visit || self.hosts.get(&self.ph(i)).and_then(|&h|self.p(h)).is_some_and(|p|p.state == State::Inside && p.place == to && p.act != Act::Sleep);
-        if !(available || act == Act::Build) || !visit {
-            self.hosts.remove(&self.ph(i)); self.people[i].goal = 0; self.people[i].path.clear(); self.people[i].leg = 0;
-            return;
+        if !(available||act==Act::Build)||!self.allowed_destination(i,to,act){
+            self.hosts.remove(&self.ph(i));self.clear_destination(i);return;
         }
-        if self.b(to).is_some_and(|b|b.floors>0) {
-            if !self.door_clear(to){return;}
-            if act==Act::Shelter && self.b(to).is_some_and(|b|b.occupants as u32>=crowd_capacity(b)){
-                self.people[i].goal=0;self.people[i].path.clear();self.people[i].leg=0;return;
+        if self.b(to).is_some_and(|b|b.floors>0){
+            let counted_visitor=matches!(act,Act::Shelter|Act::Visit)&&self.people[i].home!=to;
+            if counted_visitor&&self.b(to).is_some_and(|b|b.occupants as u32>=crowd_capacity(b)){
+                self.hosts.remove(&self.ph(i));self.clear_destination(i);return;
             }
+            if !self.door_clear(to){return;}
         }
         let ticks = self.duration(i, act);
         self.enter(i, to, door, act, ticks);
         if self.b(to).is_some_and(|b|b.floors>0 && b.progress>=1.0) {self.start_entry(i,to);}
+        else{self.change_admission(to,0);}
     }
 
     fn duration(&mut self, i: usize, act: Act) -> u32 {
@@ -1358,10 +1538,16 @@ impl World {
         let (hunger, energy, joy, health, meals, money) = (c.hunger, c.energy, c.joy, c.health, c.meals, c.money);
         let soldier = self.b(job).is_some_and(|b| matches!(self.def(b).role, Role::Barracks | Role::AirDefense | Role::DroneBase));
         if alarm && !soldier {
-            if self.people[i].state == State::Inside {
-                return self.stay(i, Act::Shelter);
+            if self.people[i].state==State::Inside{
+                let place=self.people[i].place;
+                if self.allowed_destination(i,place,Act::Shelter){return self.stay(i,Act::Shelter);}
+                self.take_cover(i,None);
+                if self.people[i].goal==0&&self.b(place).is_some_and(|b|b.floors>0){
+                    self.start_exit(i,0,Act::Shelter,false,0);
+                }
+                return;
             }
-            if self.people[i].act!=Act::Shelter || self.people[i].goal==0 {self.take_cover(i, None);}
+            if self.people[i].act!=Act::Shelter||self.people[i].goal==0||!self.shelter_available(i,self.people[i].goal){self.take_cover(i,None);}
             return;
         }
         if health < 0.5 {

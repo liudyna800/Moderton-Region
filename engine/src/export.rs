@@ -23,6 +23,13 @@ pub struct View {
     pub limit: usize,
 }
 
+/// One conversation line every 3.6 simulation seconds. The lower handle
+/// speaks first; the browser uses the same turn to choose the speech bubble.
+pub const TALK_LINE_TICKS:u32=36;
+pub fn conversation_speaker(a:Handle,b:Handle,start:u32,tick:u32)->bool {
+    let first=(tick.saturating_sub(start)/TALK_LINE_TICKS)%2==0;
+    (a<b)==first
+}
 fn bits(v: f32) -> u32 {
     v.to_bits()
 }
@@ -61,7 +68,14 @@ impl World {
                 _ => 1,
             };
             // People on duty wear the clothes of their trade instead of a flag.
-            let emotion = ((c.joy.clamp(0.0,1.0)*7.0).round() as u32) | ((c.energy.clamp(0.0,1.0)*7.0).round() as u32)<<3;
+            let joy=(c.joy.clamp(0.0,1.0)*7.0).round() as u32;
+            let energy=(c.energy.clamp(0.0,1.0)*7.0).round() as u32;
+            let mut emotion=joy | energy<<3;
+            if anim==13 {
+                // Keep joy; reduce energy to two bits and mark the actual speaker.
+                let speaking=self.talks.get(&h).is_some_and(|&(other,start,_)|conversation_speaker(h,other,start,tick));
+                emotion=joy | (energy>>1)<<3 | (speaking as u32)<<5;
+            }
             let country = match c.state {
                 State::Duty => self.services.poses.get(&(i as u32)).map_or(0, |p| p.1 as u32),
                 State::Moving | State::Possessed | State::Hurt | State::Corpse if c.ride==Ride::Foot => emotion,
@@ -350,13 +364,20 @@ impl World {
                     self.motor_kind(27), self.motor_kind(28), self.motor_kind(29)
                 )
             }
-            // Conversations: both people, when it started and where it is.
+            // Conversations near a camera cell (id = cell+1), or global
+            // when id=0 for older clients. Limit after filtering locally.
             10 => {
-                let list: Vec<String> = self.talks.iter().filter(|(&a, v)| a < v.0).filter_map(|(&a, v)| {
+                let center=(id>0 && (id as usize)<=self.map.n*self.map.n).then(||self.map.center(id as usize-1));
+                let valid=id==0||center.is_some();
+                let list: Vec<String> = self.talks.iter().filter(|(&a, v)| valid&&a < v.0).filter_map(|(&a, v)| {
                     if !self.valid_talk(a,v.0,v.2) { return None; }
                     let (p, q) = (self.p(a)?, self.p(v.0)?);
+                    if let Some((x,z))=center {
+                        let r=2.0*CELL;
+                        if (p.x-x).powi(2)+(p.z-z).powi(2)>r*r||(q.x-x).powi(2)+(q.z-z).powi(2)>r*r {return None;}
+                    }
                     let place = if self.map.at(p.x, p.z).is_some_and(|c| self.map.building[c] != 0) { "park" } else if self.cities.get(p.city.wrapping_sub(1) as usize).is_some_and(|c| c.alarm + 1500 > self.tick && c.alarm > 0) { "danger" } else if !(6.0..22.0).contains(&self.hour()) { "night" } else { "" };
-                    Some(format!("[{a},{},{},{:.1},{:.1},{:.1},{:.1},\"{place}\"]", v.0, v.1, p.x, p.z, q.x, q.z))
+                    Some(format!("[{a},{},{},{:.2},{:.2},{:.2},{:.2},\"{place}\",{}]", v.0, v.1, p.x, p.z, q.x, q.z,v.2))
                 }).take(200).collect();
                 write!(s, "[{}]", list.join(","))
             }

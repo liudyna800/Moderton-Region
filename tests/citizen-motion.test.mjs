@@ -57,3 +57,10 @@ test('indoor phone activity has actual seat/stand pose and preserves the task af
  assert.equal(g.count,1);assert.equal(g.people.get(200).act,22);assert.equal(g.words[5]>>>24&31,22);
  assert.ok([0,7].includes(g.words[5]>>>8&15));assert.ok(Number.isFinite(g.motion[0]));
 });
+
+test('standing pedestrians retain their previous heading through zero-step route updates',()=>{
+  const m=new CitizenMotion(),a=m.update(frame(64,0x100001,.2),1).slice();
+  for(let k=0;k<12;k++){const f=m.update(frame(k*19,0x100001,0),1).slice();assert.ok(Math.abs(angleDelta(f[1],a[1]))<.001);}
+  const moved=m.update(frame(128,0x100001,.2),1).slice();
+  assert.ok(Math.abs(angleDelta(moved[1],a[1]))>.1);
+});

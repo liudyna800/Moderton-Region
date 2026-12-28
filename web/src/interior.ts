@@ -976,7 +976,7 @@ export class Interior {
         12:['kitchen'],13:['bath','kitchen'],14:['bath'],15:['living','kitchen','bedroom','bath','hall'],16:['kitchen','bath'],17:['living','bedroom','office','class'],18:['living','bedroom','hall'],19:['bath','kitchen'],20:['living','hall','corridor'],21:['hall','corridor'],22:['living','bedroom','hall'],23:['hall','corridor']
       };
       let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
-      if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>r.cells.some(c=>this.present(c,y)))}));
+      if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit<=0)&&r.cells.some(c=>this.present(c,y)))}));
       const preferences=act===8?[]:act===2&&this.b.style===12?['class','office','canteen','reception'] as RoomKind[]:wanted[act]??[];
       if(act===8){
         const usable=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind!=='stairs'&&r.kind!=='corridor'&&r.cells.some(c=>c!==this.stairs&&this.present(c,a.floor)))}));

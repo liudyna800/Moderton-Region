@@ -808,6 +808,20 @@ export class Renderer {
     return vao;
   }
 
+  /** Look up only requested nearby conversation actors on the current frame.
+   * A stale describe() result cannot display speech on a dead or departed NPC. */
+  conversationActors(ids:ReadonlySet<number>):Map<number,{at:Vec3;head:number;speaking:boolean}>{
+    const out=new Map<number,{at:Vec3;head:number;speaking:boolean}>();
+    if(!ids.size)return out;
+    const end=HEADER+(this.words[4]+this.words[5])*AGENT_WORDS;
+    for(let j=HEADER;j<end&&out.size<ids.size;j+=AGENT_WORDS){
+      const id=this.words[j+4],info=this.words[j+5];if(!ids.has(id)||(info>>>8&15)!==13)continue;
+      const x=lerp(this.floats[j],this.floats[j+2],this.alpha),z=lerp(this.floats[j+1],this.floats[j+3],this.alpha);
+      out.set(id,{at:[x,this.surface(x,z),z],head:info&0x40000000?1.35:1.95,speaking:!!(info&0x20000000)});
+    }
+    return out;
+  }
+
   vehicleAt(x: number, z: number): number {
     const raw = this.words;
     const positions = new Float32Array(raw.buffer, raw.byteOffset, raw.length);

@@ -1462,6 +1462,7 @@ impl World {
         if d<0.001{return true;}
         let desired=(from.0+dx/d*WALK.min(d),from.1+dz/d*WALK.min(d));
         let Some(next)=self.pedestrian_step(i,desired,true)else{return false};
+        if next==from{return false;}
         let c=&mut self.people[i];c.heading=(next.0-from.0).atan2(next.1-from.1);(c.x,c.z)=next;
         (next.0-to.0).hypot(next.1-to.1)<0.04
     }

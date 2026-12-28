@@ -40,12 +40,12 @@ function measure(points:IndoorPoint[]) {
   return m;
 }
 export function routeLength(points:IndoorPoint[]):number{return measure(points).total;}
-export function sampleRoute(points: IndoorPoint[], fraction: number, reverse=false): { point: IndoorPoint; heading: number; leaf?:Leaf; opening?:number; waiting?:boolean; lateral?:number } {
+export function sampleRoute(points: IndoorPoint[], fraction: number, reverse=false): { point: IndoorPoint; heading: number; leaf?:Leaf; opening?:number; waiting?:boolean; lateral?:number; doorMode?:'before'|'cross'|'after' } {
   if(points.length<2)return {point:points[0]??[0,0,0],heading:0};
   const m=measure(points), d=Math.max(0,Math.min(1,fraction))*m.total;let lo=1,hi=points.length-1;
   while(lo<hi){const mid=(lo+hi)>>1;if(m.ends[mid]<d)lo=mid+1;else hi=mid;}
   const a=points[lo-1],b=points[lo],leg=m.ends[lo]-m.ends[lo-1],t=leg?Math.max(0,Math.min(1,(d-m.ends[lo-1])/leg)):0;
   const mark=doorLegs.get(points)?.get(lo),waiting=!!mark&&mark.mode!=='cross';
   const opening=mark?(mark.mode==='cross'||mark.mode===(reverse?'before':'after')?1:reverse?1-t:t):undefined;
-  return {point:[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t],heading:(mark?.heading??Math.atan2(b[0]-a[0],b[2]-a[2]))+(reverse?Math.PI:0),leaf:mark?.leaf,opening,waiting,lateral:!mark&&leg>1.1&&Math.abs(a[1]-b[1])<.08?Math.min(1,Math.min(t,1-t)*leg/.75):0};
+  return {point:[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t],heading:(mark?.heading??Math.atan2(b[0]-a[0],b[2]-a[2]))+(reverse?Math.PI:0),leaf:mark?.leaf,doorMode:mark?.mode,opening,waiting,lateral:!mark&&leg>1.1&&Math.abs(a[1]-b[1])<.08?Math.min(1,Math.min(t,1-t)*leg/.75):0};
 }

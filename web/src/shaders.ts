@@ -426,12 +426,19 @@ void main(){
   if(down||anim==7||anim==14||anim==15)gait=0.;
   bool walk=gait>.015&&!down;
   float run=anim==2?1.:0.,sp=(run>0.?11.:7.4)*(child?1.2:1.)*(.94+.12*r1(seed,7u));
-  float stand=u_clock*.7+float(seed)*1.7,talk=anim==13?1.:0.;
+  float stand=u_clock*.7+float(seed)*1.7;
+  uint indoorBits=indoors&&u_motionMode==2?uint(a_motion.y+.5):0u;
+  uint indoorRole=indoorBits>>6u&3u;
+  float indoorGaze=indoors&&u_motionMode==2?float(indoorBits>>8u&255u)/255.*2.4-1.2:0.;
+  bool chatting=anim==13||indoorRole!=0u;
+  bool speaker=indoors?indoorRole==1u:anim==13&&(ctry&32u)!=0u;
+  float talk=speaker?1.:0.,listen=chatting&&!speaker?1.:0.;
+  float speechTime=u_poseTime*.9+float(seed)*.13;
   int task=indoors?int(ctry&31u):-1;
   bool hands=indoors&&anim==14,cleaning=indoors&&anim==15,eating=indoors&&anim==7&&task==3,reading=indoors&&anim==7&&task==17;
   bool civil=!army&&!duty;
   bool usingPhone=indoors&&task==22&&(anim==7||anim==0)&&!walk;
-  bool busy=!civil||down||hands||cleaning||eating||reading||talk>0.||run>0.||(indoors&&(task==2||task==6||task==8));
+  bool busy=!civil||down||hands||cleaning||eating||reading||chatting||run>0.||(indoors&&(task==2||task==6||task==8));
   vec3 action=u_class==0?chooseGesture(seed,u_poseTime,false,indoors,child,busy,usingPhone):vec3(0.);
   // Long idle gestures dissolve when the resident begins walking. Looks and
   // nods remain available on the move without stopping the route.
@@ -442,7 +449,7 @@ void main(){
   // retain the existing activity plus a low-joy flag.
   uint mood=indoors&&u_motionMode==2?uint(a_motion.y+.5):ctry;
   float joy=indoors&&u_motionMode!=2?((ctry&32u)!=0u?.23:.76):float(mood&7u)/7.;
-  float energy=indoors&&u_motionMode!=2?(task==1?.2:.74):float(mood>>3u&7u)/7.;
+  float energy=indoors&&u_motionMode!=2?(task==1?.2:.74):!indoors&&chatting?float(mood>>3u&3u)/3.:float(mood>>3u&7u)/7.;
   float gesture=sin(u_clock*(task==13||task==16?7.:4.)+float(seed)*.17);
   float reach=hands?(task==13?-.92-.35*gesture:task==14?-1.3-.15*gesture:-1.0-.25*gesture):cleaning?-.8-.42*gesture:eating?-1.3-.35*gesture:reading?-1.05:0.;
   bool phoneShown=act==2&&amount>.24;
@@ -464,8 +471,8 @@ void main(){
    if(limb>=6&&limb<=9)rx(p,n,.9,0.,(limb%2==0?s:-s)*-amp);
    if(limb>=2&&limb<=5){
     bool right=limb==3||limb==5;
-    float elbow=(hands||cleaning||eating||reading)?reach:anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.95-.5*sin(stand*4.1+float(limb)*2.2):-.22-run*1.25-max(0.,(right?s:-s))*.3;
-    float shoulder=(hands||cleaning||eating||reading)?-.35-.16*gesture*(right?-1.:1.):army||anim==11?-.55:anim==9?-1.15:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.22*sin(stand*3.3+float(limb)*1.9): (right?-s:s)*amp*(.62+run*.35)+.03*sin(stand+float(limb)*2.6)*(1.-gait);
+    float elbow=(hands||cleaning||eating||reading)?reach:anim==3||army||anim==11?-1.1:anim==9?-1.15:anim==10?-.7-.5*sin(u_clock*6.+float(seed)):talk>0.?-.78-.34*sin(speechTime*4.1+float(limb)*2.2):-.22-run*1.25-max(0.,(right?s:-s))*.3;
+    float shoulder=(hands||cleaning||eating||reading)?-.35-.16*gesture*(right?-1.:1.):army||anim==11?-.55:anim==9?-1.15:anim==10?-.75-.45*sin(u_clock*6.+float(seed)):talk>0.?-.25-.19*sin(speechTime*3.3+float(limb)*1.9): (right?-s:s)*amp*(.62+run*.35)+.03*sin(stand+float(limb)*2.6)*(1.-gait);
     float roll=0.;
     if(act==2){elbow=mix(elbow,right?-1.36:-1.27+.13*sin(u_poseTime*7.),amount);shoulder=mix(shoulder,right?-.53:-.48,amount);roll=(right?-.34:.72)*amount;}
     if(act==3&&right){elbow=mix(elbow,-.60-.35*sin(progress*21.),amount);shoulder=mix(shoulder,-2.0,amount);roll=(-.5+.22*sin(progress*21.))*amount;}
@@ -474,7 +481,7 @@ void main(){
     if(act==7){elbow=mix(elbow,-.18,amount);shoulder=mix(shoulder,-2.74,amount);roll=(right?-.28:.28)*amount;}
     if((act==8||act==9)&&right){elbow=mix(elbow,-1.8,amount);shoulder=mix(shoulder,-1.01,amount);roll=.4*amount;}
     if(act==10&&!right){elbow=mix(elbow,-1.35,amount);shoulder=mix(shoulder,-.62,amount);roll=.56*amount;}
-    if(talk>0.)roll+=(right?.18:-.18)*sin(stand*2.);
+    if(talk>0.)roll+=(right?.18:-.18)*sin(speechTime*2.);
     if(limb>=4)rx(p,n,1.14,0.,elbow);
     rx(p,n,1.4,0.,shoulder);
     if(abs(roll)>.001)rz(p,n,right?.222:-.222,1.4,roll);
@@ -502,9 +509,9 @@ void main(){
       if(act==1)tw+=.88*amount*sin(progress*6.283);
       if(act==2)tw=mix(tw,.22,amount);if(act==10)tw=mix(tw,-.3,amount);
       if(act==12)tw+=.48*amount*sin(progress*19.);
-      if(talk>0.)tw+=.12*sin(stand*2.7);
+      if(talk>0.)tw+=.12*sin(speechTime*2.7);if(listen>0.)tw*=.35;tw+=indoorGaze;
       float pitch=(act==2||act==10)?.43*amount:act==4?.26*amount*sin(progress*16.):act==8?-.34*amount:act==9||act==11?.31*amount:0.;
-      rx(p,n,1.51,0.,pitch+.075*talk*sin(stand*5.));
+      rx(p,n,1.51,0.,pitch+.075*talk*sin(speechTime*5.)+listen*.14*pow(max(0.,sin(speechTime*1.7)),4.));
     }
     float a=cos(tw),b=sin(tw);p.xz=vec2(p.x*a+p.z*b,p.z*a-p.x*b);n.xz=vec2(n.x*a+n.z*b,n.z*a-n.x*b);
    }

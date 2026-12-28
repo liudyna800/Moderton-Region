@@ -136,12 +136,22 @@ function topics(a: Speaker | null, b: Speaker | null, place: string): Topic[] {
   if (place === 'danger') return ['danger', 'danger', 'repair'];
   return out;
 }
+/** Mirrors engine/src/export.rs: each actual conversation turn is voiced
+ * by one resident, with the other listening instead of both talking. */
+export const TALK_LINE_TICKS=36;
+export const TALK_LINES=8;
+export function conversationLine(tick:number,start:number,end:number):number {
+  if(tick<start||tick>=end)return -1;
+  const line=Math.floor((tick-start)/TALK_LINE_TICKS);
+  return line<TALK_LINES?line:-1;
+}
 export function dialogue(seed: number, a: Speaker | null, b: Speaker | null, place: string): Line[] {
-  const list = topics(a, b, place), plan: Topic[] = ['greet', pick(list, seed + 1), pick(list, seed + 2), 'bye'];
-  if (plan[1] === plan[2]) plan.splice(2, 1);
-  return plan.flatMap((t, k): Line[] => {
-    const [q, r] = pick(TALK[t], seed + k * 31), who = (k % 2) as 0 | 1;
-    return [{ who, text: say(q, seed + k * 71) }, { who: (1 - who) as 0 | 1, text: say(r, seed + k * 113) }];
+  const list=topics(a,b,place),first=pick(list,seed+1);
+  const rest=list.filter(t=>t!==first),second=pick(rest.length?rest:list,seed+2);
+  const plan:Topic[]=['greet',first,second,'bye'];
+  return plan.flatMap((t,k):Line[]=>{
+    const [q,r]=pick(TALK[t],seed+k*31);
+    return [{who:0,text:say(q,seed+k*71)},{who:1,text:say(r,seed+k*113)}];
   });
 }
 

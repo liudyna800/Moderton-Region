@@ -18,3 +18,4 @@ pub mod roads;
 pub mod traffic;
 pub mod types;
 pub mod world;
+mod rivers;

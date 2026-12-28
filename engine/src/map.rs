@@ -74,6 +74,7 @@ impl Map {
                 m.height[z * (n + 1) + x] = h;
             }
         }
+        m.carve_rivers(seed);
         for i in 0..cells {
             m.kind[i] = m.classify(i, seed);
         }

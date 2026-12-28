@@ -1,6 +1,6 @@
 import { FRAME_MS, type FromWorker, type ToWorker, type ViewRequest } from './protocol';
 import { Simulation } from './sim';
-import { FrameWindow } from './lifecycle';
+import { FrameWindow, SnapshotGate } from './lifecycle';
 import { FrameBuffers, StaticDelta, buildingRecordWords, chunkRecordWords } from './frame-transport';
 import wasmUrl from '../wasm/engine.wasm?url';
 
@@ -12,11 +12,12 @@ let sim: Simulation | null = null;
 let speed = 1;
 let owed = 0;
 const frames = new FrameWindow();
+const gate = new SnapshotGate();
 let next = 0;
 let view: ViewRequest = { x: 0, z: 0, dx: 0, dz: 0, near: 0, far: 1e6, follow: 0, limit: 60000 };
 
 function frame(): void {
-  if (!sim || !frames.available) return;
+  if (!sim || !frames.available || !gate.needed(speed)) return;
   const start = performance.now();
   owed += speed;
   let ticks = 0;
@@ -32,13 +33,16 @@ function frame(): void {
   const length = raw.length;
   const words = pool.copy(raw);
   const flags = pool.copy(sim.flags());
-  const chunks = chunkDelta.apply(sim.chunks(64));
-  const buildings = buildingDelta.apply(sim.buildings(400));
+  const rawChunks=sim.chunks(64), chunkCount=rawChunks[0];
+  const chunks=chunkDelta.apply(rawChunks);
+  const rawBuildings=sim.buildings(400), buildingCount=rawBuildings[0];
+  const buildings=buildingDelta.apply(rawBuildings);
   const fleet=pool.copy(sim.fleetView());
   const transfer: Transferable[] = [fleet.buffer as ArrayBuffer,words.buffer as ArrayBuffer, flags.buffer as ArrayBuffer];
   if (chunks) transfer.push(chunks.buffer as ArrayBuffer);
   if (buildings) transfer.push(buildings.buffer as ArrayBuffer);
   frames.sent();
+  gate.sent(speed,chunkCount>0||buildingCount>0||ticks>0);
   scope.postMessage({ type: 'frame', fleet, words, length, flags, chunks, buildings, cost: performance.now() - start, ticks }, transfer);
 }
 
@@ -65,17 +69,24 @@ self.onmessage = async ({ data: m }: MessageEvent<ToWorker>) => {
       loop();
       return;
     }
-    if (m.type === 'speed') speed = m.value;
-    else if (m.type === 'view') view = m.view;
+    if (m.type === 'speed') { if(speed!==m.value)gate.invalidate();speed=m.value; }
+    else if (m.type === 'view') {
+      const v=m.view;
+      if(v.x!==view.x||v.z!==view.z||v.dx!==view.dx||v.dz!==view.dz||v.near!==view.near||v.far!==view.far||v.follow!==view.follow||v.limit!==view.limit)gate.invalidate();
+      view=v;
+    }
     else if (m.type === 'consumed') frames.consumed();
     else if (m.type === 'recycle') pool.recycle(m.buffers);
     else if (!sim) return;
-    else if (m.type === 'command') scope.postMessage({ type: 'reply', id: m.id, value: sim.command(m.args) });
+    else if (m.type === 'command') {
+      const value=sim.command(m.args);gate.invalidate();
+      scope.postMessage({ type: 'reply', id: m.id, value });
+    }
     else if (m.type === 'describe') scope.postMessage({ type: 'reply', id: m.id, value: sim.describe(m.what, m.key) });
     else if (m.type === 'save') scope.postMessage({ type: 'reply', id: m.id, value: sim.save() });
     else if (m.type === 'load') {
       const ok = sim.load(new Uint8Array(m.data));
-      if (ok) { chunkDelta.clear(); buildingDelta.clear(); pool.clear(); }
+      if (ok) { chunkDelta.clear(); buildingDelta.clear(); pool.clear(); gate.invalidate(); }
       scope.postMessage({ type: 'reply', id: m.id, value: ok ? sim.size : 0 });
     }
   } catch (e) {

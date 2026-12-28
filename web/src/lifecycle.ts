@@ -38,3 +38,15 @@ export class FrameWindow {
   sent(): void { this.pending++; }
   consumed(): void { this.pending = Math.max(0, this.pending - 1); }
 }
+
+/** Static paused worlds need no new copies of the same simulation snapshot.
+ * Drain all bounded static exports and send two quiet frames so interpolation
+ * has an identical pair. Any changed input or edit wakes the transport. */
+export class SnapshotGate {
+  private quiet=0;
+  invalidate():void { this.quiet=0; }
+  needed(speed:number):boolean { return speed!==0||this.quiet<2; }
+  sent(speed:number,moreStatic:boolean):void {
+    this.quiet=speed!==0||moreStatic?0:Math.min(2,this.quiet+1);
+  }
+}

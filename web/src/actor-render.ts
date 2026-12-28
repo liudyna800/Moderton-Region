@@ -34,6 +34,12 @@ export class ActorBatch {
   private planes = new Float64Array(24);
   private snapshot: Uint32Array | undefined;
   private count = 0;
+  private selectedMotion: Float32Array | undefined;
+  private readonly selectedVP = new Float32Array(16);
+  private selectedAlpha = NaN;
+  private selectedBig = NaN;
+  private selectedClasses = 0;
+  private selectedGround: ((x: number, z: number) => number) | undefined;
   total = 0;
   changed = true;
   /** A conservative sphere around every articulated pose. Cull the whole
@@ -42,6 +48,20 @@ export class ActorBatch {
    * full rotated body. People scale with pixel mode's existing enlargement. */
   select(words: Uint32Array, motion: Float32Array, vp: Mat4, alpha: number, big: number,
     ground: (x: number, z: number) => number, classes: number[]): void {
+    const mask = classes.reduce((m,k) => m | (1 << k), 0);
+    // A stationary camera and unchanged simulation snapshot have the same
+    // visible instances. Ground is updated together with actor invalidation
+    // by Renderer.apply; a changed ground function also forces selection.
+    if (this.snapshot === words && this.selectedMotion === motion &&
+        this.selectedAlpha === alpha && this.selectedBig === big &&
+        this.selectedClasses === mask && this.selectedGround === ground &&
+        this.selectedVP.every((v,k) => v === vp[k])) {
+      this.changed = false;
+      return;
+    }
+    this.selectedVP.set(vp);
+    this.selectedAlpha = alpha; this.selectedBig = big;
+    this.selectedClasses = mask; this.selectedGround = ground;
     const total = words[4] + words[5] + words[6];
     if (this.selection.length < total) {
       const cap = Math.max(total, this.selection.length * 2, 256);
@@ -49,7 +69,8 @@ export class ActorBatch {
       this.words = new Uint32Array(cap * AGENT_WORDS); this.motion = new Float32Array(cap * 4);
       this.snapshot = undefined;
     }
-    this.changed = this.snapshot !== words;
+    this.changed = this.snapshot !== words || this.selectedMotion !== motion;
+    this.selectedMotion = motion;
     const f = new Float32Array(words.buffer, words.byteOffset, words.length);
     const p = this.planes;
     for (let k = 0; k < 6; k++) {

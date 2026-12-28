@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Requests, intParam, FrameWindow } from '../web/src/lifecycle.ts';
+import { Requests, intParam, FrameWindow, SnapshotGate } from '../web/src/lifecycle.ts';
 
 test('worker requests resolve independently and stale replies are ignored', async () => {
   const req = new Requests(1000);
@@ -45,4 +45,15 @@ test('frame flow control stops at two outstanding frames, then resumes without a
   frames.sent(); assert.equal(frames.available,false);
   frames.consumed(); frames.consumed(); frames.consumed();
   frames.sent(); frames.sent(); assert.equal(frames.available,false);
+});
+
+test('paused transport drains static backlog and sends two quiet snapshots before idling',()=>{
+ const g=new SnapshotGate();
+ for(let k=0;k<25;k++){assert.ok(g.needed(0));g.sent(0,true);}
+ assert.ok(g.needed(0));g.sent(0,false);assert.ok(g.needed(0));g.sent(0,false);
+ assert.equal(g.needed(0),false);
+ let snapshots=0;for(let k=0;k<100;k++)if(g.needed(0)){snapshots++;g.sent(0,false);}
+ assert.equal(snapshots,0);
+ g.invalidate();assert.ok(g.needed(0));g.sent(0,false);assert.ok(g.needed(0));g.sent(0,false);assert.equal(g.needed(0),false);
+ assert.ok(g.needed(1));g.sent(1,false);assert.ok(g.needed(0));
 });

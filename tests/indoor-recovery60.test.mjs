@@ -55,3 +55,36 @@ test('a fresh roster with no surviving assigned floor never appears at the groun
  assert.equal(p.unplaced,false);assert.equal(p.spot.floor,4);
  assert.ok(Math.abs(p.y-(b.y+12))<.95);
 });
+
+function crowdRoster(n,phase=0){
+ const r=new Uint32Array(n*3*9),floats=new Float32Array(r.buffer);
+ for(let a=0;a<3;a++)for(let j=0;j<n;j++){
+  const k=(a*n+j)*9;r.set([100+a*n+j,8,0,18,phase,0,600,0,[2,4,5][a]],k);floats[k+7]=phase===2?1:0;
+ }
+ return r;
+}
+function crowdedVisible(g){return [...g.people.entries()].filter(([,p])=>!p.unplaced);}
+function crowdGap(g){
+ let min=Infinity;const a=crowdedVisible(g);
+ for(let j=0;j<a.length;j++)for(let k=0;k<j;k++){const p=a[j][1],q=a[k][1];if(Math.abs(p.y-q.y)<1.2)min=Math.min(min,Math.hypot(p.x-q.x,p.z-q.z));}
+ return min;
+}
+for(let side=0;side<4;side++)test('late-stream residents never stack on a common indoor approach '+side,()=>{
+ for(const n of [8,16,30])for(const tick of [60,120,200]){
+  const g=new Occupants(),b=home(side),list=crowdRoster(n,1);g.sync(b,list,tick);
+  assert.equal(g.people.size,3*n);assert.ok(crowdGap(g)>.488,JSON.stringify({n,tick,side,gap:crowdGap(g)}));assert.ok(g.count>0);
+  const previous=new Map(crowdedVisible(g).map(([id,p])=>[id,pt(p)]));
+  for(let t=tick+1;t<=tick+15;t++){g.update(.1,t);assert.ok(crowdGap(g)>.488);for(const [id,p] of crowdedVisible(g)){if(previous.has(id))assert.ok(gap(previous.get(id),pt(p))<1.1,'existing body must not jump');previous.set(id,pt(p));}}
+  assert.equal(g.people.size,3*n);
+ }
+});
+for(let side=0;side<4;side++)test('crowded upstairs residents wait on closed routes, resume after reopening '+side,()=>{
+ const b=home(side),i=Interior.of(b),g=new Occupants(),n=30,rest=crowdRoster(n),leaving=crowdRoster(n,2);
+ g.sync(b,rest,0);g.sync(b,leaving,0);for(let t=1;t<=30;t++)g.update(.1,t);
+ const broken={...b,modules:b.modules.slice(),hurt:true,integrity:.8};broken.modules[i.layer+i.stairs]=128;
+ g.sync(broken,leaving,30);const waiting=new Map(crowdedVisible(g).map(([id,p])=>[id,pt(p)]));assert.equal(waiting.size,3*n);
+ for(let t=31;t<=120;t++){if(t%15===0)g.sync(broken,leaving,t,false);g.update(.1,t);assert.ok(crowdGap(g)>.488);assert.equal(g.count,3*n);for(const [id,p] of crowdedVisible(g)){assert.equal(p.routeBlocked,true);assert.deepEqual(pt(p),waiting.get(id));}}
+ const repaired={...b,modules:b.modules.slice()};g.sync(repaired,leaving,120);let moved=0,previous=new Map(waiting);
+ for(let t=121;t<=320;t++){g.update(.1,t);assert.ok(crowdGap(g)>.488);for(const [id,p] of crowdedVisible(g)){const last=previous.get(id);assert.ok(gap(last,pt(p))<1.1);previous.set(id,pt(p));}}
+ for(const [id,p] of crowdedVisible(g)){assert.equal(p.routeBlocked,false);if(gap(pt(p),waiting.get(id))>1)moved++;}assert.ok(moved>n);assert.equal(g.people.size,3*n);
+});

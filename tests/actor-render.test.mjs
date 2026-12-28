@@ -71,3 +71,25 @@ test('spheres crossing near/view edges survive, including enlarged pixel people'
   p.select(a,m,vp,.5,1,()=>0,[0,1,2]);
   assert.deepEqual(Array.from(p.counts),[2,0,1]);
 });
+
+test('unchanged actor snapshot, camera, interpolation and terrain avoid all ground samples; every changed input invalidates',()=>{
+  const [a,m]=frame([2200,3200,980,0]), batch=new ActorBatch();
+  const vp=mul(ortho(96,72,.1,100),lookTo([0,50,0],[0,-1,0],[0,0,-1]));
+  let groundCalls=0;
+  const ground=()=>{groundCalls++;return 0;};
+  const select=()=>batch.select(a,m,vp,.5,1,ground,[0,1,2]);
+  select();assert.equal(groundCalls,6380);
+  const expected=batch.words.slice(0,batch.total*AGENT_WORDS);
+  groundCalls=0;
+  for(let i=0;i<60;i++)select();
+  assert.equal(groundCalls,0);assert.equal(batch.changed,false);
+  assert.deepEqual(batch.words.slice(0,batch.total*AGENT_WORDS),expected);
+  vp[12]+=.1;select();assert.equal(groundCalls,6380);
+  batch.invalidate();select();assert.equal(groundCalls,12760);
+  batch.select(a,m,vp,.7,1,ground,[0,1,2]);assert.equal(groundCalls,19140);
+  batch.select(a,m,vp,.7,1.6,ground,[0,1,2]);assert.equal(groundCalls,25520);
+  batch.select(a,m,vp,.7,1.6,ground,[2]);assert.equal(groundCalls,26500);
+  const motion=m.slice();motion[0]+=2;
+  batch.select(a,motion,vp,.7,1.6,ground,[2]);assert.equal(groundCalls,27480);
+  console.log({actors:6380,oldUnchangedGroundSamplesPer60Frames:6380*60,newUnchangedGroundSamplesPer60Frames:0});
+});

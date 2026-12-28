@@ -36,6 +36,8 @@ export class IndoorTraffic {
     let ids=this.bins.get(k);if(!ids)this.bins.set(k,ids=this.spare.pop()??new Set());
     ids.add(id);this.keys.set(id,k);
   }
+  /** Register a newly streamed body only after its initial point is valid. */
+  register(id:number,p:IndoorBody):void{this.put(id,p);}
   move(id:number,x:number,y:number,z:number):void{
     const p=this.bodies.get(id);if(!p)return;
     p.x=x;p.y=y;p.z=z;this.put(id,p);

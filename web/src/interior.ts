@@ -1384,9 +1384,16 @@ export class Interior {
   private fits = new Map<number, boolean[]>();
   fit(c: number, y: number): boolean {
     let good = this.fits.get(y);
-    if (!good) this.fits.set(y, (good = this.furnishable(this.outline(y), y)));
+    if (!good) {
+      const f=this.outline(y);
+      good=this.furnishable(f,y);
+      // Each immutable room's suitability is the same for all residents
+      // sharing it. Cache the final result, not just its first predicate.
+      for(const [id,r] of f.rooms.entries())good[id]=!!good[id]&&r.cells.every(k=>this.mess(k,y)<2&&this.slab(k,y+1)===0);
+      this.fits.set(y,good);
+    }
     const r = this.room(c, y);
-    return !!r && good[r.id] && r.cells.every((k) => this.mess(k, y) < 2 && this.slab(k,y+1) === 0);
+    return !!r && !!good[r.id];
   }
   leaves(from: number, to: number): Leaf[] {
     const out: Leaf[] = [];
@@ -1478,26 +1485,44 @@ export class Interior {
   }
 
   private readonly routes=new Map<string,[number,number,number][]>();
+  // Continue one breadth-first search per recent origin instead of
+  // rescanning the same corridors for each new spot or unsuccessful retry.
+  // The search queue and neighbour order are identical to the original BFS.
+  private readonly routeSearches=new Map<number,{back:Int32Array;queue:number[];scanned:number}>();
   /** Waypoints between two spots, through doors and up the stairs; empty when there is no way. */
   route(from: { cell: number; floor: number }, to: { cell: number; floor: number }): [number, number, number][] {
     const start = from.floor * this.layer + from.cell, goal = to.floor * this.layer + to.cell;
     const routeKey=start+":"+goal,known=this.routes.get(routeKey);if(known)return known;
     // A planned but missing room or stair landing is not a walkable node.
-    const walkable=(c:number,y:number)=>this.present(c,y)&&!this.holed(c,y);
+    const walkable=(c:number,y:number)=>c>=0&&c<this.layer&&this.present(c,y)&&!this.holed(c,y);
     if(!walkable(from.cell,from.floor)||!walkable(to.cell,to.floor))return [];
-    const back = new Map<number, number>([[start, -1]]), queue = [start];
-    for (let k = 0; k < queue.length && !back.has(goal); k++) {
-      const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.outline(y);
-      const visit = (n: number): void => { if (walkable(n%this.layer, Math.floor(n/this.layer)) && !back.has(n)) { back.set(n, at); queue.push(n); } };
-      for (let s = 0; s < 4; s++) {
-        const n = this.next(c, s), e = this.edge(f, c, y, s);
-        if ((e === 0 || (e === 2 && this.wallDamage(c,y,s)!=='bow') || this.wallDamage(c,y,s)==='fall') && n !== this.stairs && c !== this.stairs && this.present(n, y)) visit(y * this.layer + n);
-      }
-      if (c === this.landing) for (const d of [-1, 1]) if (y + d >= 0 && y + d <= this.top && this.stairFlight(Math.min(y, y + d))) visit((y + d) * this.layer + c);
+    let search=this.routeSearches.get(start);
+    if(!search){
+      const back=new Int32Array(this.layer*this.b.floors).fill(-2);
+      back[start]=-1;search={back,queue:[start],scanned:0};
+      if(this.routeSearches.size>=16)this.routeSearches.delete(this.routeSearches.keys().next().value!);
+      this.routeSearches.set(start,search);
+    }else{
+      // Keep commonly reused entry/landing searches while bounding memory.
+      this.routeSearches.delete(start);this.routeSearches.set(start,search);
     }
-    if (!back.has(goal)){this.routes.set(routeKey,[]);return [];}
-    const nodes: number[] = [];
-    for (let n = goal; n !== -1; n = back.get(n)!) nodes.unshift(n);
+    const {back,queue}=search;
+    while(search.scanned<queue.length&&back[goal]===-2){
+      const at=queue[search.scanned++],c=at%this.layer,y=Math.floor(at/this.layer),f=this.outline(y);
+      const visit=(n:number):void=>{if(back[n]===-2&&walkable(n%this.layer,Math.floor(n/this.layer))){back[n]=at;queue.push(n);}};
+      for(let s=0;s<4;s++){
+        const n=this.next(c,s),e=this.edge(f,c,y,s);
+        if((e===0||(e===2&&this.wallDamage(c,y,s)!=='bow')||this.wallDamage(c,y,s)==='fall')&&n!==this.stairs&&c!==this.stairs&&this.present(n,y))visit(y*this.layer+n);
+      }
+      if(c===this.landing)for(const d of [-1,1])if(y+d>=0&&y+d<=this.top&&this.stairFlight(Math.min(y,y+d)))visit((y+d)*this.layer+c);
+    }
+    if(back[goal]===-2){
+      if(this.routes.size>4096)this.routes.clear();
+      this.routes.set(routeKey,[]);return [];
+    }
+    const nodes:number[]=[];
+    for(let n=goal;n!==-1;n=back[n])nodes.push(n);
+    nodes.reverse();
     const out: [number, number, number][] = [];
     const base = (n: number): number => this.b.y + Math.floor(n / this.layer) * FLOOR;
     nodes.forEach((n, k) => {

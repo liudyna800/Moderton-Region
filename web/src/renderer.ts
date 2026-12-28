@@ -4,6 +4,7 @@ import { sameBuildingPicture, sameBuildingTopology, sameMeshLayout } from './mes
 import { Fleet, serviceModels } from './fleet';
 import { Interior, type Leaf } from './interior';
 import { Occupants } from './occupants';
+import { OccupantBatch } from './occupant-render';
 import { RoomLights } from './room-lights';
 import { CitizenMotion } from './citizen-motion';
 import { ActorBatch, indexActorVertices } from './actor-render';
@@ -76,8 +77,9 @@ export class Renderer {
   updateOccupants(dt:number,tick:number):void {
     for(const [slot,g] of this.occupantGroups){const r=this.rooms.get(slot);g.update(dt,tick,!!r,r?[r.from,r.from+2]:undefined);}
   }
-  private occupantVbo: WebGLBuffer | null = null;
-  private readonly occupantVaos=new Map<boolean,WebGLVertexArrayObject>();
+  // Existing near/far person model and powered/unpowered lamp combinations.
+  private readonly indoorBatches = Array.from({length:4},()=>new OccupantBatch());
+  private readonly occupantGpu = new Map<number,{vao:WebGLVertexArrayObject;words:WebGLBuffer;motion:WebGLBuffer|null}>();
   /** Rooms of the buildings next to the camera. */
   private readonly rooms = new Map<number, { b: Building; from: number; vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number; spans: Float32Array }>();
   private readonly open = new Int32Array(4).fill(-1);
@@ -105,7 +107,6 @@ export class Renderer {
   private readonly shadowTex: WebGLTexture; private readonly shadowFbo: WebGLFramebuffer;
   private readonly agentVbo: WebGLBuffer; private readonly propVbo: WebGLBuffer;
   private readonly motionVbo:WebGLBuffer;
-  private readonly occupantMotionVbo:WebGLBuffer;
   private readonly citizenMotion=new CitizenMotion();
   private actorMotion: Float32Array = new Float32Array(0);
   private readonly actorPasses: { batch: ActorBatch; words: WebGLBuffer; motion: WebGLBuffer; uploaded: boolean }[];
@@ -162,7 +163,7 @@ export class Renderer {
       this.models[name] = { vao: this.empty, count: m.count, data, vbo, ibo };
     }
     this.agentVbo = gl.createBuffer()!;
-    this.motionVbo=gl.createBuffer()!;this.occupantMotionVbo=gl.createBuffer()!;
+    this.motionVbo=gl.createBuffer()!;
     this.propVbo = gl.createBuffer()!;
     this.actorPasses = Array.from({length: 2}, () => ({ batch: new ActorBatch(), words: gl.createBuffer()!, motion: gl.createBuffer()!, uploaded: false }));
 
@@ -661,34 +662,61 @@ export class Renderer {
     this.hud.draws++; this.hud.triangles += m.count / 3;
   }
 
-  /** People at home in the opened building, or crews at work inside any of them. */
-  private drawOccupants(p: Program, vp: Mat4, hide: number, o: { words: Uint32Array; count: number } = this.occupants, simplified=false): void {
+  /** People at home and crews keep their original instance data, lighting and
+   * existing model selection. Four persistent indoor buffers replace per-
+   * building uploads; the fleet uses its own instance format/VAO. */
+  private drawOccupants(p: Program, vp: Mat4, hide: number, o: OccupantBatch | Fleet, simplified=false, powered=false): void {
     const gl = this.gl;
     if (!o.count) return;
-    const inside = o instanceof Occupants, powered = inside ? (this.flags[o.place] ?? 0) & 1 : 0;
+    const inside = o instanceof OccupantBatch;
     const model=this.models[simplified?'personFar':'person'];
     p.use().m('u_vp', vp).f('u_big', inside ? 1 : this.big).f('u_alpha', 0).f('u_clock', this.clock).f('u_poseTime',this.poseTime).i('u_motionMode',inside?2:0).u('u_hide', hide).f('u_nightV', this.night).i('u_class', simplified?1:0).f('u_lamp', powered ? 0.35 + this.night * 0.3 : 0.05);
-    let vao=this.occupantVaos.get(simplified);
-    if (!vao) {
-      this.occupantVbo ??= gl.createBuffer()!;
-      vao=gl.createVertexArray()!;this.occupantVaos.set(simplified,vao);
+    const key=inside?(simplified?2:0)+(powered?1:0):4;
+    let gpu=this.occupantGpu.get(key);
+    const fresh=!gpu;
+    if (!gpu) {
+      const words=gl.createBuffer()!,motion=inside?gl.createBuffer()!:null,vao=gl.createVertexArray()!;
+      gpu={vao,words,motion};this.occupantGpu.set(key,gpu);
       gl.bindVertexArray(vao);
       this.modelAttribs(model.vbo);
       if (model.ibo) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, model.ibo);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
+      gl.bindBuffer(gl.ARRAY_BUFFER, words);
       for (const a of [3, 4, 5]) { gl.enableVertexAttribArray(a); gl.vertexAttribDivisor(a, 1); }
       gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 0);
       gl.vertexAttribIPointer(4, 2, gl.UNSIGNED_INT, 28, 16);
       gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 28, 24);
+      if(motion){
+        gl.bindBuffer(gl.ARRAY_BUFFER,motion);gl.enableVertexAttribArray(6);
+        gl.vertexAttribDivisor(6,1);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,0);
+      }
     }
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.occupantVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
-    if(inside){gl.bindBuffer(gl.ARRAY_BUFFER,this.occupantMotionVbo);gl.bufferData(gl.ARRAY_BUFFER,o.motion,gl.STREAM_DRAW,0,o.count*4);gl.enableVertexAttribArray(6);gl.vertexAttribDivisor(6,1);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,0);}
-    else gl.disableVertexAttribArray(6);
+    gl.bindVertexArray(gpu.vao);
+    if(fresh||!inside||o.changed){
+      gl.bindBuffer(gl.ARRAY_BUFFER,gpu.words);
+      gl.bufferData(gl.ARRAY_BUFFER, o.words, gl.STREAM_DRAW, 0, o.count * 7);
+      if(inside){
+        gl.bindBuffer(gl.ARRAY_BUFFER,gpu.motion);
+        gl.bufferData(gl.ARRAY_BUFFER,o.motion,gl.STREAM_DRAW,0,o.count*4);
+      }
+    }
     if (model.ibo) gl.drawElementsInstanced(gl.TRIANGLES, model.count, gl.UNSIGNED_SHORT, 0, o.count);
     else gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, o.count);
     this.hud.draws++; this.hud.triangles += (model.count / 3) * o.count;
+  }
+
+  private drawIndoorOccupants(p: Program, cam: Camera, hide: number): void {
+    for(const batch of this.indoorBatches)batch.begin();
+    for(const [slot,g] of this.occupantGroups){
+      const b=this.buildings.get(slot);if(!b||!g.count)continue;
+      const d=Math.hypot(Math.max(b.x*CELL-cam.eye[0],0,cam.eye[0]-(b.x+b.w)*CELL),Math.max(b.z*CELL-cam.eye[2],0,cam.eye[2]-(b.z+b.d)*CELL));
+      const simplified=!this.rooms.has(slot)&&d>(this.quality==='low'?18:35);
+      const powered=!!((this.flags[g.place]??0)&1);
+      this.indoorBatches[(simplified?2:0)+(powered?1:0)].add(g);
+    }
+    for(let k=0;k<this.indoorBatches.length;k++){
+      const batch=this.indoorBatches[k];batch.finish();
+      this.drawOccupants(p,cam.vp,hide,batch,k>=2,!!(k&1));
+    }
   }
 
   private buildingVao(vbo: WebGLBuffer): WebGLVertexArrayObject {
@@ -1230,11 +1258,7 @@ export class Renderer {
     this.drawLeaves(cam);
     common(this.programs.agent);
     this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
-    for(const [slot,g] of this.occupantGroups){
-      const b=this.buildings.get(slot);if(!b)continue;
-      const d=Math.hypot(Math.max(b.x*CELL-cam.eye[0],0,cam.eye[0]-(b.x+b.w)*CELL),Math.max(b.z*CELL-cam.eye[2],0,cam.eye[2]-(b.z+b.d)*CELL));
-      this.drawOccupants(this.programs.agent,cam.vp,hide,g,!this.rooms.has(slot)&&d>(this.quality==='low'?18:35));
-    }
+    this.drawIndoorOccupants(this.programs.agent,cam,hide);
     this.bindWorld(common(this.programs.prop));
     this.looseObjects(this.programs.prop, cam.vp);
     this.drawOccupants(this.programs.agent, cam.vp, hide, this.fleet);

@@ -1336,9 +1336,10 @@ export class Interior {
         0:['living','bedroom','hall','kitchen'],1:['bedroom','bunks','ward'],2:['office','boss','control','machines','shop','kitchen','garage','class','barn','reception','storage'],3:['kitchen','dining','canteen','living'],4:['shop','dining','storage'],5:['dining','living','canteen','meeting','shop'],6:['class','office'],7:['ward','bedroom','surgery'],8:['hall','corridor','reception','storage'],9:['office','machines','garage','storage'],10:['hall','storage'],11:['living','dining','bedroom','hall'],
         12:['kitchen'],13:['bath','kitchen'],14:['bath'],15:['living','kitchen','bedroom','bath','hall'],16:['kitchen','bath'],17:['living','bedroom','office','class'],18:['living','bedroom','hall'],19:['bath','kitchen'],20:['living','hall','corridor'],21:['hall','corridor'],22:['living','bedroom','hall'],23:['hall','corridor']
       };
-      let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&r.cells.some(c=>this.present(c,y)))}));
-      if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit<=0)&&r.cells.some(c=>this.present(c,y)))}));
-      if(act===2||act===6)all=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.cells.every(c=>this.fit(c,a.floor)))}));
+      const fitRoom=(c:number,y:number)=>!this.requiresFit(act)||this.fit(c,y);
+      const usableRoom=(r:Room,y:number)=>r.cells.some(c=>this.present(c,y))&&r.cells.every(c=>fitRoom(c,y));
+      let all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit===own[1])&&usableRoom(r,y))}));
+      if(!all.some(a=>a.rooms.length))all=levels.map(y=>({floor:y,rooms:this.outline(y).rooms.filter(r=>(!own||r.unit<=0)&&usableRoom(r,y))}));
       const preferences=act===8?[]:act===2&&this.b.style===12?['class','office','canteen','reception'] as RoomKind[]:act===2&&this.b.kind===6&&this.b.style===6&&floor===0?['machines','control','storage','office'] as RoomKind[]:wanted[act]??[];
       if(act===8){
         const usable=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind!=='stairs'&&r.kind!=='corridor'&&r.cells.some(c=>c!==this.stairs&&this.present(c,a.floor)))}));
@@ -1360,6 +1361,17 @@ export class Interior {
   circulation(y:number):number[] {
     if(y<0||y>=this.b.floors)return [];
     let cells=this.circulationCache.get(y);if(!cells){cells=this.outline(y).rooms.filter(r=>['corridor','stairs','hall','reception'].includes(r.kind)).flatMap(r=>r.cells);this.circulationCache.set(y,cells);}return cells;
+  }
+  /** Ordinary domestic activity also needs habitable rooms; repair teams
+   * and departing residents still use actual walkable damaged areas. */
+  private habitabilityChanges?:boolean;
+  requiresFit(act:number):boolean {
+    // Keep ordinary healthy-home selection exactly as before; cache the
+    // local defect check once for the immutable building snapshot.
+    if(act===2||act===6)return true;
+    if(!this.homes()||act===9||act===10||act===23)return false;
+    return this.habitabilityChanges??=(this.b.modules.some(v=>v!==0&&v!==1)
+      ||this.b.scars.some(v=>v>1)||this.b.glass.some(v=>(v&3)===2||((v>>2)&3)===2||((v>>4)&3)===2||((v>>6)&3)===2));
   }
   /** Walls all round, no broken window, rubbish cleared away: people can work here. */
   private fits = new Map<number, boolean[]>();
@@ -1452,10 +1464,13 @@ export class Interior {
   route(from: { cell: number; floor: number }, to: { cell: number; floor: number }): [number, number, number][] {
     const start = from.floor * this.layer + from.cell, goal = to.floor * this.layer + to.cell;
     const routeKey=start+":"+goal,known=this.routes.get(routeKey);if(known)return known;
+    // A planned but missing room or stair landing is not a walkable node.
+    const walkable=(c:number,y:number)=>this.present(c,y)&&!this.holed(c,y);
+    if(!walkable(from.cell,from.floor)||!walkable(to.cell,to.floor))return [];
     const back = new Map<number, number>([[start, -1]]), queue = [start];
     for (let k = 0; k < queue.length && !back.has(goal); k++) {
       const at = queue[k], c = at % this.layer, y = Math.floor(at / this.layer), f = this.outline(y);
-      const visit = (n: number): void => { if (!this.holed(n%this.layer, Math.floor(n/this.layer)) && !back.has(n)) { back.set(n, at); queue.push(n); } };
+      const visit = (n: number): void => { if (walkable(n%this.layer, Math.floor(n/this.layer)) && !back.has(n)) { back.set(n, at); queue.push(n); } };
       for (let s = 0; s < 4; s++) {
         const n = this.next(c, s), e = this.edge(f, c, y, s);
         if ((e === 0 || (e === 2 && this.wallDamage(c,y,s)!=='bow') || this.wallDamage(c,y,s)==='fall') && n !== this.stairs && c !== this.stairs && this.present(n, y)) visit(y * this.layer + n);

@@ -599,7 +599,7 @@ impl World {
         }
     }
 
-    /// One settling step: modules without a load path to the ground fall and hit those below.
+    /// One settling step of the fictional grid: disconnected modules fall without mutating the remaining connected modules.
     /// Returns true while the structure keeps moving.
     pub fn settle_structure(&mut self, i: usize) -> bool {
         if !self.buildings[i].alive {
@@ -611,40 +611,41 @@ impl World {
         let y0 = self.buildings[i].y;
         let n = d.hp.len();
         let layer = g.nx * g.nz;
-        let count = |hp: &[u8], y: usize| hp[y * layer..(y + 1) * layer].iter().filter(|&&h| h > 0).count();
-        // Bays that lost their walls and columns carry nothing, worn ones carry less.
-        let strength = |hp: &[u8], y: usize| hp[y * layer..(y + 1) * layer].iter().filter(|&&h| h > 1).map(|&h| h as f32 / 255.0).sum::<f32>();
-        // A storey crushed under the weight of everything above it.
-        let mut crushed = None;
-        let mut above = 0;
-        for y in (0..g.floors).rev() {
-            let here = count(&d.hp, y);
-            if above > 0 && strength(&d.hp, y) < above as f32 / (g.floors - y - 1).max(1) as f32 * 0.3 {
-                crushed = Some(y);
-            }
-            above += here;
-        }
-        // What is left of a gutted building does not stand on its own.
-        if (d.hp.iter().map(|&h| h as u32).sum::<u32>() as f32) < d.whole as f32 * 0.14 {
-            crushed = Some(0);
-        }
-        // Only an unbroken column of sound bays down to the ground carries weight. Hanging floors carry nothing.
-        let mut bearing = vec![false; n];
+        // The game grid is a connectivity abstraction, not a structural
+        // engineering model. A present bay (nonzero condition) belongs to
+        // the standing building when its floor can reach a present bay on
+        // the already-connected floor below. Condition bytes also encode
+        // visual defects; low condition alone is not a disconnected tile.
         let mut held = vec![false; n];
+        let mut pending = Vec::with_capacity(layer);
         for y in 0..g.floors {
-            if crushed == Some(y) {
-                break;
+            let start = y * layer;
+            let end = start + layer;
+            pending.clear();
+            for k in start..end {
+                if d.hp[k] > 0 && (y == 0 || held[k - layer]) {
+                    held[k] = true;
+                    pending.push(k);
+                }
             }
-            for k in y * layer..(y + 1) * layer {
-                let above = (y + 1..g.floors).filter(|yy| d.hp[k + (yy - y) * layer] > 0).count();
-                bearing[k] = d.hp[k] as usize >= (24 + 10 * above).min(90) && (y == 0 || bearing[k - layer]);
-            }
-            // A bay without a column stays only as a bridge between two columns, an overhang breaks off.
-            for k in y * layer..(y + 1) * layer {
-                let (x, z) = (k % g.nx, k / g.nx % g.nz);
-                held[k] = bearing[k]
-                    || x > 0 && x + 1 < g.nx && bearing[k - 1] && bearing[k + 1]
-                    || z > 0 && z + 1 < g.nz && bearing[k - g.nx] && bearing[k + g.nx];
+            // Resolve connected islands on the same floor, respecting
+            // intentional gaps in the original shape. Never connect across
+            // a row boundary or an absent bay.
+            while let Some(k) = pending.pop() {
+                let x = k % g.nx;
+                let z = k / g.nx % g.nz;
+                let neighbors = [
+                    (x > 0).then(|| k - 1),
+                    (x + 1 < g.nx).then(|| k + 1),
+                    (z > 0).then(|| k - g.nx),
+                    (z + 1 < g.nz).then(|| k + g.nx),
+                ];
+                for next in neighbors.into_iter().flatten() {
+                    if !held[next] && d.hp[next] > 0 {
+                        held[next] = true;
+                        pending.push(next);
+                    }
+                }
             }
         }
         let mut lost = 0;
@@ -666,18 +667,9 @@ impl World {
             if let Some(scar) = self.scars.get_mut(&(i as u32)) {
                 scar[k] = 0;
             }
-            for below in (0..y).rev().map(|yy| g.index(x, yy, z)) {
-                if d.hp[below] > 0 {
-                    d.hp[below] = d.hp[below].saturating_sub(120);
-                    if d.hp[below] == 0 {
-                        d.glass[below] = 0;
-                    }
-                    if let Some(scar) = self.scars.get_mut(&(i as u32)) {
-                        scar[below] = if d.hp[below] == 0 { 0 } else { scar[below] | 3 };
-                    }
-                    break;
-                }
-            }
+            // A removed disconnected tile is a local visual event. Do not
+            // mutate unrelated, still-connected condition bytes: repeated
+            // cleanup passes must not manufacture new defects elsewhere.
         }
         let dead = d.hp.iter().all(|&h| h == 0);
         self.buildings[i].damage = Some(d);

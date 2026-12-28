@@ -55,7 +55,7 @@ export class Occupants {
   private eligible(p:Person):boolean{
     const i=this.inside;
     if(!i||p.journey.phase||p.local||p.path.length||[Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone,Act.Work,Act.Study].includes(p.act))return false;
-    const c=i.cellAt(p.x,p.z);if(c<0||c===i.stairs||c===i.landing)return false;
+    const c=i.cellAt(p.x,p.z);if(c<0||c===i.stairs||c===i.landing||i.requiresFit(p.act)&&!i.fit(c,p.spot.floor))return false;
     // Circulation space around a real door is reserved for people walking.
     return !this.doors.some(l=>l.floor===p.spot.floor&&(l.x-p.x)**2+(l.z-p.z)**2<1.15**2);
   }
@@ -151,7 +151,7 @@ export class Occupants {
         const was=p.journey.phase;
         if(changed) {
           const same=inside.spotsOnFloor(p.spot.floor).filter(s=>s.cell===p!.spot.cell&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
-          const unsafe=(act===Act.Work||act===Act.Study)&&!inside.fit(p.spot.cell,p.spot.floor);
+          const unsafe=inside.requiresFit(act)&&!inside.fit(p.spot.cell,p.spot.floor);
           if(unsafe&&!j.phase){
             const next=this.choose(id,act,0,info,j.floor);
             if(next)this.send(p,next,id);
@@ -184,7 +184,7 @@ export class Occupants {
           if(next && next!==p.spot)this.send(p,next,id);
         }
       }
-      if((act===Act.Work||act===Act.Study)&&!inside.fit(p.spot.cell,p.spot.floor)&&!j.phase&&!p.local){
+      if(inside.requiresFit(act)&&!inside.fit(p.spot.cell,p.spot.floor)&&!j.phase&&!p.local){
         const next=this.choose(id,act,0,info,j.floor);
         if(next)this.send(p,next,id);
         else {p.spot={...p.spot,use:'stand',seated:false};p.pose=STAND;}
@@ -244,8 +244,8 @@ export class Occupants {
     const desired=room?.floor??Math.min(i.top,floor);
     const flat=info&4095,flats=i.flats(),ownFlat=flat&&flats.length?flats[(flat-1)%flats.length]:undefined;
     const privateCell=(c:number,y:number)=>{if(!ownFlat)return true;const r=i.room(c,y);return !!r&&(r.unit<=0||y===ownFlat[0]&&r.unit===ownFlat[1]);};
-    const working=act===Act.Work||act===Act.Study;
-    const usable=(c:number,y:number)=>privateCell(c,y)&&(!working||i.fit(c,y));
+    const safe=i.requiresFit(act);
+    const usable=(c:number,y:number)=>privateCell(c,y)&&(!safe||i.fit(c,y));
     const primary=(room?.cells??[]).filter(c=>usable(c,desired));
     const free=(s:Spot)=>this.taken.free(s,id);
     const pick=(list:Spot[],randomHeading=false):Spot|null=>{
@@ -302,7 +302,7 @@ export class Occupants {
     const color=(hex:number)=>((hex&255)<<16)|(hex&0xff00)|(hex>>16);
     m.slot=this.inside.b.slot;
     for(const p of this.people.values()){
-      if(p.journey.phase||p.path.length||p.spot.floor<from||p.spot.floor>to||Math.hypot(p.x-eye[0],p.y-eye[1],p.z-eye[2])>14)continue;
+      if(p.journey.phase||p.path.length||(this.inside.requiresFit(p.act)&&!this.inside.fit(p.spot.cell,p.spot.floor))||p.spot.floor<from||p.spot.floor>to||Math.hypot(p.x-eye[0],p.y-eye[1],p.z-eye[2])>14)continue;
       const a=p.heading,c=Math.cos(a),s=Math.sin(a),wave=Math.sin(clock*4+(p.info>>>12&4095)*.17);
       if(![Act.Clean,Act.Cook,Act.Wash,Act.Dishes,Act.Bathe,Act.Read,Act.Plants,Act.Laundry].includes(p.act))continue;
       m.lamp=[p.x,p.z];m.flags=0;m.move=[c,0,s,p.x,0,1,0,p.y,-s,0,c,p.z];
@@ -687,7 +687,8 @@ export class Occupants {
       const desiredGaze=chat?Math.max(-1.2,Math.min(1.2,angleDelta(p.heading,Math.atan2(partner!.x-p.x,partner!.z-p.z)))):0;
       const gaze=p.gaze??0;p.gaze=gaze+Math.max(-_dt*3,Math.min(_dt*3,desiredGaze-gaze));
       const gazeByte=Math.max(0,Math.min(255,Math.round((p.gaze+1.2)/2.4*255)));
-      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
+      const i=this.inside!,closed=i.requiresFit(p.act)&&!i.fit(p.spot.cell,p.spot.floor);
+      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling||closed?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
       if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
       if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
       const index=this.count++,o=index*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;

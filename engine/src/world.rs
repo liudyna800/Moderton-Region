@@ -621,9 +621,13 @@ impl World {
         w.restore_crews();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();
-        // Houses under repair have settled long ago.
-        let settled = |i: u32| w.services.plans.get(&w.bh(i as usize)).is_some_and(|p| w.tick > p.since + 600);
-        w.unstable = (0..w.buildings.len() as u32).filter(|&i| w.buildings[i as usize].damage.is_some() && !settled(i)).collect();
+        // The settling queue is part of every saved World. A local pane or
+        // room maintenance state does not itself mean the building is moving.
+        // Preserve the actual pending work instead of recreating it from the
+        // mere presence of damage (or dropping it because a plan is old).
+        let buildings = &w.buildings;
+        w.unstable.retain(|&i| buildings.get(i as usize)
+            .is_some_and(|b| b.alive && b.floors > 0 && b.damage.is_some()));
         Ok(w)
     }
 

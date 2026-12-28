@@ -32,6 +32,8 @@ export class ActorBatch {
   readonly starts = new Uint32Array(3);
   private selection = new Uint32Array(0);
   private planes = new Float64Array(24);
+  private groundAlpha = new Float64Array(0);
+  private groundY = new Float64Array(0);
   private snapshot: Uint32Array | undefined;
   private count = 0;
   private selectedMotion: Float32Array | undefined;
@@ -59,6 +61,7 @@ export class ActorBatch {
       this.changed = false;
       return;
     }
+    const groundChanged = this.snapshot !== words || this.selectedGround !== ground;
     this.selectedVP.set(vp);
     this.selectedAlpha = alpha; this.selectedBig = big;
     this.selectedClasses = mask; this.selectedGround = ground;
@@ -67,8 +70,11 @@ export class ActorBatch {
       const cap = Math.max(total, this.selection.length * 2, 256);
       const s = new Uint32Array(cap); s.set(this.selection); this.selection = s;
       this.words = new Uint32Array(cap * AGENT_WORDS); this.motion = new Float32Array(cap * 4);
+      this.groundAlpha = new Float64Array(cap); this.groundAlpha.fill(NaN);
+      this.groundY = new Float64Array(cap);
       this.snapshot = undefined;
     }
+    if (groundChanged) this.groundAlpha.fill(NaN, 0, total);
     this.changed = this.snapshot !== words || this.selectedMotion !== motion;
     this.selectedMotion = motion;
     const f = new Float32Array(words.buffer, words.byteOffset, words.length);
@@ -88,7 +94,15 @@ export class ActorBatch {
         for (let index = first; index < first + count; index++) {
           const at = HEADER + AGENT_WORDS * index;
           const x = f[at] + (f[at + 2] - f[at]) * alpha, z = f[at + 1] + (f[at + 3] - f[at + 1]) * alpha;
-          const y = ground(x, z);
+          // Camera movement changes the clip planes, not the terrain sample.
+          // Stationary actors also retain the identical point at every alpha.
+          const prior = this.groundAlpha[index];
+          const stationary = f[at] === f[at + 2] && f[at + 1] === f[at + 3];
+          let y = this.groundY[index];
+          if (prior !== alpha && !(stationary && !Number.isNaN(prior))) {
+            y = ground(x, z);
+            this.groundAlpha[index] = alpha; this.groundY[index] = y;
+          }
           let keep = true;
           for (let q = 0; q < 24; q += 4) {
             if (p[q] * x + p[q + 1] * y + p[q + 2] * z + p[q + 3] < -radius) { keep = false; break; }

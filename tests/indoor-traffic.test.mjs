@@ -190,3 +190,15 @@ test('a move that starts at the height boundary cannot enter a new overlap',()=>
  assert.equal(t.free(1,[0,0,0],[-.2,.2,0]),false,'starting at the height boundary is not an existing overlap');
  assert.equal(t.free(1,[0,0,0],[-.6,0,0]),true,'walking on a vertically separate surface still works');
 });
+
+test('a lone resident does not walk in place when the journey endpoint is already reached',()=>{
+ const b=building(1,2,2,3),g=new Occupants();
+ g.sync(b,Uint32Array.of(100,8,0,b.slot+1,1,0,150,0,0),150);
+ const p=g.people.get(100);
+ assert.ok(p.route.length>1);
+ const before=[p.x,p.y,p.z];
+ for(let t=151;t<=160;t++)g.update(.1,t);
+ assert.deepEqual([p.x,p.y,p.z],before);
+ assert.equal(p.pose,0,'standing while waiting for next roster update');
+ assert.equal(p.gait,0,'walking blend settles to zero without displacement');
+});

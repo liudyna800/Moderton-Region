@@ -347,7 +347,7 @@ async function world(seed: number, countries: number, size?: number): Promise<vo
   if (size) await engine.command(22);
   await ready();
 }
-async function ready(): Promise<void> {
+async function ready(initialSpeed = 1): Promise<void> {
   endTalk(false); known.clear(); scripts.clear(); invalidateBubbles();
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
   frontier = w.frontier;
@@ -360,7 +360,7 @@ async function ready(): Promise<void> {
   engine.setMode(frontier ? 'pixel' : 'iso');
   engine.camera.zoom=frontier ? 420 : 260;
   if (c) { engine.camera.x = c.x; engine.camera.z = c.z; }
-  map.reset(); group(''); closeCard(); speed(1); mark();
+  map.reset(); group(''); closeCard(); speed(initialSpeed); mark();
   if (frontier && !c) {
     const cell=await engine.command(24);
     if (cell>=0) {
@@ -378,9 +378,17 @@ async function open(): Promise<void> {
     if (!(data instanceof Uint8Array) || data.length < 8) return say('Сохранение повреждено');
     engine.onError('Загружаю мир…');
     endTalk();
-    if (!engine.active) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
-    if (!await engine.load(data)) return say('Сохранение повреждено или сделано в несовместимой версии');
-    await ready();
+    const previousSpeed = engine.active ? engine.speed : 1;
+    // Reconstruct the loaded world without advancing its clock. Keep the
+    // user's chosen simulation speed (including pause) when reloading.
+    speed(0);
+    try {
+      if (!engine.active) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
+      if (!await engine.load(data)) return say('Сохранение повреждено или сделано в несовместимой версии');
+      await ready(previousSpeed);
+    } finally {
+      if (engine.speed !== previousSpeed) speed(previousSpeed);
+    }
     if (data[4] === 15 || data[4] === 16) {
       const world = await engine.describe(Subject.World);
       if (world.towed > 0) say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);

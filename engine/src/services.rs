@@ -1145,7 +1145,7 @@ impl World {
                     }
                 }
             }
-            if c.state == State::Hurt && c.health>0.0 {
+            if c.state == State::Hurt && self.medic_needed(self.ph(i)) {
                 if let Some(r) = self.medical_road(c.city,(c.x,c.z),None,&medical_nets) {
                     calls.push((Medic, c.city, self.ph(i), r, (c.x, c.z)));
                 }
@@ -3540,6 +3540,25 @@ mod civilian_dispatch55_tests {
     fn move_from_gate(w:&mut World,trip:usize){
         let (x,z)=w.b(w.services.fleet[trip].base).unwrap().door;
         w.services.fleet[trip].x=x+30.;w.services.fleet[trip].z=z;
+    }
+
+    #[test]
+    fn recovered_resting_person_does_not_reserve_the_ambulance() {
+        let mut w=fixture(1);
+        let base=hospital(&w,1);
+        let at=w.b(base).unwrap().door;
+        staff(&mut w,base,2);
+        // A resident can still be in the resting state until their wake tick.
+        let i=w.spawn(1,30.,false,337).unwrap();
+        let recovered=patient(&mut w,i,at,0.60);
+        assert!(!w.medic_needed(recovered));
+        assert!(w.people[i].wake>w.tick);
+        w.dispatch();
+        assert!(!w.services.fleet.iter().any(|t|t.duty==Medic),"recovered person must not occupy the hospital gate or crew");
+        let weak=w.spawn(1,32.,true,338).unwrap();
+        let target=patient(&mut w,weak,(at.0+2.,at.1),0.25);
+        w.dispatch();
+        assert!(w.services.fleet.iter().any(|t|t.duty==Medic&&t.target==target));
     }
 
     #[test]

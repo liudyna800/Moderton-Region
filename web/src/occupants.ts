@@ -970,7 +970,9 @@ export class Occupants {
           // simulation clock: no cost or gratuitous slowdown.
           const sample=sampleRoute(route,target,reverse);
           p.fresh=false;p.cursor={route,fraction:target,tick,offset:0};[p.x,p.y,p.z]=sample.point;
-          result={sample,moving:!sample.waiting,done:reverse?target<=0:target>=1};
+          // Core roster and render frames may arrive separately: an endpoint
+          // is stationary even if the last journey record is still present.
+          result={sample,moving:!sample.waiting&&target>0&&target<1,done:reverse?target<=0:target>=1};
         }
         const sample=result.sample;waiting=!!sample.waiting;walking=result.moving;
         // Face the actual displacement during a sidestep or retreat,

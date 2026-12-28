@@ -84,12 +84,34 @@ test('unchanged actor snapshot, camera, interpolation and terrain avoid all grou
   for(let i=0;i<60;i++)select();
   assert.equal(groundCalls,0);assert.equal(batch.changed,false);
   assert.deepEqual(batch.words.slice(0,batch.total*AGENT_WORDS),expected);
-  vp[12]+=.1;select();assert.equal(groundCalls,6380);
-  batch.invalidate();select();assert.equal(groundCalls,12760);
-  batch.select(a,m,vp,.7,1,ground,[0,1,2]);assert.equal(groundCalls,19140);
-  batch.select(a,m,vp,.7,1.6,ground,[0,1,2]);assert.equal(groundCalls,25520);
-  batch.select(a,m,vp,.7,1.6,ground,[2]);assert.equal(groundCalls,26500);
+  vp[12]+=.1;select();assert.equal(groundCalls,0);
+  batch.invalidate();select();assert.equal(groundCalls,6380);
+  batch.select(a,m,vp,.7,1,ground,[0,1,2]);assert.equal(groundCalls,12760);
+  batch.select(a,m,vp,.7,1.6,ground,[0,1,2]);assert.equal(groundCalls,12760);
+  batch.select(a,m,vp,.7,1.6,ground,[2]);assert.equal(groundCalls,12760);
   const motion=m.slice();motion[0]+=2;
-  batch.select(a,motion,vp,.7,1.6,ground,[2]);assert.equal(groundCalls,27480);
+  batch.select(a,motion,vp,.7,1.6,ground,[2]);assert.equal(groundCalls,12760);
   console.log({actors:6380,oldUnchangedGroundSamplesPer60Frames:6380*60,newUnchangedGroundSamplesPer60Frames:0});
+});
+
+test('changing camera and interpolation reuses exact terrain samples for stationary citizens',()=>{
+  const [a,m]=frame([2200,3200,980,0]),f=new Float32Array(a.buffer),batch=new ActorBatch();
+  let calls=0, moving=0;
+  for(let k=0;k<6380;k++){const i=HEADER+k*AGENT_WORDS;if(k%5){f[i+2]=f[i];f[i+3]=f[i+1];}else moving++;}
+  const elevation=(x,z)=>Math.sin(x*.02)*8+Math.cos(z*.031)*3;
+  const ground=(x,z)=>{calls++;return elevation(x,z);};
+  const vp=mul(ortho(96,72,.1,100),lookTo([0,50,0],[0,-1,0],[0,0,-1]));
+  batch.select(a,m,vp,0,1,ground,[0,1,2]);
+  assert.equal(calls,6380);calls=0;
+  for(let k=1;k<=10;k++){
+    vp[12]+=.03; const alpha=k/10, fresh=new ActorBatch();
+    batch.select(a,m,vp,alpha,1,ground,[0,1,2]);fresh.select(a,m,vp,alpha,1,elevation,[0,1,2]);
+    assert.deepEqual(batch.counts,fresh.counts);
+    assert.deepEqual(batch.words.slice(0,batch.total*AGENT_WORDS),fresh.words.slice(0,fresh.total*AGENT_WORDS));
+    assert.deepEqual(batch.motion.slice(0,batch.total*4),fresh.motion.slice(0,fresh.total*4));
+  }
+  assert.equal(calls,moving*10);
+  // Changed terrain or snapshot must not reuse old height cache.
+  calls=0;batch.invalidate();batch.select(a,m,vp,1,1,ground,[0,1,2]);assert.equal(calls,6380);
+  console.log({moving,stationary:6380-moving,oldGroundSamples:63800,newGroundSamples:moving*10});
 });

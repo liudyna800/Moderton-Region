@@ -39,7 +39,7 @@ impl Default for Routine {
     fn default()->Self {Self{day:-1,done:0,prepared:false,dishes:false,washed_at:0,bathed_at:0}}
 }
 const AM_WASH:u16=1; const PM_WASH:u16=2; const BATH:u16=4; const CLEAN:u16=8;
-const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=128; const WALKED:u16=256; const PHONE:u16=512;
+const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=128; const WALKED:u16=256; const PHONE:u16=512; const OUTING:u16=1024;
 
 /// Transient admission index. Reconstructed from the real residents and their
 /// journeys after loading, so no new save fields or hidden populations exist.
@@ -923,6 +923,7 @@ impl World {
         }
         if self.tick >= self.people[i].wake {
             if self.people[i].act==Act::Walk {self.diary(i).done|=WALKED;}
+            else if self.people[i].act==Act::Leisure {self.diary(i).done|=OUTING;}
             let c = &mut self.people[i];
             c.joy = (c.joy + 0.25).min(1.0);
             (c.place, c.goal, c.wake, c.leg) = (0, 0, 0, 0);
@@ -1228,17 +1229,17 @@ impl World {
         let c = &self.people[i];
         let hours = match act {
             Act::Work => {
-                let into = (hour - c.shift as f32).rem_euclid(24.0);
+                let into = (hour - self.work_start(i)).rem_euclid(24.0);
                 if into < 8.0 { 8.0 - into } else { 1.0 }
             }
-            Act::Study => (14.0 - hour).clamp(0.5, 7.0),
+            Act::Study => (14.0 + self.schedule_fraction(i, 0x1863_4ab1, false) * 0.8 - hour).clamp(0.5, 7.0),
             Act::Sleep => ((1.0 - c.energy) / 0.125).clamp(1.0, 10.0),
             Act::Home => self.rng.range(0.5, 1.5),
             Act::Eat => 0.6,
             Act::Shop => 0.4,
             Act::Leisure | Act::Visit => self.rng.range(1.0, 2.5),
             Act::Heal => 4.0,
-            Act::Shelter => 0.5,
+            Act::Shelter => 0.35 + self.schedule_fraction(i, 0x7dea_3141, true) * 0.8,
             Act::Build => 2.0,
             Act::Repair => 1.0,
             Act::Cook => 0.28,
@@ -1333,10 +1334,12 @@ impl World {
                 }
             }
             Act::Leisure => {
+                self.diary(i).done|=OUTING;
                 self.people[i].joy = (self.people[i].joy + 0.25).min(1.0);
                 self.buy(i, place, SERVICE, 1.0, 1.0);
             }
             Act::Visit => {
+                self.diary(i).done|=OUTING;
                 self.people[i].joy = (self.people[i].joy + 0.3).min(1.0);
                 let me = self.ph(i);
                 if let Some(h) = self.hosts.remove(&me).and_then(|h| self.p_mut(h)) {
@@ -1502,9 +1505,28 @@ impl World {
         "money"
     }
 
+    /// Stable individual schedules, derived from the saved resident seed.
+    /// No per-frame randomness, extra save fields or shared city-wide clocks.
+    fn schedule_fraction(&self, i: usize, salt: u32, daily: bool) -> f32 {
+        let day = if daily { (self.day() as u32).wrapping_mul(0x9e37_79b9) } else { 0 };
+        (hash(self.people[i].seed ^ salt ^ day) >> 8) as f32 / 16_777_216.0
+    }
+
+    fn work_start(&self, i: usize) -> f32 {
+        let shift=self.people[i].shift as f32;
+        if self.frontier { return shift; }
+        // Flexible starts around the existing shift, rather than everyone
+        // making the same decision when the clock reaches the integer hour.
+        shift - 0.35 + self.schedule_fraction(i, 0x340b_2c65, false) * 1.3
+    }
+
+    fn school_start(&self, i: usize) -> f32 {
+        if self.frontier { 7.0 } else { 7.0 + self.schedule_fraction(i, 0xb437_1acf, false) * 1.5 }
+    }
+
     pub fn on_shift(&self, i: usize) -> bool {
         let c = &self.people[i];
-        c.job != 0 && (self.hour() - c.shift as f32).rem_euclid(24.0) < 7.0
+        c.job != 0 && (self.hour() - self.work_start(i)).rem_euclid(24.0) < 7.0
     }
 
     fn decide(&mut self, i: usize) {
@@ -1579,19 +1601,23 @@ impl World {
             }
         }
         if !self.frontier && home != 0 && energy < 0.12 { return self.go(i, home, Act::Sleep); }
+        let school_start=self.school_start(i);
+        let school_age=(6.0..18.0).contains(&age);
+        let commute_soon=(job!=0 && (self.work_start(i)-hour).rem_euclid(24.0)<1.25)
+            || (school_age && hour>=6.0 && hour<school_start);
         if self.on_shift(i) {
             return self.go(i, job, Act::Work);
         }
         if !alarm && hunger < 0.75 && energy > 0.35 && health > 0.65 && self.visit_dealer(i) { return; }
         // Small children go wherever their parents go for a walk.
-        if (2.0..13.0).contains(&age) {
+        if (2.0..13.0).contains(&age) && (!school_age || !(school_start..13.0).contains(&hour)) {
             let kin = [self.people[i].mother, self.people[i].father];
             let walk = kin.iter().filter_map(|&h| self.p(h)).find(|p| matches!(p.act,Act::Leisure|Act::Walk) && p.home == home && p.goal != 0).map(|p| p.goal);
             if let Some(to) = walk.filter(|&to| self.b(to).is_some_and(|b| self.def(b).role == Role::Park)) {
                 return self.go(i, to, Act::Walk);
             }
         }
-        if (6.0..18.0).contains(&age) && (7.0..13.0).contains(&hour) {
+        if school_age && (school_start..13.0).contains(&hour) {
             let to = self.pick(i, Role::School);
             if to != 0 {
                 return self.go(i, to, Act::Study);
@@ -1600,7 +1626,11 @@ impl World {
         if home != 0 && (energy < 0.25 || energy < 0.8 && !(6.5..22.0).contains(&hour)) {
             return self.go(i, home, Act::Sleep);
         }
-        if (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
+        // Stock-up trips have individual times. An actually empty cupboard or
+        // hunger is never delayed by the convenience schedule.
+        let shop_time=8.0+self.schedule_fraction(i,0x6b1b_d17e,true)*11.0;
+        let shop_ready=self.frontier||home==0||meals<=2||(!commute_soon&&hour>=shop_time);
+        if shop_ready && (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
             let to = self.pick(i, Role::Shop);
             if to != 0 {
                 return self.go(i, to, Act::Shop);
@@ -1622,15 +1652,23 @@ impl World {
                 else if age>=8.0 && seed%3==0 && r.done&PLANTS==0 {Some(Act::Plants)}
                 else if age>=6.0 && r.done&READ==0 && (seed%3!=0 || joy<0.65) && hour>=14.0 {Some(Act::Read)}
                 else if age>=10.0 && seed%5!=0 && r.done&PHONE==0 && hour>=13.0 {Some(Act::Phone)}
-                else if r.done&RELAX==0 && hour>=17.0 {Some(Act::Relax)}
+                else if r.done&RELAX==0 && (hour>=17.0 || (joy<0.65 && hour>=9.0+self.schedule_fraction(i,0xbde9_0123,true)*7.0)) {Some(Act::Relax)}
                 else {None};
             if let Some(act)=task {return self.go(i,home,act);}
         }
-        if !self.frontier && r.done&WALKED==0 && joy<0.86 && age>=10.0 && energy>0.4 && hunger<0.75 && (10.0..20.0).contains(&hour) {
+        // Leisure is a preference, not a compulsory parade out of every
+        // apartment at 10:00. Some residents choose a home day, others
+        // leave at a personal time in the morning or afternoon. Return home
+        // after an outing instead of chaining identical trips indefinitely.
+        let leisure_time=9.5+self.schedule_fraction(i,0xd1a5_9e27,true)*8.0;
+        let home_day=self.schedule_fraction(i,0x5da2_f41a,true)<0.48;
+        let leisure_ready=self.frontier||home==0||(!commute_soon&&hour>=leisure_time
+            && (!home_day||joy<0.32) && (r.done&(WALKED|OUTING)==0||joy<0.32));
+        if leisure_ready && !self.frontier && r.done&WALKED==0 && joy<0.86 && age>=10.0 && energy>0.4 && hunger<0.75 && (10.0..20.0).contains(&hour) {
             let to=self.pick(i,Role::Park);
             if to!=0 {return self.go(i,to,Act::Walk);}
         }
-        if joy < 0.75 && age >= 5.0 && (9.0..22.0).contains(&hour) {
+        if leisure_ready && joy < 0.75 && age >= 5.0 && (9.0..22.0).contains(&hour) {
             let aim = self.aim(i);
             let social = match aim { "friends" | "play" | "school" | "rest" => 0.5, _ => 0.25 };
             if (10.0..21.0).contains(&hour) && age >= 8.0 && self.rng.chance(social) {

@@ -64,7 +64,17 @@ export class IndoorTraffic {
         }
         const t=l>1e-9?Math.max(first,Math.min(last,-(ox*dx+oz*dz)/l)):first;
         const dist=(ox+dx*t)**2+(oz+dz*t)**2,initial=ox*ox+oz*oz,end=ex*ex+ez*ez;
-        if(dist<r2-1e-6&&!(initial<r2&&end>initial+1e-7&&first===0&&t<.03))return other;
+        // Only a genuine overlap at the beginning may use the escape
+        // exception. At the height boundary a descending/ascending body
+        // otherwise creates a NEW overlap while moving slightly sideways.
+        const existing=initial<r2&&Math.abs(y-p.y)<1.2;
+        const horizontalEscape=end>initial+1e-7&&t<.03;
+        // A stalled pair on stairs may share the same horizontal point.
+        // Permit separating their heights without allowing either body
+        // to move towards the other or reduce planar separation.
+        const verticalEscape=(y-p.y)*dy>=0&&Math.abs(ty-p.y)>Math.abs(y-p.y)+1e-7
+          &&ox*dx+oz*dz>=0;
+        if(dist<r2-1e-6&&!(existing&&(horizontalEscape||verticalEscape)))return other;
       }
     }
     return undefined;

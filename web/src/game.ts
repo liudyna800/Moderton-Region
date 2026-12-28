@@ -1,5 +1,6 @@
 import { hash } from './math';
 import { intParam } from './lifecycle';
+import { store } from './world-store';
 import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK_LINE_TICKS, TALK_LINES, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
@@ -319,16 +320,6 @@ function look(x: number, z: number): void {
 
 // ---- worlds -------------------------------------------------------------------------------------
 
-const store = (type: IDBTransactionMode, act: (s: IDBObjectStore) => IDBRequest): Promise<any> => new Promise((ok, no) => {
-  const r = indexedDB.open('moderton-region', 1);
-  r.onblocked = () => no(new Error('Хранилище занято другой вкладкой'));
-  r.onupgradeneeded = () => r.result.createObjectStore('worlds');
-  r.onerror = () => no(r.error);
-  r.onsuccess = () => {
-    try { const t = r.result.transaction('worlds', type), q = act(t.objectStore('worlds')); t.oncomplete = () => { ok(q.result); r.result.close(); }; t.onabort = t.onerror = () => { no(t.error ?? q.error); r.result.close(); }; }
-    catch (e) { r.result.close(); no(e); }
-  };
-});
 let busy = false;
 async function menuTask(action: () => Promise<void>): Promise<void> {
   if (busy) return;

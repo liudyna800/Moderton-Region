@@ -174,3 +174,19 @@ test('indoor travelling models face actual travel and do not drift with paused s
  }
  assert.ok(moved);
 });
+
+test('stair recovery can separate already overlapping heights without passing through a neighbour',()=>{
+ const t=new IndoorTraffic();
+ t.reset(new Map([[1,{x:0,y:0,z:0}],[2,{x:0,y:.7,z:0}]]));
+ assert.equal(t.free(1,[0,0,0],[0,-.35,0]),true,'resident below can descend away from an existing overlap');
+ assert.equal(t.free(2,[0,.7,0],[0,1.1,0]),true,'resident above can climb away from an existing overlap');
+ assert.equal(t.free(2,[0,.7,0],[0,.3,0]),false,'climbing toward a resident is still blocked');
+ assert.equal(t.free(2,[0,.7,0],[0,-.8,0]),false,'cannot pass through the other resident');
+});
+
+test('a move that starts at the height boundary cannot enter a new overlap',()=>{
+ const t=new IndoorTraffic();
+ t.reset(new Map([[1,{x:0,y:0,z:0}],[2,{x:.1,y:1.2,z:0}]]));
+ assert.equal(t.free(1,[0,0,0],[-.2,.2,0]),false,'starting at the height boundary is not an existing overlap');
+ assert.equal(t.free(1,[0,0,0],[-.6,0,0]),true,'walking on a vertically separate surface still works');
+});

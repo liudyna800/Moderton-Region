@@ -15,6 +15,8 @@ export class Controls {
   enabled = true;
   private twist: number | null = null;
   private moved = 0;
+  // A multi-touch gesture remains navigation until every captured finger is lifted.
+  private multiGesture = false;
   private pinch = 0;
   private yawTarget: number | null = null;
   private lockMove = 0;
@@ -31,7 +33,8 @@ export class Controls {
       c.setPointerCapture(e.pointerId);
       this.lockMove = 0;
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
-      this.moved = this.pointers.size > 1 ? 99 : 0;
+      if (this.pointers.size > 1) this.multiGesture = true;
+      this.moved = this.multiGesture ? 99 : 0;
       this.pinch = 0; this.twist = null;
       if (engine.camera.mode === 'person' && engine.controlling && e.pointerType === 'mouse' && document.pointerLockElement !== c && c.requestPointerLock) {
         try { void Promise.resolve(c.requestPointerLock()).catch(() => {}); } catch { /* drag still works */ }
@@ -41,6 +44,7 @@ export class Controls {
     const up = (e: PointerEvent): void => {
       const p = this.pointers.get(e.pointerId);
       this.pointers.delete(e.pointerId);
+      if (this.pointers.size === 0) this.multiGesture = false;
       this.pinch = 0; this.twist = null;
       if (this.enabled && p && e.type === 'pointerup' && this.moved < 6 && this.lockMove < 6 && p.button === 0) {
         const r = c.getBoundingClientRect();
@@ -71,6 +75,7 @@ export class Controls {
 
   reset(): void {
     this.keys.clear(); this.pointers.clear(); this.stick.x = this.stick.y = this.lift = 0;
+    this.multiGesture = false;
     this.pinch = this.moved = this.lockMove = 0; this.twist = this.yawTarget = null;
   }
 
@@ -121,7 +126,7 @@ export class Controls {
       return;
     }
     if (this.pointers.size > 2) return;
-    if (this.brush && p.button === 0 && c.mode !== 'person') { const r = canvas.getBoundingClientRect(); return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
+    if (!this.multiGesture && this.brush && p.button === 0 && c.mode !== 'person') { const r = canvas.getBoundingClientRect(); return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
     if (c.mode === 'person' || c.mode === 'free') return e.pointerType === 'touch' ? look(dx * 1.6, dy * 1.6) : look(dx, dy);
     if (p.button === 2 && c.mode === 'iso') {
       this.yawTarget = null;

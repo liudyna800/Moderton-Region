@@ -24,7 +24,15 @@ test('when every room is unusable old rosters cannot render seated workers, and 
  const i=Interior.of(b),g=new Occupants();assert.equal(i.activityRoom(123,2,0,0),null);
  const list=roster(b,10,2);
  g.sync(b,list,0);
- for(const p of g.people.values()){assert.equal(p.spot.seated,false);assert.equal(i.cellAt(p.spot.x,p.spot.z),-1);}
+ // The roster still represents residents physically inside the building.
+ // Waiting in an existing walkable room is valid; inventing an exterior
+ // position before the real exit would defeat the recovery rule.
+ for(const p of g.people.values()){
+  assert.equal(p.spot.seated,false);
+  const c=i.cellAt(p.spot.x,p.spot.z);
+  if(c>=0){assert.ok(i.present(c,p.spot.floor));assert.ok(i.clearStanding(p.spot.x,p.spot.z,p.spot.y));assert.equal(p.spot.use,'stand');}
+  else assert.ok(!p.spot.seated);
+ }
  const repaired={...b,scars:new Uint8Array(b.scars.length)},j=Interior.of(repaired);
  assert.ok(j.activityRoom(123,2,0,0));
  const again=new Occupants();again.sync(repaired,list,100);

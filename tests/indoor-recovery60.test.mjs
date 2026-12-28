@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {rolldown} from 'rolldown';
+const root=new URL('../web/src/',import.meta.url);
+const bundler=await rolldown({input:'virtual:indoor60',plugins:[{name:'indoor60',resolveId:id=>id==='virtual:indoor60'?id:null,load:id=>id==='virtual:indoor60'?['interior','occupants'].map(f=>'export * from '+JSON.stringify(new URL(f+'.ts',root).pathname)).join(';'):null}]});
+const {output}=await bundler.generate({format:'esm'});
+const {Interior,Occupants}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
+function home(side=0){const w=2,d=2,floors=6,n=16*floors;return {slot:17,handle:18,kind:34,style:1,x:4,z:6,w,d,floors,side,seed:19,y:2,progress:1,integrity:1,modules:new Uint8Array(n).fill(1),glass:new Uint8Array(n),scars:new Uint8Array(n),hurt:false};}
+function roster(id,act,flat,floor,phase=0,start=0,end=0,from=0){const r=new Uint32Array([id,act,flat,18,phase,start,end,0,floor]);new Float32Array(r.buffer)[7]=from;return r;}
+const pt=p=>[p.x,p.y,p.z];
+const gap=(a,b)=>Math.hypot(...a.map((v,k)=>v-b[k]));
+for(let side=0;side<4;side++)test('upper occupant waits on a surviving floor then walks after the stair returns '+side,()=>{
+ const b=home(side),i=Interior.of(b),flat=i.flats().findIndex(f=>f[0]===4)+1,id=101,g=new Occupants();
+ assert.ok(flat>0);g.sync(b,roster(id,0,flat,4),0);
+ let p=g.people.get(id);assert.equal(p.spot.floor,4);
+ const leaving=roster(id,0,flat,4,2,0,1000,1);
+ g.sync(b,leaving,0);g.update(.1,5);
+ const before=pt(p);assert.ok(p.route.length>0);
+ const broken={...b,modules:b.modules.slice(),hurt:true,integrity:.99};
+ broken.modules[2*i.layer+i.stairs]=128; // manually missing ordinary stair tile
+ g.sync(broken,leaving,5);
+ p=g.people.get(id);assert.equal(p.routeBlocked,true);assert.equal(!!p.unplaced,false);assert.deepEqual(pt(p),before);assert.equal(p.route.length,0,'stale route must be discarded');
+ for(let t=6;t<=60;t++){g.update(.1,t);assert.deepEqual(pt(p),before);assert.equal(g.count,1,'visible occupant stands on valid room floor');}
+ const repaired={...b,modules:b.modules.slice(),scars:b.scars.slice(),glass:b.glass.slice()};
+ g.sync(repaired,leaving,60);
+ assert.equal(p.routeBlocked,false);assert.equal(p.cursor.fraction,1);assert.deepEqual(pt(p),before);
+ let maxStep=0;for(let t=61;t<4000;t++){
+   const q=pt(p);g.update(.1,t);maxStep=Math.max(maxStep,gap(q,pt(p)));
+   if(p.cursor.fraction<.0001&&gap(pt(p),p.route[0])<.08)break;
+ }
+ assert.ok(maxStep<.4,'no floor or room teleport during recovery: '+maxStep);
+ assert.ok(gap(pt(p),p.route[0])<.08,'actual door reached after repair');
+ assert.ok(Math.abs(p.y-b.y)<.08);
+});
+test('a removed current floor suppresses only the impossible visual body until that point exists',()=>{
+ const b=home(),i=Interior.of(b),flat=i.flats().findIndex(f=>f[0]===4)+1,id=111,g=new Occupants(),list=roster(id,0,flat,4);
+ g.sync(b,list,0);const p=g.people.get(id),before=pt(p),c=i.cellAt(p.x,p.z);
+ const broken={...b,modules:b.modules.slice(),hurt:true};broken.modules[4*i.layer+c]=128;
+ g.sync(broken,list,1);g.update(.1,2);assert.equal(g.people.size,1);assert.equal(p.unplaced,true);assert.equal(g.count,0);assert.deepEqual(pt(p),before);
+ g.sync({...b,modules:b.modules.slice()},list,3);assert.equal(p.unplaced,false);assert.deepEqual(pt(p),before);assert.equal(g.count,1);
+});
+test('a current surviving stair position can replan without restarting at the landing',()=>{
+ const b=home(),i=Interior.of(b),way=i.route({cell:i.entry,floor:0},{cell:i.landing,floor:3});
+ const point=way.find(a=>i.cellAt(a[0],a[2])===i.stairs&&a[1]>b.y+3&&a[1]<b.y+6&&i.support(a[0],a[2],a[1])!==null);
+ assert.ok(point);
+ const reroute=i.routeAt(point,{cell:i.entry,floor:0});
+ assert.ok(reroute.length>2);assert.deepEqual(reroute[0],point);
+});
+test('a fresh roster with no surviving assigned floor never appears at the ground door',()=>{
+ const b=home(),i=Interior.of(b),flat=i.flats().findIndex(f=>f[0]===4)+1,id=121,g=new Occupants(),list=roster(id,0,flat,4);
+ const broken={...b,modules:b.modules.slice(),hurt:true};broken.modules.fill(128,4*i.layer,5*i.layer);
+ g.sync(broken,list,0);const p=g.people.get(id);
+ assert.equal(p.unplaced,true);assert.equal(g.count,0);assert.equal(g.people.size,1);
+ g.sync({...b,modules:b.modules.slice()},list,1);
+ assert.equal(p.unplaced,false);assert.equal(p.spot.floor,4);
+ assert.ok(Math.abs(p.y-(b.y+12))<.95);
+});

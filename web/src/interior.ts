@@ -1374,6 +1374,9 @@ export class Interior {
     // local defect check once for the immutable building snapshot.
     if(act===2||act===6)return true;
     if(!this.homes()||act===9||act===10||act===23)return false;
+    return this.navigationDefects();
+  }
+  navigationDefects():boolean {
     return this.habitabilityChanges??=(this.b.modules.some(v=>v!==0&&v!==1)
       ||this.b.scars.some(v=>v>1)||this.b.glass.some(v=>(v&3)===2||((v>>2)&3)===2||((v>>4)&3)===2||((v>>6)&3)===2));
   }
@@ -1507,6 +1510,38 @@ export class Interior {
     });
     if(this.routes.size>4096)this.routes.clear();
     this.routes.set(routeKey,out);return out;
+  }
+  /** Replan from the position already occupied by a displayed resident.
+   * A staircase position can only join an existing flight and landing. */
+  routeAt(point:[number,number,number],to:{cell:number;floor:number}):[number,number,number][] {
+    const [x,y,z]=point,c=this.cellAt(x,z),floor=Math.round((y-this.b.y)/FLOOR);
+    const supported=this.support(x,z,y);
+    if(c<0||supported===null||Math.abs(supported-y)>.95)return [];
+    if(c!==this.stairs){const way=this.route({cell:c,floor},to);return way.length?[point,...way]:[];}
+    type P=[number,number,number];
+    const [lx,lz]=this.centre(this.landing),rel=(y-this.b.y)/FLOOR;
+    let best:P[]|null=null,distance=Infinity;
+    for(let k=Math.max(0,Math.floor(rel)-1);k<=Math.min(this.top-1,Math.floor(rel));k++){
+      if(!this.stairFlight(k))continue;
+      const h=this.b.y+k*FLOOR;
+      const flight:P[]=[[lx,h,lz],...this.flights().map(([a,v,b]):P=>[a,h+v,b]),[lx,h+FLOOR,lz]];
+      let segment=0,nearest=point,gap=Infinity;
+      for(let j=1;j<flight.length;j++){
+        const a=flight[j-1],b=flight[j],v=b.map((n,i)=>n-a[i]),len=v.reduce((sum,n)=>sum+n*n,0);
+        const t=clamp(v.reduce((sum,n,i)=>sum+n*(point[i]-a[i]),0)/Math.max(.001,len),0,1);
+        const q=a.map((n,i)=>n+t*v[i]) as P,d=Math.hypot(q[0]-x,q[1]-y,q[2]-z);
+        if(d<gap){nearest=q;gap=d;segment=j;}
+      }
+      if(gap>.85)continue;
+      for(const up of [false,true]){
+        const way=this.route({cell:this.landing,floor:k+(up?1:0)},to);
+        if(!way.length)continue;
+        const path=[point,nearest,...(up?flight.slice(segment):flight.slice(0,segment).reverse()),...way];
+        let length=0;for(let j=1;j<path.length;j++)length+=Math.hypot(path[j][0]-path[j-1][0],path[j][1]-path[j-1][1],path[j][2]-path[j-1][2]);
+        if(length<distance){distance=length;best=path;}
+      }
+    }
+    return best??[];
   }
   private flights(): [number, number, number][] {
     const [cx, cz] = this.centre(this.stairs), [dx, dz] = DIR[this.stairSide], run = this.run(), q = 0.7;

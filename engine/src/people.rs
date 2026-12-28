@@ -299,6 +299,98 @@ impl World {
         if let Some(owner)=own {return (self.flat(owner)/per.max(1)).min(floors as u16-1) as u8;}
         (hash(c.seed ^ h) % floors as u32) as u8
     }
+    /// Read the saved room assignment without allocating new households in
+    /// a route or service query. Entry/exit journeys already carry the floor.
+    pub(crate) fn assigned_indoor_floor(&self,i:usize,h:Handle)->u8 {
+        let Some(b)=self.b(h)else{return 0;};
+        let p=&self.people[i];let floors=b.floors.max(1);let per=(b.w as u16*b.d as u16).max(1);
+        if p.state==State::Inside&&p.place==h {
+            if let Some(j)=self.indoor_journeys.get(&self.ph(i)){return j.floor.min(floors-1);}
+        }
+        let owner=if p.home==h {Some(i)} else {self.hosts.get(&self.ph(i)).filter(|&&host|self.p(host).is_some_and(|q|q.home==h)).map(|&host|slot(host))};
+        if let Some(owner)=owner {
+            let head=self.head(owner);let c=&self.people[owner];
+            let saved=[head,self.ph(owner),c.spouse,c.mother,c.father].into_iter().find_map(|key|self.flats.get(&key).filter(|f|f.0==h).map(|f|f.1));
+            if let Some(flat)=saved{return (flat/per).min(floors as u16-1)as u8;}
+            // Single-house layouts always use their sole flat.
+            if self.def(b).style==0{return 0;}
+            let n=floors as u16*per;
+            let first=(hash(head)%n.max(1)as u32)as u16;
+            let taken:BTreeSet<_>=self.flats.iter().filter_map(|(&who,&(place,flat))|
+                (place==h&&self.p(who).is_some_and(|p|p.home==h)).then_some(flat)).collect();
+            let flat=(0..n).map(|k|(first+k)%n).find(|k|!taken.contains(k)).unwrap_or(first);
+            return (flat/per).min(floors as u16-1)as u8;
+        }
+        (hash(p.seed^h)%floors as u32)as u8
+    }
+    /// Source-independent room metadata is enough to reject a missing
+    /// doorway or staircase bay. Do not invent a shortcut through an
+    /// absent module; the client supplies detailed local paths.
+    pub(crate) fn indoor_exit_open(&self,b:&Building,floor:u8)->bool {
+        if b.damage.is_none(){return true;}
+        let Some(d)=b.damage.as_ref()else{return true;};
+        let g=b.grid();let layer=g.nx*g.nz;
+        if layer==0||d.hp.len()!=layer*g.floors{return false;}
+        let Some((entry,line,along,from,to))=self.planned_entry_layout(b)else{return false;};
+        let present=|cell:usize,y:usize|d.hp.get(y*layer+cell).is_some_and(|&hp|hp>0);
+        if !present(entry,0){return false;}
+        if floor==0{return true;}
+        let style=self.def(b).style;
+        let planned=|c:usize,y:usize|y<g.floors&&crate::destruction::shape(style,b.seed,g.nx,g.nz,g.floors,c%g.nx,y,c/g.nx);
+        let next=|c:usize,s:usize|{let (dx,dz)=DIRS[s];let x=c as i32%g.nx as i32+dx;let z=c as i32/g.nx as i32+dz;
+            (x>=0&&z>=0&&x<g.nx as i32&&z<g.nz as i32).then(||z as usize*g.nx+x as usize)};
+        let corridor=|c:usize|line.is_some_and(|l|if along {c/g.nx==l&&(from..=to).contains(&(c%g.nx))}else{c%g.nx==l&&(from..=to).contains(&(c/g.nx))});
+        let mut lobby=BTreeSet::new();
+        if line.is_some(){let mut c=Some(entry);while let Some(k)=c {if corridor(k)||!planned(k,0){break;}lobby.insert(k);c=next(k,(b.side as usize+2)%4);}}
+        // Same original planned-layout choice as Interior.placeStairs in
+        // the browser; current unavailable modules cannot move the stair.
+        let mut best:Option<(f64,usize,usize,usize)>=None;
+        for c in 0..layer {
+            if c==entry||corridor(c)||lobby.contains(&c){continue;}
+            for side in 0..4 {
+                let Some(n)=next(c,side)else{continue;};
+                if if line.is_some(){!corridor(n)}else{n!=entry}{continue;}
+                let top=(0..g.floors).take_while(|&y|planned(c,y)&&planned(n,y)).count();
+                if top<=1{continue;}
+                let dx=((c%g.nx)as f64-(entry%g.nx)as f64)*g.sx as f64;
+                let dz=((c/g.nx)as f64-(entry/g.nx)as f64)*g.sz as f64;
+                let score=(top-1)as f64*1000.0+dx.hypot(dz);
+                if best.is_none_or(|b|score>b.0){best=Some((score,c,n,top-1));}
+            }
+        }
+        let Some((_,stairs,landing,top))=best else{return false;};
+        if floor as usize>top||(0..=floor as usize).any(|y|!present(stairs,y)||!present(landing,y)){return false;}
+        // At ground level, the original entrance must still connect to
+        // the landing through present room modules. No virtual passage.
+        let mut seen=vec![false;layer];let mut queue=vec![entry];seen[entry]=true;
+        while let Some(c)=queue.pop(){if c==landing{return true;}for side in 0..4{if let Some(n)=next(c,side){if !seen[n]&&present(n,0){seen[n]=true;queue.push(n);}}}}
+        false
+    }
+    /// A healthy resident may need assistance just as much as a sick one
+    /// when the declared ordinary indoor route is no longer available.
+    pub(crate) fn needs_indoor_rescue(&self,i:usize)->bool {
+        let Some(p)=self.people.get(i).filter(|p|p.alive&&p.state==State::Inside&&p.health>0.0&&!matches!(p.act,Act::Repair|Act::Build))else{return false;};
+        self.b(p.place).is_some_and(|b|b.damage.is_some()&&!self.indoor_exit_open(b,self.assigned_indoor_floor(i,p.place)))
+    }
+    /// A home floor with no usable declared module cannot support ordinary
+    /// domestic activity. A local defect does not close every other floor.
+    fn home_floor_available(&self,i:usize,h:Handle)->bool {
+        let Some(b)=self.b(h)else{return false;};
+        if b.fire>0.0{return false;}
+        if b.damage.is_none()&&!self.scars.contains_key(&(slot(h)as u32)){return true;}
+        let floor=self.assigned_indoor_floor(i,h);
+        if !self.indoor_exit_open(b,floor){return false;}
+        let g=b.grid();let layer=g.nx*g.nz;let start=floor as usize*layer;
+        let style=self.def(b).style;let scars=self.scars.get(&(slot(h)as u32));
+        (0..layer).any(|c| {
+            let k=start+c;
+            if !crate::destruction::shape(style,b.seed,g.nx,g.nz,g.floors,c%g.nx,floor as usize,c/g.nx){return false;}
+            let hp=b.damage.as_ref().map_or(255,|d|d.hp.get(k).copied().unwrap_or(0));
+            let glass=b.damage.as_ref().and_then(|d|d.glass.get(k)).copied().unwrap_or(0);
+            let scar=scars.and_then(|s|s.get(k)).copied().unwrap_or(0);
+            hp>=128&&scar&3<2&&scar&252==0&&!(0..4).any(|s|glass>>(s*2)&3==2)
+        })
+    }
     fn indoor_time(&self, h: Handle, floor: u8) -> u32 {
         self.b(h).map_or(30, |b| 22 + (b.w as u32+b.d as u32)*8 + floor as u32*48)
     }
@@ -354,6 +446,31 @@ impl World {
     fn finish_exit_slot(&mut self,i:usize)->bool {
         self.prepare_admissions();
         let h=self.people[i].place;
+        let id=self.ph(i);
+        if let Some(mut j)=self.indoor_journeys.get(&id).copied() {
+            if self.needs_indoor_rescue(i) {
+                // Keep the ordinary journey pending at its original route
+                // fraction. A missing declared passage cannot be replaced
+                // by a timer-based crossing at the front door.
+                self.release_exit_slot(i);
+                let end=self.tick.saturating_add(30);
+                self.admissions.exit_slots.entry(h).or_default().insert((end,id));
+                j.start=end;j.end=end;
+                self.indoor_journeys.insert(id,j);
+                self.schedule(i,end);
+                return false;
+            }
+            if j.start==j.end {
+                // The declared passage is available again: give the actual
+                // remaining route its usual duration before door admission.
+                let duration=((self.indoor_time(h,j.floor)as f32*j.from/if j.phase==3{1.5}else{1.0}).ceil()as u32).max(4);
+                let end=self.reserve_exit(i,self.tick.saturating_add(duration));
+                j.start=self.tick;j.end=end;
+                self.indoor_journeys.insert(id,j);
+                self.schedule(i,end);
+                return false;
+            }
+        }
         let until=self.admissions.door_next.get(&h).copied().unwrap_or(0);
         if until>self.tick{
             let id=self.ph(i);
@@ -487,15 +604,20 @@ impl World {
     /// workplace. Reuse the normal physical exit, preserving occupants until
     /// they cross the door and retaining jobs for when the venue reopens.
     fn leave_closed_venues(&mut self) {
-        let closed:BTreeSet<_>=self.buildings.iter().enumerate().filter_map(|(i,b)|{
-            if !b.alive||b.occupants==0||b.damage.is_none()&&b.fire<=0.0&&!self.scars.contains_key(&(i as u32)){return None;}
+        let mut homes=BTreeSet::new();
+        let mut closed=BTreeSet::new();
+        for(i,b)in self.buildings.iter().enumerate(){
+            if !b.alive||b.occupants==0||b.damage.is_none()&&b.fire<=0.0&&!self.scars.contains_key(&(i as u32)){continue;}
             let h=self.bh(i);
-            self.civilian_venue_closed(h,b).then_some(h)
-        }).collect();
-        if closed.is_empty(){return;}
+            if self.private_residence(b){homes.insert(h);}
+            else if self.civilian_venue_closed(h,b){closed.insert(h);}
+        }
+        if homes.is_empty()&&closed.is_empty(){return;}
         for i in 0..self.people.len() {
             let p=&self.people[i];
-            if !p.alive||p.state!=State::Inside||!Self::ordinary_activity(p.act)||!closed.contains(&p.place) {continue;}
+            if !p.alive||p.state!=State::Inside||matches!(p.act,Act::Repair|Act::Build){continue;}
+            let unavailable=homes.contains(&p.place)&&!self.home_floor_available(i,p.place);
+            if !unavailable&&!(Self::ordinary_activity(p.act)&&closed.contains(&p.place)){continue;}
             if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|matches!(j.phase,2|3)){continue;}
             self.start_exit(i,0,Act::Home,false,0);
         }
@@ -507,6 +629,7 @@ impl World {
         let invited_guest_inside=p.state==State::Inside&&p.place==to&&self.resident_invitation(i,to);
         if act==Act::Visit&&!self.valid_visit(i,to)&&!invited_guest_inside{return false;}
         if self.private_residence(b){
+            if !matches!(act,Act::Build|Act::Repair)&&!self.home_floor_available(i,to){return false;}
             // An assigned resident, invited guest, construction worker on an
             // unfinished site, or assigned worker in mixed-use property.
             return p.home==to||(act==Act::Visit&&self.valid_visit(i,to))||
@@ -583,12 +706,17 @@ impl World {
     pub(crate) fn start_exit(&mut self,i:usize,to:Handle,act:Act,evac:bool,after:u32)->u32 {
         let h=self.people[i].place; let me=self.ph(i);
         let old=self.indoor_journeys.get(&me).copied();
-        if old.is_some_and(|j| j.phase==3) {return old.unwrap().end;}
+        if let Some(mut j)=old.filter(|j|j.phase==3) {
+            if j.end<=self.tick {let end=self.tick.saturating_add(1); if j.start==j.end{j.start=end;}j.end=end;self.indoor_journeys.insert(me,j);}
+            if self.people[i].wake!=j.end||j.end==self.tick.saturating_add(1){self.schedule(i,j.end);}
+            return j.end;
+        }
         let floor=old.map_or_else(||self.indoor_floor(i,h),|j|j.floor);
-        let from=old.map_or(1.0,|j|j.progress(self.tick));
+        let blocked=self.b(h).is_some_and(|b|!self.indoor_exit_open(b,floor));
+        let from=old.map_or(1.0,|j|if blocked&&matches!(j.phase,2|3){j.from.max(j.progress(self.tick))}else{j.progress(self.tick)});
         let duration=((self.indoor_time(h,floor) as f32 * from / if evac {1.5} else {1.0}).ceil() as u32).max(4);
-        let end=self.reserve_exit(i,self.tick.saturating_add(duration).max(after));
-        self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start:self.tick,end,from,floor});
+        let end=self.reserve_exit(i,self.tick.saturating_add(if blocked{30}else{duration}).max(after));
+        self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start:if blocked{end}else{self.tick},end,from,floor});
         self.people[i].goal=to; self.people[i].leg=act as u16;
         self.schedule(i,end); end
     }
@@ -634,6 +762,19 @@ impl World {
         if self.tick%30==0 {
             self.settle_legacy_prone_people();
             self.leave_closed_venues();
+        }
+        if self.tick%30==0 {
+            // Reconstruct missing/past-due exit scheduling in old saved
+            // journeys without changing resident identity or route phase.
+            let pending:Vec<_>=self.indoor_journeys.iter().filter_map(|(&id,&j)|{
+                let p=self.p(id)?;
+                (p.state==State::Inside&&matches!(j.phase,2|3)&&(p.wake!=j.end||j.end<self.tick)).then_some((id,j,p.wake))
+            }).collect();
+            for(id,mut j,_)in pending {
+                let end=j.end.max(self.tick.saturating_add(1));
+                if j.start==j.end{j.start=end;}j.end=end;
+                self.indoor_journeys.insert(id,j);self.schedule(slot(id),end);
+            }
         }
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
         due.sort_unstable();
@@ -1237,9 +1378,9 @@ impl World {
     }
 
     /// The front door in the wall of a house, the same one the rooms are planned around.
-    pub fn doorstep(&self, b: &Building) -> (f32, f32) {
+    fn planned_entry_layout(&self,b:&Building)->Option<(usize,Option<usize>,bool,usize,usize)> {
         if b.floors == 0 {
-            return b.door;
+            return None;
         }
         let g = b.grid();
         let style = self.def(b).style;
@@ -1251,7 +1392,7 @@ impl World {
             }
         }
         if ax > bx {
-            return b.door;
+            return None;
         }
         let along = bx - ax >= bz - az;
         let (lo, hi, from, to) = if along { (az, bz, ax, bx) } else { (ax, bx, az, bz) };
@@ -1277,8 +1418,14 @@ impl World {
                 best = Some((gap, if across { j } else { d }, if across { d } else { j }));
             }
         }
-        let Some((_, x, z)) = best else { return b.door };
-        let at = g.center(x, 0, z, 0.0);
+        let (_,x,z)=best?;
+        Some((z*g.nx+x,line,along,from,to))
+    }
+
+    pub fn doorstep(&self,b:&Building)->(f32,f32) {
+        let Some((entry,_,_,_,_))=self.planned_entry_layout(b)else{return b.door;};
+        let g=b.grid();
+        let at=g.center(entry%g.nx,0,entry/g.nx,0.0);
         let (dx, dz) = DIRS[b.side as usize];
         (at[0] + dx as f32 * g.sx * 0.5, at[2] + dz as f32 * g.sz * 0.5)
     }
@@ -1825,7 +1972,7 @@ impl World {
             }
         }
         let (home, job) = (self.people[i].home, self.people[i].job);
-        let home=if self.b(home).is_some_and(|b|b.fire<=0.0 && b.integrity()>=0.55) {home} else {0};
+        let home=if self.b(home).is_some_and(|b|b.fire<=0.0 && b.integrity()>=0.55)&&self.home_floor_available(i,home) {home} else {0};
         if self.people[i].hunger > 0.5 {
             self.share_meals(i);
         }

@@ -24,7 +24,7 @@ function restingPose(p:Person):number {
   return STAND;
 }
 
-export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;laneChoice?:number;laneUntil?:number;waiting?:number;detour?:IndoorPoint[];retry?:number;yield?:{id:number;start:number;heading:number;pocket?:boolean;side:number}; blocked?:number}; fresh?:boolean }
+export interface Person { x: number; y: number; z: number; heading: number; pose: number; info: number; act: number; spot: Spot; path: IndoorPoint[]; journey: Journey; route: IndoorPoint[]; local?:{route:IndoorPoint[];start:number;end:number}; seen: number; gait?:number; stride?:number; gaze?:number; cursor?:{route:IndoorPoint[];fraction:number;tick:number;offset:number;laneChoice?:number;laneUntil?:number;waiting?:number;detour?:IndoorPoint[];retry?:number;yield?:{id:number;start:number;heading:number;pocket?:boolean;side:number}; blocked?:number}; fresh?:boolean; recovery?:{start:number;end:number}; routeBlocked?:boolean; unplaced?:boolean; noInitialPosition?:boolean; blockedRetry?:number }
 
 /** People inside the building the camera is in: the core says who and why, this finds them a place and walks them there. */
 export class Occupants {
@@ -54,7 +54,7 @@ export class Occupants {
    * No conversations at doors or on stairs, and no chair swivels. */
   private eligible(p:Person):boolean{
     const i=this.inside;
-    if(!i||p.journey.phase||p.local||p.path.length||[Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone,Act.Work,Act.Study].includes(p.act))return false;
+    if(!i||p.routeBlocked||p.unplaced||p.journey.phase||p.local||p.path.length||[Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone,Act.Work,Act.Study].includes(p.act))return false;
     const c=i.cellAt(p.x,p.z);if(c<0||c===i.stairs||c===i.landing||i.requiresFit(p.act)&&!i.fit(c,p.spot.floor))return false;
     // Circulation space around a real door is reserved for people walking.
     return !this.doors.some(l=>l.floor===p.spot.floor&&(l.x-p.x)**2+(l.z-p.z)**2<1.15**2);
@@ -120,11 +120,15 @@ export class Occupants {
   sync(b: Building | undefined, list: Uint32Array, tick: number, immediate=true): void {
     const inside = b ? Interior.of(b) : null;
     if (!b || !inside) return this.clear();
-    const moved = this.slot !== b.slot, changed = this.inside !== inside;
+    const previous=this.inside,affected=inside.navigationDefects()||!!previous?.navigationDefects();
+    const moved = this.slot !== b.slot || this.inside?.b.handle !== b.handle, changed = this.inside !== inside;
+    const bytesSame=(a?:Uint8Array,b?:Uint8Array)=>a===b||!!a&&!!b&&a.length===b.length&&a.every((v,k)=>v===b[k]);
+    const navChanged=changed&&(!previous||previous.b.floors!==b.floors||!bytesSame(previous.b.modules,b.modules)||!bytesSame(previous.b.scars,b.scars)||!bytesSame(previous.b.glass,b.glass)||!bytesSame(previous.b.works,b.works));
     if (moved) this.clear();
     this.slot = b.slot; this.inside = inside;
     this.atTick=tick;
-    if(!immediate&&!changed&&!moved&&list.length===this.lastList.length&&list.every((n,k)=>n===this.lastList[k]))return;
+    if(!immediate&&!changed&&!moved&&list.length===this.lastList.length&&list.every((n,k)=>n===this.lastList[k])&&
+      !Array.from(this.people.values()).some(p=>p.routeBlocked&&tick>=(p.blockedRetry??0)))return;
     this.lastList=list;this.stamp++;
     if(changed||moved)this.doors=inside.leaves(0,inside.top);
     // Release assignments before placing new arrivals, so departed people do not reserve furniture.
@@ -140,15 +144,29 @@ export class Occupants {
         // A departing occupant may need a standing point in a damaged
         // room to reconstruct the actual descent from an old roster.
         // Never place an arriving worker at a damaged workstation.
-        const spot=this.choose(id,act,0,info,j.floor)
-          ?? (j.phase===2||j.phase===3?this.choose(id,Act.Leave,0,info,j.floor):null)
-          ?? this.waitingSpot(id);
+        const origin=affected&&j.phase===1?'entry':undefined;
+        const onlyFloor=affected&&j.phase!==1?j.floor:undefined;
+        const selected=this.choose(id,act,0,info,j.floor,origin,onlyFloor)
+          ?? (affected&&j.phase!==1?this.choose(id,Act.Leave,0,info,j.floor,undefined,onlyFloor,true)
+            :j.phase===2||j.phase===3?this.choose(id,Act.Leave,0,info,j.floor):null);
+        const spot=selected??this.waitingSpot(id);
         p={x:spot.x,y:spot.y,z:spot.z,heading:spot.heading,pose:STAND,info,act,spot,path:[],journey:j,route:[],seen:this.stamp,fresh:!!j.phase};
         this.people.set(id,p);
         this.taken.reserve(id,spot);
-        if(j.phase){p.route=this.doorRoute(spot);if(p.route.length){const fraction=journeyFraction(j,tick),sample=sampleRoute(p.route,fraction,j.phase!==1);p.heading=sample.heading;[p.x,p.y,p.z]=sample.point;p.cursor={route:p.route,fraction,tick,offset:0};}}
+        if(affected&&!selected){p.routeBlocked=true;p.unplaced=j.phase!==1;p.noInitialPosition=p.unplaced;p.fresh=false;p.blockedRetry=tick+12;}
+        else if(j.phase){p.route=this.doorRoute(spot);if(p.route.length){const fraction=journeyFraction(j,tick),sample=sampleRoute(p.route,fraction,j.phase!==1);p.heading=sample.heading;[p.x,p.y,p.z]=sample.point;p.cursor={route:p.route,fraction,tick,offset:0};}
+          else if(affected){p.routeBlocked=true;p.fresh=false;}}
       } else {
         const was=p.journey.phase;
+        if(affected||p.recovery||p.routeBlocked){
+          const changedDirection=(was===1)!==(j.phase===1)||!was!==!j.phase;
+          if(navChanged||p.routeBlocked&&tick>=(p.blockedRetry??0)||changedDirection||p.act!==act){
+            this.recover(p,id,act,info,j);
+          }
+          else if(this.taken.free(p.spot,id))this.taken.reserve(id,p.spot);
+          p.act=act;p.info=info;p.journey=j;p.seen=this.stamp;
+          continue;
+        }
         if(changed) {
           const same=inside.spotsOnFloor(p.spot.floor).filter(s=>s.cell===p!.spot.cell&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
           const unsafe=inside.requiresFit(act)&&!inside.fit(p.spot.cell,p.spot.floor);
@@ -190,7 +208,7 @@ export class Occupants {
         else {p.spot={...p.spot,use:'stand',seated:false};p.pose=STAND;}
       }
       p.act=act;p.info=info;p.journey=j;p.seen=this.stamp;
-      if(j.phase && !p.route.length)p.route=this.doorRoute(p.spot);
+      if(j.phase && !p.route.length&&!p.routeBlocked)p.route=this.doorRoute(p.spot);
       if(j.phase && p.route.length)p.path=[p.route[j.phase===1?p.route.length-1:0]];
     }
     if(this.people.size*7>this.words.length){this.words=new Uint32Array(Math.max(this.people.size*7,this.words.length*2));this.floats=new Float32Array(this.words.buffer);this.motion=new Float32Array(Math.floor(this.words.length/7)*4);}
@@ -226,6 +244,61 @@ export class Occupants {
     return this.throughDoor([...this.entrance(),...path,[spot.x,spot.y,spot.z]]);
   }
 
+  /** Discard routes computed for older room geometry. No replacement
+   * route means waiting at the last actual point until the way reopens. */
+  private recover(p:Person,id:number,act:number,info:number,j:Journey):void {
+    const i=this.inside!;
+    // A streamed roster without a surviving initial room never materializes
+    // downstairs. A later snapshot may finally supply its assigned floor.
+    if(p.noInitialPosition){
+      const spot=this.choose(id,act,0,info,j.floor,undefined,j.floor)??this.choose(id,Act.Leave,0,info,j.floor,undefined,j.floor,true);
+      if(!spot){p.blockedRetry=this.atTick+12;return;}
+      p.noInitialPosition=false;p.unplaced=false;p.spot=spot;[p.x,p.y,p.z]=[spot.x,spot.y,spot.z];
+    }
+    const point=this.point(p),cell=i.cellAt(p.x,p.z),outside=cell<0&&Math.abs(p.y-i.b.y)<1;
+    const h=outside?i.b.y:i.support(p.x,p.z,p.y),supported=h!==null&&Math.abs(h-p.y)<.95;
+    const wasLocal=!!p.local;
+    p.route=[];p.path=[];p.cursor=undefined;p.local=undefined;p.recovery=undefined;p.fresh=false;
+    p.routeBlocked=true;p.blockedRetry=this.atTick+12;p.unplaced=!supported;
+    this.taken.release(id);
+    if(!supported)return;
+    const entry={cell:i.entry,floor:0};
+    let route:IndoorPoint[]=[];
+    if(j.phase>1){
+      if(p.unplaced)return;
+      const way=outside?[point]:i.routeAt(point,entry);
+      if(way.length)route=this.throughDoor(outside?way:[...way,...this.entrance().reverse()].reverse());
+    }else{
+      const old=p.spot,fit=old.floor<i.b.floors&&i.present(old.cell,old.floor)&&(!i.requiresFit(act)||i.fit(old.cell,old.floor))&&i.support(old.x,old.z,old.y)!==null;
+      const keep=p.act===act&&fit&&i.cellAt(old.x,old.z)>=0&&this.taken.free(old,id);
+      if(!j.phase&&!wasLocal&&keep&&Math.hypot(p.x-old.x,p.y-old.y,p.z-old.z)<.06){
+        p.routeBlocked=false;p.unplaced=false;this.taken.reserve(id,old);return;
+      }
+      const origin=outside?'entry':p;
+      let target=keep&&(outside?i.route(entry,old):i.routeAt(point,old)).length?old:this.choose(id,act,0,info,j.floor,origin);
+      if(!target&&!outside)target=this.choose(id,Act.Leave,0,info,j.floor,p,undefined,true);
+      if(target){
+        const way=outside?i.route(entry,target):i.routeAt(point,target);
+        if(way.length){
+          route=this.throughDoor([...(outside?[point,...this.entrance()]:[]),...way,[target.x,target.y,target.z]]);
+          p.spot=target;
+        }
+      }
+    }
+    if(!route.length){p.spot={...p.spot,x:p.x,y:p.y,z:p.z,cell:cell>=0?cell:i.entry,floor:Math.max(0,Math.round((p.y-i.b.y)/FLOOR)),use:'stand',seated:false};this.taken.reserve(id,p.spot);return;}
+    p.routeBlocked=false;this.taken.reserve(id,p.spot);
+    const duration=Math.max(1,routeLength(route)/.15);
+    p.cursor={route,fraction:j.phase>1?1:0,tick:this.atTick,offset:0};
+    if(j.phase){p.route=route;p.recovery={start:this.atTick,end:this.atTick+duration};}
+    else p.local={route,start:this.atTick,end:this.atTick+duration};
+    p.path=[route[j.phase>1?0:route.length-1]];
+  }
+  private journeyTarget(p:Person,tick:number):number {
+    if(!p.recovery)return journeyFraction(p.journey,tick);
+    const t=Math.max(0,Math.min(1,(tick-p.recovery.start)/Math.max(1,p.recovery.end-p.recovery.start)));
+    return p.journey.phase>1?1-t:t;
+  }
+
   /** Walks somebody to another place, never through walls or ceilings. */
   private send(p: Person, to: Spot,id:number): void {
     const i=this.inside!,cell=i.cellAt(p.x,p.z),floor=Math.max(0,Math.min(i.top,Math.round((p.y-i.b.y)/FLOOR)));
@@ -239,7 +312,7 @@ export class Occupants {
     p.path=[[to.x,to.y,to.z]];
   }
 
-  private choose(id: number, act: number, salt: number, info = this.people.get(id)?.info ?? 0, floor = 0): Spot | null {
+  private choose(id: number, act: number, salt: number, info = this.people.get(id)?.info ?? 0, floor = 0,origin?:Person|'entry',onlyFloor?:number,standingOnly=false): Spot | null {
     const i=this.inside!,room=i.activityRoom(id,act,info&4095,floor),h=hash(id+salt*977);
     const desired=room?.floor??Math.min(i.top,floor);
     const flat=info&4095,flats=i.flats(),ownFlat=flat&&flats.length?flats[(flat-1)%flats.length]:undefined;
@@ -247,7 +320,8 @@ export class Occupants {
     const safe=i.requiresFit(act);
     const usable=(c:number,y:number)=>privateCell(c,y)&&(!safe||i.fit(c,y));
     const primary=(room?.cells??[]).filter(c=>usable(c,desired));
-    const free=(s:Spot)=>this.taken.free(s,id);
+    const reachable=(s:Spot)=>origin==='entry'?i.route({cell:i.entry,floor:0},s).length>0:origin?i.routeAt(this.point(origin),s).length>0:true;
+    const free=(s:Spot)=>(!standingOnly||s.use==='stand')&&(onlyFloor===undefined||s.floor===onlyFloor)&&this.taken.free(s,id)&&reachable(s);
     const pick=(list:Spot[],randomHeading=false):Spot|null=>{
       if(!list.length)return null;const start=h%list.length;
       for(let k=0;k<list.length;k++){const s=list[(start+k)%list.length];if(free(s))return randomHeading?{...s,heading:hash(id^s.cell^s.floor*4099)%628*.01}:s;}
@@ -302,7 +376,7 @@ export class Occupants {
     const color=(hex:number)=>((hex&255)<<16)|(hex&0xff00)|(hex>>16);
     m.slot=this.inside.b.slot;
     for(const p of this.people.values()){
-      if(p.journey.phase||p.path.length||(this.inside.requiresFit(p.act)&&!this.inside.fit(p.spot.cell,p.spot.floor))||p.spot.floor<from||p.spot.floor>to||Math.hypot(p.x-eye[0],p.y-eye[1],p.z-eye[2])>14)continue;
+      if(p.routeBlocked||p.unplaced||p.journey.phase||p.path.length||(this.inside.requiresFit(p.act)&&!this.inside.fit(p.spot.cell,p.spot.floor))||p.spot.floor<from||p.spot.floor>to||Math.hypot(p.x-eye[0],p.y-eye[1],p.z-eye[2])>14)continue;
       const a=p.heading,c=Math.cos(a),s=Math.sin(a),wave=Math.sin(clock*4+(p.info>>>12&4095)*.17);
       if(![Act.Clean,Act.Cook,Act.Wash,Act.Dishes,Act.Bathe,Act.Read,Act.Plants,Act.Laundry].includes(p.act))continue;
       m.lamp=[p.x,p.z];m.flags=0;m.move=[c,0,s,p.x,0,1,0,p.y,-s,0,c,p.z];
@@ -469,7 +543,7 @@ export class Occupants {
     let sample=sampleRoute(route,c.fraction,reverse),moving=false;
     const remaining=reverse?Math.max(0,c.fraction-target):Math.max(0,target-c.fraction);
     // Catch up gently if a doorway or a stationary resident caused a delay.
-    const nominal=p.journey.phase?length*Math.abs((p.journey.phase===1?1:0)-p.journey.from)/Math.max(1,p.journey.end-p.journey.start):.15;
+    const nominal=p.recovery ? .15:p.journey.phase?length*Math.abs((p.journey.phase===1?1:0)-p.journey.from)/Math.max(1,p.journey.end-p.journey.start):.15;
     let budget=Math.min(3.5,delta*Math.max(.13,nominal*1.35));
     if(c.yield){const from=this.point(p),q=this.yieldStep(id,p,route,reverse,tick,budget);if(q)return {sample:q,moving:Math.hypot(p.x-from[0],p.y-from[1],p.z-from[2])>.005,done:false};}
     c.blocked=undefined;
@@ -583,7 +657,7 @@ export class Occupants {
   }
   private prepareTraffic():void{
     const i=this.inside;if(!i)return;
-    this.traffic.reset(this.people);
+    this.traffic.reset(Array.from(this.people.values()).some(p=>p.unplaced)?new Map([...this.people].filter(([,p])=>!p.unplaced)):this.people);
     // A newly streamed entrant never materialises inside a waiting person.
     // Seat assignments themselves stay untouched. Queue only fresh journey actors.
     for(const [id,p] of this.people)if(p.fresh){
@@ -636,20 +710,20 @@ export class Occupants {
       // Keep an already delayed cursor continuous when other residents leave;
       // a lone remaining walker must not snap ahead to the simulation clock.
       const cursor=p.cursor,j=p.journey;
-      const desired=j.phase?journeyFraction(j,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
+      const desired=j.phase?this.journeyTarget(p,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
       const behind=cursor&&Math.abs(cursor.fraction-desired)*routeLength(cursor.route)>.8;
       const point=cursor&&sampleRoute(cursor.route,cursor.fraction,j.phase>1).point;
-      if(this.people.size>1||behind||point&&Math.hypot(p.x-point[0],p.z-point[2])>.045){crowded=true;break;}
+      if(p.recovery||this.people.size>1||behind||point&&Math.hypot(p.x-point[0],p.z-point[2])>.045){crowded=true;break;}
     }
     if(crowded)this.prepareTraffic();
     for (const [id,p] of this.people) {
-      if(!showAll&&!p.journey.phase&&!p.local)continue;
+      if(p.unplaced||!showAll&&!p.journey.phase&&!p.local)continue;
       const oldHeading=p.heading,oldX=p.x,oldZ=p.z;
       let walking=false,waiting=false,opening=false;
       let travelling=false;
       const route=p.journey.phase?p.route:p.local?.route;
       if(route?.length){
-        travelling=true;const reverse=p.journey.phase>1,target=p.journey.phase?journeyFraction(p.journey,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
+        travelling=true;const reverse=p.journey.phase>1,target=p.journey.phase?this.journeyTarget(p,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
         let result:{sample:ReturnType<typeof sampleRoute>;moving:boolean;done:boolean};
         if(crowded)result=this.navigate(id,p,route,target,reverse,tick);
         else{
@@ -688,7 +762,7 @@ export class Occupants {
       const gaze=p.gaze??0;p.gaze=gaze+Math.max(-_dt*3,Math.min(_dt*3,desiredGaze-gaze));
       const gazeByte=Math.max(0,Math.min(255,Math.round((p.gaze+1.2)/2.4*255)));
       const i=this.inside!,closed=i.requiresFit(p.act)&&!i.fit(p.spot.cell,p.spot.floor);
-      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling||closed?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
+      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling||closed||p.routeBlocked?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
       if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
       if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
       const index=this.count++,o=index*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;

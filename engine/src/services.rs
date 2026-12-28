@@ -1020,6 +1020,15 @@ impl World {
         best.map(|(_,r)|r).or(nearest)
     }
 
+    /// One temporary result per actual building/floor, shared by all
+    /// residents on that floor during a single service scan.
+    fn needs_indoor_rescue_cached(&self,i:usize,cache:&mut BTreeMap<(Handle,u8),bool>)->bool {
+        let Some(c)=self.people.get(i).filter(|p|p.alive&&p.state==State::Inside&&p.health>0.0&&!matches!(p.act,Act::Repair|Act::Build)) else {return false;};
+        let Some(b)=self.b(c.place).filter(|b|b.damage.is_some()) else {return false;};
+        let floor=self.assigned_indoor_floor(i,c.place);
+        *cache.entry((c.place,floor)).or_insert_with(||!self.indoor_exit_open(b,floor))
+    }
+
     fn dispatch(&mut self) {
         let day = (7.0..18.0).contains(&self.hour());
         let mut calls: Vec<(Duty, u16, Handle, u32, (f32, f32))> = vec![];
@@ -1115,7 +1124,12 @@ impl World {
                 calls.push((duty,b.city,h,road,at));
             }
         }
+        // A rescue request belongs to a physical building, not each
+        // resident separately. Visitors can be in a different city.
+        let mut assistance=BTreeSet::<Handle>::new();
+        let mut called_fire:BTreeSet<Handle>=calls.iter().filter(|c|c.0==Fire).map(|c|c.2).collect();
         let mut staff: BTreeMap<Handle, Vec<Handle>> = BTreeMap::new();
+        let mut route_cache=BTreeMap::new();
         for (i, c) in self.people.iter().enumerate() {
             if !c.alive {
                 continue;
@@ -1131,12 +1145,20 @@ impl World {
                 if let Some(r) = self.medical_road(c.city,(c.x,c.z),None,&medical_nets) {
                     calls.push((Medic, c.city, self.ph(i), r, (c.x, c.z)));
                 }
+            } else if self.needs_indoor_rescue_cached(i,&mut route_cache) {
+                if let Some(b)=self.b(c.place).filter(|b|b.city!=0) {
+                    assistance.insert(c.place);
+                    if called_fire.insert(c.place) {
+                        calls.push((Fire,b.city,c.place,b.access,b.door));
+                    }
+                }
             } else if c.state == State::Inside && c.health < 0.45 {
                 if let Some(b) = self.b(c.place).filter(|b| b.kind != HOSPITAL) {
                     // Firefighters bring people out of ruins, the ambulance waits outside.
                     let trapped = b.damage.is_some() && b.integrity() < 0.97;
                     let (duty, target) = if trapped { (Fire, c.place) } else { (Medic, self.ph(i)) };
                     if trapped {
+                        called_fire.insert(target);
                         calls.push((duty,c.city,target,b.access,b.door));
                     } else if let Some(road)=self.medical_road(c.city,b.door,Some(b.access),&medical_nets) {
                         calls.push((duty,c.city,target,road,b.door));
@@ -1159,7 +1181,9 @@ impl World {
         let mut running: BTreeMap<(Duty, Handle), usize> = BTreeMap::new();
         let mut streets: BTreeMap<(Duty, u16), usize> = BTreeMap::new();
         for t in &self.services.fleet {
-            if !matches!(t.duty,Medic|Morgue|Funeral)||Self::claims_patient(t){
+            let retryable=matches!(t.duty,Medic|Morgue|Funeral)
+                || t.duty==Fire && assistance.contains(&t.target);
+            if !retryable || Self::claims_patient(t) {
                 *running.entry((t.duty, t.target)).or_default() += 1;
             }
             *streets.entry((t.duty, self.b(t.base).map_or(0, |b| b.city))).or_default() += 1;
@@ -1178,6 +1202,7 @@ impl World {
                 break;
             }
             let most = match duty {
+                Fire if assistance.contains(&target) && self.b(target).is_some_and(|b|b.fire<=0.0) => 1,
                 Fire => 2,
                 Haul => self.services.waste.get(&target).map_or(0, |w| w.left.div_ceil(CAPACITY).min(2) as usize),
                 _ => 1,
@@ -2133,22 +2158,44 @@ impl World {
             }
             Fire => {
                 let burning = self.b(h).is_some_and(|b| b.fire > 0.0);
-                let mut inside = vec![];
-                if self.b(h).is_some_and(|b| b.occupants > 0) && t.timer % 5 == 0 {
-                    inside = (0..self.people.len()).filter(|&i| {
-                        let c = &self.people[i];
-                        c.alive && c.state == State::Inside && c.place == h && (burning || c.health < 0.45)
-                    }).collect();
-                    inside.sort_by(|&a, &b| self.people[a].health.total_cmp(&self.people[b].health));
+                let mut trapped=Vec::new();
+                if t.timer%5==0 {
+                    let mut search=false;
+                    let mut route_cache=BTreeMap::new();
+                    if self.b(h).is_some_and(|b| b.occupants>0) {
+                        for (i,c) in self.people.iter().enumerate() {
+                            if !c.alive || c.state!=State::Inside || c.place!=h {continue;}
+                            if self.needs_indoor_rescue_cached(i,&mut route_cache) {
+                                trapped.push(i);
+                            } else if burning || c.health<0.45 {
+                                search=true;
+                            }
+                        }
+                    }
+                    // Preserve the two scene flags between scans and across
+                    // save/load. Bit 0 is the legacy interior search flag;
+                    // bit 1 is exterior assistance for an inaccessible path.
+                    t.step=(search as u8)|(((!trapped.is_empty()) as u8)<<1);
                 }
-                let waiting = !inside.is_empty() || t.timer % 5 != 0 && t.step == 1;
-                t.step = waiting as u8;
+                let waiting=t.step&1!=0;
+                let assisting=t.step&2!=0;
+                let mut staged=false;
                 let mut busy = false;
                 let alone = crew.len() == 1;
                 for (k, w) in crew.iter_mut().enumerate() {
-                    w.t += 1;
+                    w.t = w.t.saturating_add(1);
                     let post = s.at(6.1, bay + (1.6 - k as f32 * 2.4) * fwd);
                     match w.step {
+                        // If the ordinary route is unavailable, stay at a
+                        // real exterior post. Do not send a worker through a
+                        // missing floor or fabricate a path for a resident.
+                        0 | 9 if assisting && !burning && !waiting => {
+                            if self.walk(w.who,post) {
+                                w.step=0;
+                                staged=true;
+                                self.face(w.who,s.at(12.0,0.0));
+                            }
+                        }
                         // Somebody always holds the hose; a single person takes turns at the hose and inside.
                         0 | 9 => {
                             let turn = k > 0 || alone && (!burning || w.step == 9 && w.t > 240);
@@ -2212,7 +2259,18 @@ impl World {
                     }
                     busy |= matches!(w.step, 1..=3) || w.step >= CLIMB;
                 }
-                !burning && !busy && !waiting && t.timer > 30
+                // Request the actual resident's normal ordered evacuation,
+                // once contact is possible at the exterior scene. The
+                // resident route checker preserves an inaccessible journey
+                // until the declared route is reopened.
+                if assisting && staged && t.timer%5==0 {
+                    for i in trapped {
+                        if !self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {
+                            self.start_exit(i,0,Act::Shelter,true,0);
+                        }
+                    }
+                }
+                !burning && !busy && !waiting && !assisting && t.timer > 30
             }
             Medic | Morgue | Funeral => self.bearers(t, &mut crew, s, rear),
             Police => {
@@ -3561,5 +3619,83 @@ mod civilian_dispatch55_tests {
         assert_eq!(trip.base,base);
         assert_eq!(w.people[i].city,1);
         assert_eq!(w.cities[0].country,w.cities[1].country);
+    }
+}
+
+#[cfg(test)]
+mod civilian_assistance60_tests {
+    use super::*;
+
+    #[test]
+    fn healthy_occupants_with_unavailable_exit_request_one_service_and_leave_only_when_open() {
+        let mut w=World::new(128,60);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        assert_eq!(w.found_city(country,84,84,0),Some(1));
+        w.draw_road(10,20,75,20);
+        w.roads.rebuild(&w.map);
+        let base=w.place(FIRE,20,21,1,1.0).unwrap();
+        let home=w.place(POINT_TOWER,38,21,1,1.0).unwrap();
+        w.tick=w.hour_ticks()*9;
+        for seed in 0..6 {
+            let i=w.spawn(1,30.,true,1000+seed).unwrap();
+            w.people[i].job=base;
+            w.put_inside(i,base,Act::Work,100000);
+        }
+        let mut occupants=Vec::new();
+        for seed in 0..2 {
+            let i=w.spawn(1,30.,false,2000+seed).unwrap();
+            w.people[i].home=home;
+            w.put_inside(i,home,Act::Home,100000);
+            occupants.push((i,w.ph(i)));
+        }
+        // Only hand-authored neutral room availability metadata. The
+        // declared entrance level is unavailable, so no ordinary exit yet.
+        let g=w.b(home).unwrap().grid();
+        let layer=g.nx*g.nz;
+        let n=layer*g.floors;
+        let mut hp=vec![255;n];
+        hp[..layer].fill(0);
+        w.b_mut(home).unwrap().damage=Some(Box::new(Damage{
+            whole:n as u32*255,hp,glass:vec![0;n],glaze:0,
+        }));
+        assert!(occupants.iter().all(|&(i,_)|w.needs_indoor_rescue(i)&&w.people[i].health>=0.6));
+        w.dispatch();
+        let active=|w:&World|w.services.fleet.iter().filter(|t|t.duty==Fire&&t.target==home&&World::claims_patient(t)).count();
+        assert_eq!(active(&w),1,"healthy occupants must request one real assistance crew");
+        for _ in 0..5000 {
+            w.tick+=1;
+            w.update_people();
+            w.update_services();
+            assert!(active(&w)<=1,"more occupants must not spawn duplicate active crews");
+            if occupants.iter().all(|&(_,h)| w.indoor_journeys.get(&h).is_some_and(|j|j.phase==3)) {
+                break;
+            }
+        }
+        assert_eq!(active(&w),1,"the exterior assistance remains active while access is unavailable");
+        assert!(occupants.iter().all(|&(i,h)| w.people[i].state==State::Inside && w.ph(i)==h));
+        assert_eq!(w.b(home).unwrap().occupants,2);
+        assert_eq!(w.services.rescued,0,"no fabricated exit or treatment");
+        assert!(occupants.iter().all(|&(_,h)| w.indoor_journeys.get(&h).is_some_and(|j|j.phase==3)));
+        // The same resident and queued service survive reload, then the
+        // restored room data permits ordinary scheduled door movement.
+        w=World::load(&w.save()).unwrap();
+        assert_eq!(active(&w),1);
+        assert!(occupants.iter().all(|&(i,_)|w.people[i].state==State::Inside));
+        w.b_mut(home).unwrap().damage=None;
+        let mut left=BTreeSet::new();
+        for _ in 0..5000 {
+            w.tick+=1;
+            w.update_people();
+            w.update_services();
+            for &(i,h) in &occupants {
+                if w.people[i].state!=State::Inside||w.people[i].place!=home {left.insert(h);}
+            }
+            if left.len()==occupants.len() {break;}
+        }
+        assert!(occupants.iter().all(|&(i,h)|w.ph(i)==h&&w.people[i].alive));
+        assert_eq!(left.len(),occupants.len(),"each original resident actually crosses the door, though a restored home can be visited again");
+        assert_eq!(w.services.rescued,2);
     }
 }

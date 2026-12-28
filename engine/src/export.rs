@@ -8,6 +8,7 @@ use crate::world::World;
 use std::fmt::Write;
 
 pub const HEADER: usize = 32;
+pub const OCCUPANT_WORDS: usize = 9;
 
 /// What the camera sees; people outside of it are still simulated, just not uploaded.
 pub struct View {
@@ -129,24 +130,31 @@ impl World {
             Some(c) => self.map.idx((c.x / CELL) as i32, (c.z / CELL) as i32).map_or(0, |i| self.map.building[i]),
             None => self.map.idx((v.x / CELL) as i32, (v.z / CELL) as i32).filter(|_| v.near > 0.0).map_or(0, |i| self.map.building[i]),
         };
-        let mut guests = 0;
-        if let Some(b) = self.buildings.get(looked.wrapping_sub(1) as usize).filter(|b| b.occupants > 0) {
-            let place = handle(looked as usize - 1, b.gen);
-            for i in 0..self.people.len() {
-                let c = &self.people[i];
-                if c.alive && c.state == State::Inside && c.place == place && guests < 380 {
-                    // Families keep to their own flat, guests to the flat of the friend.
-                    let own = if c.home == place { Some(i) } else { self.hosts.get(&self.ph(i)).filter(|_| c.act == Act::Visit).map(|&h| slot(h)) };
-                    let flat = own.map_or(0, |k| self.flat(k) as u32 % 4095 + 1);
-                    let c = &self.people[i];
-                    let child = ((self.age(c) < 14.0) as u32) << 30 | flat;
-                    out.extend([handle(i, c.gen), if c.goal != 0 { 12 } else { c.act as u32 }, (c.seed & 0xfff) << 12 | child | (!c.male as u32) << 31]);
-                    guests += 1;
-                }
+        // All actual occupants of the focused building, plus moving occupants of nearby buildings.
+        // This also works while standing outside a door, not only after the camera is inside.
+        let place = self.buildings.get(looked.wrapping_sub(1) as usize).filter(|b|b.alive && b.floors>0).map(|b|handle(looked as usize-1,b.gen)).unwrap_or(0);
+        let mut places=std::collections::BTreeSet::new();
+        if place!=0 {places.insert(place);}
+        if v.near>0.0 {
+            for (&h,_) in &self.indoor_journeys {
+                if let Some(c)=self.p(h).filter(|c|c.state==State::Inside && (c.x-v.x).hypot(c.z-v.z)<=v.near+36.0) {if self.b(c.place).is_some_and(|b|b.floors>0) {places.insert(c.place);}}
             }
         }
+        let people: Vec<_>=if places.is_empty() {Vec::new()} else {self.people.iter().enumerate().filter(|(_,c)|c.alive && c.state==State::Inside && places.contains(&c.place)).map(|(i,_)|i).collect()};
+        let guests=people.len();
+        for i in people {
+            let c=&self.people[i]; let h=self.ph(i); let place=c.place; let act=c.act;
+            let own=if c.home==place {Some(i)} else {self.hosts.get(&h).filter(|_|act==Act::Visit).map(|&h|slot(h))};
+            let flat=own.map_or(0,|k|self.flat(k) as u32%4095+1);
+            let journey=self.indoor_journeys.get(&h).copied();
+            let floor=journey.map_or_else(||self.indoor_floor(i,place),|j|j.floor);
+            let c=&self.people[i];
+            let info=(c.seed&0xfff)<<12 | ((self.age(c)<14.0) as u32)<<30 | flat | (!c.male as u32)<<31;
+            let (phase,start,end,from)=journey.map_or((0,0,0,1.0),|j|(j.phase as u32,j.start,j.end,j.from));
+            out.extend([h,act as u32,info,slot(place) as u32+1,phase,start,end,bits(from),floor as u32]);
+        }
         out[25] = looked;
-        out[26] = guests;
+        out[26] = guests as u32;
         out[0] = tick;
         out[1] = self.day() as u32;
         out[2] = bits(self.hour());

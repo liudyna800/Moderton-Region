@@ -256,3 +256,24 @@ test('a room without its ceiling is lit by a neighbour, then by a temporary bulb
   console.log('lit by a neighbour',borrowed,'of',hung);
   assert.ok(borrowed>hung*.8);
 });
+
+test('actual resident walks from front door up the stairs and back out during evacuation', async () => {
+  const {Occupants}=await bundle('occupants.ts');
+  const b=buildings.find(q=>q.floors>=4&&Interior.of(q)?.top>=2), i=Interior.of(b), g=new Occupants();
+  const record=(phase,start,end,from)=>{const u=Uint32Array.of(123,2,0,b.slot+1,phase,start,end,0,2);new Float32Array(u.buffer)[7]=from;return u;};
+  g.sync(b,record(1,0,100,0),0);
+  const p=g.people.get(123), [x,z]=i.front();
+  assert.ok(Math.hypot(p.x-x,p.z-z)<0.0001);assert.equal(p.y,b.y);
+  let rose=false, last=[p.x,p.y,p.z];
+  for(let n=1;n<=100;n++){g.update(0,n);const q=[p.x,p.y,p.z];assert.ok(Math.hypot(...q.map((v,k)=>v-last[k]))<2);rose||=p.y>b.y+0.5;last=q;}
+  assert.ok(rose);assert.ok(p.y>=b.y+3);
+  g.sync(b,record(3,100,200,1),100);assert.deepEqual([p.x,p.y,p.z],last);
+  for(let n=101;n<=200;n++){g.update(0,n);const q=[p.x,p.y,p.z];assert.ok(Math.hypot(...q.map((v,k)=>v-last[k]))<2);last=q;}
+  assert.ok(Math.hypot(p.x-x,p.z-z)<0.0001);assert.ok(Math.abs(p.y-b.y)<0.0001);
+});
+
+test('the indoor renderer does not truncate a building roster with over 400 actual residents', async()=>{
+ const {Occupants}=await bundle('occupants.ts'); const b=buildings.find(q=>q.floors>=4&&Interior.of(q)?.top>=2),g=new Occupants();
+ const records=new Uint32Array(421*9);for(let n=0;n<421;n++){records.set([n+1,0,0,b.slot+1,0,0,0,0,0],n*9);}
+ g.sync(b,records,0);assert.equal(g.people.size,421);assert.equal(g.count,421);assert.equal(new Set(Array.from({length:g.count},(_,i)=>g.words[i*7+4])).size,421);
+});

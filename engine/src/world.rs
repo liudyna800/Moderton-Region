@@ -28,6 +28,8 @@ pub struct World {
     #[serde(skip)]
     pub talks: BTreeMap<Handle, (Handle, u32, u32)>,
     #[serde(skip)]
+    pub indoor_journeys: BTreeMap<Handle, crate::people::IndoorJourney>,
+    #[serde(skip)]
     pub(crate) pedestrian_cells: BTreeMap<usize, Vec<u32>>,
     #[serde(skip)]
     pub(crate) service_cells: BTreeMap<usize, Vec<usize>>,
@@ -92,6 +94,7 @@ impl World {
             flats: BTreeMap::new(),
             hosts: BTreeMap::new(),
             talks: BTreeMap::new(),
+            indoor_journeys: BTreeMap::new(),
             pedestrian_cells: BTreeMap::new(),
             service_cells: BTreeMap::new(),
             cfg: Config::default(),
@@ -480,8 +483,8 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x18" } else { b"MDRE\x17" }).to_vec();
-        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion(), &self.flats, &self.hosts, &self.talks)).expect("world is serialisable"));
+        let mut out = (if self.frontier { b"MDRE\x1a" } else { b"MDRE\x19" }).to_vec();
+        out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion(), &self.flats, &self.hosts, &self.talks, &self.indoor_journeys)).expect("world is serialisable"));
         out
     }
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
@@ -489,10 +492,11 @@ impl World {
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
         // 0.0.28 forgot how fast the trucks were going.
-        let talks = bytes.starts_with(b"MDRE\x17") || bytes.starts_with(b"MDRE\x18");
+        let indoors = bytes.starts_with(b"MDRE\x19") || bytes.starts_with(b"MDRE\x1a");
+        let talks = indoors || bytes.starts_with(b"MDRE\x17") || bytes.starts_with(b"MDRE\x18");
         let flats = talks || bytes.starts_with(b"MDRE\x15") || bytes.starts_with(b"MDRE\x16");
         let motion = flats || bytes.starts_with(b"MDRE\x13") || bytes.starts_with(b"MDRE\x14");
-        let rules = bytes.strip_prefix(b"MDRE\x17").or_else(|| bytes.strip_prefix(b"MDRE\x18")).or_else(|| bytes.strip_prefix(b"MDRE\x15")).or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
+        let rules = bytes.strip_prefix(b"MDRE\x19").or_else(|| bytes.strip_prefix(b"MDRE\x1a")).or_else(|| bytes.strip_prefix(b"MDRE\x17")).or_else(|| bytes.strip_prefix(b"MDRE\x18")).or_else(|| bytes.strip_prefix(b"MDRE\x15")).or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
         let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
@@ -514,7 +518,10 @@ impl World {
                     let ((homes, hosts), rest): ((BTreeMap<Handle, (Handle, u16)>, BTreeMap<Handle, Handle>), &[u8]) = postcard::take_from_bytes(rest).map_err(|_| "damaged save")?;
                     (world.flats, world.hosts) = (homes, hosts);
                     if talks {
-                        world.talks = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
+                        if indoors {
+                            let (talks, journeys) = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
+                            world.talks=talks; world.indoor_journeys=journeys;
+                        } else {world.talks = postcard::from_bytes(rest).map_err(|_| "damaged save")?;}
                     }
                 }
                 world.restore_motion(&speeds);
@@ -548,7 +555,7 @@ impl World {
             world.restore_sites();
             world
         };
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18");
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18") || bytes.starts_with(b"MDRE\x1a");
         if traffic.is_some() {
             w.repair_legacy_traffic();
         } else if rules.is_none() {
@@ -584,6 +591,15 @@ impl World {
             let i = i as usize;
             if w.map.building[i] == 0 && !w.map.road[i] {
                 w.map.kind[i] = terrain::RUBBLE;
+            }
+        }
+        if !indoors {
+            for i in 0..w.people.len() {
+                let c=&w.people[i];
+                if c.alive && c.state==State::Inside && c.goal!=0 && c.wake>w.tick {
+                    let (h,end)=(w.ph(i),c.wake); let floor=w.indoor_floor(i,c.place);
+                    w.indoor_journeys.insert(h,crate::people::IndoorJourney{phase:2,start:w.tick,end,from:1.0,floor});
+                }
             }
         }
         w.prune_talks();

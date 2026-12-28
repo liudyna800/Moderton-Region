@@ -11,7 +11,7 @@ import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, 
 import { MeshWriter } from './mesh';
 import * as models from './models';
 import { P, Particles } from './particles';
-import { AGENT_WORDS, CELL, CHUNK, DEBRIS_WORDS, EVENT_WORDS, EventKind, HEADER, PROJECTILE_WORDS, type Frame, type GameEvent } from './protocol';
+import { AGENT_WORDS, OCCUPANT_WORDS, CELL, CHUNK, DEBRIS_WORDS, EVENT_WORDS, EventKind, HEADER, PROJECTILE_WORDS, type Frame, type GameEvent } from './protocol';
 import * as S from './shaders';
 
 export type Quality = 'low' | 'medium' | 'high';
@@ -54,7 +54,18 @@ export class Renderer {
 
   /** People are drawn slightly larger in the pixel view, or they would be lost between the houses. */
   private big = 1;
-  readonly occupants = new Occupants();
+  private readonly noOccupants = new Occupants();
+  private readonly occupantGroups = new Map<number, Occupants>();
+  private focusSlot = -1;
+  get occupants(): Occupants { return this.occupantGroups.get(this.focusSlot) ?? this.noOccupants; }
+  syncOccupants(slot:number, list:Uint32Array,tick:number):void {
+    this.focusSlot=slot;
+    const groups=new Map<number,number[]>();
+    for(let k=0;k<list.length;k+=OCCUPANT_WORDS){const at=list[k+3]-1;let g=groups.get(at);if(!g)groups.set(at,g=[]);for(let j=0;j<OCCUPANT_WORDS;j++)g.push(list[k+j]);}
+    for(const k of this.occupantGroups.keys())if(!groups.has(k))this.occupantGroups.delete(k);
+    for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick);}
+  }
+  updateOccupants(dt:number,tick:number):void {for(const [slot,g] of this.occupantGroups)g.update(dt,tick,slot===this.focusSlot||this.open.includes(slot));}
   private occupantVbo: WebGLBuffer | null = null;
   private occupantVao: WebGLVertexArrayObject | null = null;
   /** Rooms of the buildings next to the camera. */
@@ -196,7 +207,7 @@ export class Renderer {
     for (const b of this.buildings.values()) this.freeWreck(b);
     this.buildings.clear();
     this.waiting.clear(); this.baking.clear();
-    this.occupants.clear();
+    this.occupantGroups.clear(); this.noOccupants.clear(); this.focusSlot=-1;
     for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
     this.rooms.clear();
     this.smokers.clear();
@@ -528,8 +539,9 @@ export class Renderer {
     this.base.fill(0);
     this.open.forEach((slot, k) => {
       const b = slot < 0 ? undefined : this.buildings.get(slot), i = b && Interior.of(b);
-      if (!i || this.occupants.place !== slot) return;
-      this.occupants.lit(this.from[k], this.lit, k * 6);
+      const occupants=this.occupantGroups.get(slot);
+      if (!i || !occupants) return;
+      occupants.lit(this.from[k], this.lit, k * 6);
       this.plan.set([i.x0, i.z0, 1 / i.sx, 1 / i.sz], k * 4);
       this.base.set([b.y, i.nx, 1, 0], k * 4);
     });
@@ -550,7 +562,7 @@ export class Renderer {
       const i = Interior.of(b);
       if (!i) continue;
       const leaves = i.leaves(from, from + 2);
-      this.occupants.swing(leaves, this.lapse, cam.mode === 'person' ? cam.eye : null, this.shut, b.y);
+      (this.occupantGroups.get(b.slot)??this.noOccupants).swing(leaves, this.lapse, cam.mode === 'person' ? cam.eye : null, this.shut, b.y);
       i.writeLeaves(m, leaves);
     }
     if (!m.count) return;
@@ -993,7 +1005,7 @@ export class Renderer {
     this.drawLeaves(cam);
     common(this.programs.agent);
     this.drawAgents(this.programs.agent, cam.vp, hide, [0, 1, 2, 3]);
-    this.drawOccupants(this.programs.agent, cam.vp, hide);
+    for(const g of this.occupantGroups.values()) this.drawOccupants(this.programs.agent, cam.vp, hide,g);
     this.bindWorld(common(this.programs.prop));
     this.looseObjects(this.programs.prop, cam.vp);
     this.drawOccupants(this.programs.agent, cam.vp, hide, this.fleet);

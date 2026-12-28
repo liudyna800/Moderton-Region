@@ -8,6 +8,22 @@ pub(crate) const WALK: f32 = 0.2;
 pub const WAGE: f64 = 60.0;
 
 
+/// Door-to-room progress is simulated on the same clock as the citizen, including away from the camera.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct IndoorJourney {
+    pub phase: u8, // 1 entering, 2 leaving, 3 evacuating
+    pub start: u32,
+    pub end: u32,
+    pub from: f32, // fraction of the door-to-room route at the start
+    pub floor: u8,
+}
+impl IndoorJourney {
+    pub fn progress(&self, tick: u32) -> f32 {
+        let t = (tick.saturating_sub(self.start) as f32 / self.end.saturating_sub(self.start).max(1) as f32).clamp(0.0,1.0);
+        self.from + (if self.phase == 1 { 1.0 } else { 0.0 } - self.from) * t
+    }
+}
+
 struct Look {
     offset: f32,
     speed: f32,
@@ -98,6 +114,7 @@ impl World {
     }
 
     fn enter(&mut self, i: usize, b: Handle, door: (f32, f32), act: Act, ticks: u32) {
+        self.indoor_journeys.remove(&self.ph(i));
         self.part(i);
         self.cancel_drive(i);
         self.release_lane(i);
@@ -129,6 +146,7 @@ impl World {
 
     /// Takes a person out of the building they are in; does nothing outdoors.
     pub fn leave(&mut self, i: usize) {
+        self.indoor_journeys.remove(&self.ph(i));
         let (place, act, inside) = {
             let c = &self.people[i];
             (c.place, c.act, c.state == State::Inside)
@@ -218,10 +236,73 @@ impl World {
         self.free_people.push(i as u32);
     }
 
+    /// The flat index and building size determine a stable destination floor; the web plan resolves the exact room.
+    pub(crate) fn indoor_floor(&mut self, i: usize, h: Handle) -> u8 {
+        let Some(b)=self.b(h) else {return 0};
+        let (floors,per)=(b.floors.max(1), b.w as u16*b.d as u16);
+        let c=&self.people[i];
+        let own=if c.home==h {Some(i)} else {self.hosts.get(&self.ph(i)).filter(|_|c.act==Act::Visit).map(|&h|slot(h))};
+        if let Some(owner)=own {return (self.flat(owner)/per.max(1)).min(floors as u16-1) as u8;}
+        (hash(c.seed ^ h) % floors as u32) as u8
+    }
+    fn indoor_time(&self, h: Handle, floor: u8) -> u32 {
+        self.b(h).map_or(30, |b| 22 + (b.w as u32+b.d as u32)*8 + floor as u32*48)
+    }
+    fn start_entry(&mut self,i:usize,h:Handle) {
+        let floor=self.indoor_floor(i,h);
+        let duration=self.indoor_time(h,floor);
+        let end=self.tick.saturating_add(duration);
+        let wake=self.people[i].wake.saturating_add(duration);
+        self.indoor_journeys.insert(self.ph(i),IndoorJourney{phase:1,start:self.tick,end,from:0.0,floor});
+        self.schedule(i,wake);
+    }
+    pub(crate) fn start_exit(&mut self,i:usize,to:Handle,act:Act,evac:bool,after:u32)->u32 {
+        let h=self.people[i].place; let me=self.ph(i);
+        let old=self.indoor_journeys.get(&me).copied();
+        if old.is_some_and(|j| j.phase==3) {return old.unwrap().end;}
+        let floor=old.map_or_else(||self.indoor_floor(i,h),|j|j.floor);
+        let from=old.map_or(1.0,|j|j.progress(self.tick));
+        let duration=((self.indoor_time(h,floor) as f32 * from / if evac {1.5} else {1.0}).ceil() as u32).max(4);
+        let end=self.tick.saturating_add(duration).max(after);
+        self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start:self.tick,end,from,floor});
+        self.people[i].goal=to; self.people[i].leg=act as u16;
+        self.schedule(i,end); end
+    }
+    /// Evacuate real residents, not a generated crowd. Everyone remains counted inside until they reach the door.
+    pub fn evacuate_building(&mut self,i:usize) -> usize {
+        if !self.buildings.get(i).is_some_and(|b|b.alive && b.floors>0 && b.occupants>0) {return 0;}
+        let h=self.bh(i);
+        let mut people:Vec<_>=self.people.iter().enumerate().filter(|(_,p)|p.alive && p.state==State::Inside && p.place==h).map(|(i,_)|i).collect();
+        // People closer to the ground get priority. The entrance is a queue, not a teleport point.
+        people.sort_by_key(|&k|{let floor=self.indoor_journeys.get(&self.ph(k)).map(|j|j.floor).unwrap_or((hash(self.people[k].seed ^ h)%self.buildings[i].floors.max(1) as u32) as u8);(floor,k)});
+        let mut next=self.tick; let mut count=0;
+        for k in people {
+            if self.indoor_journeys.get(&self.ph(k)).is_some_and(|j|j.phase==3) {continue;}
+            next=self.start_exit(k,0,Act::Shelter,true,next.saturating_add(4)); count+=1;
+        }
+        count
+    }
+    fn exit_to_street(&mut self,i:usize,evac:bool) {
+        let place=self.people[i].place;
+        let point=self.b(place).map(|b|self.doorstep(b));
+        self.leave(i);
+        let c=&mut self.people[i];
+        if let Some((x,z))=point {(c.x,c.z)=(x,z);}
+        c.state=State::Moving; c.ride=Ride::Foot; c.goal=0; c.path.clear(); c.leg=0; c.wake=0;
+        if evac {c.act=Act::Shelter;}
+        if !self.movers.contains(&(i as u32)) {self.movers.push(i as u32);}
+        if evac {
+            self.services.rescued+=1;
+            self.collapse_person(i);
+            if self.people[i].state==State::Moving {self.take_cover(i,None);}
+        }
+    }
+
     // ---- update --------------------------------------------------------------------------
 
     pub fn update_people(&mut self) {
         self.index_pedestrians();
+        self.indoor_journeys.retain(|_,j|j.phase!=1 || j.end>self.tick);
         self.prune_talks();
         self.meet();
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
@@ -232,7 +313,9 @@ impl World {
             if !c.alive || c.state != State::Inside {
                 continue;
             }
-            if c.wake == self.tick && c.goal != 0 {
+            if c.wake == self.tick && self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|j.phase==3) {
+                self.exit_to_street(i as usize,true);
+            } else if c.wake == self.tick && c.goal != 0 {
                 self.depart(i as usize);
             } else if c.wake == self.tick {
                 self.finish_activity(i as usize);
@@ -719,6 +802,7 @@ impl World {
 
     /// Sends a person to a building along the streets.
     pub fn go(&mut self, i: usize, to: Handle, act: Act) {
+        if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {return;}
         self.part(i);
         let Some((access, door)) = self.b(to).map(|b| (b.access as usize, b.door)) else { return };
         let (inside, place) = (self.people[i].state == State::Inside, self.people[i].place);
@@ -728,15 +812,9 @@ impl World {
             self.enter(i, to, door, act, ticks);
             return;
         }
-        // First down the stairs and through the hall to the front door; the errand waits in `goal`.
-        let way = self.b(place).filter(|b| inside && b.floors > 0).map(|b| {
-            let floor = hash(self.people[i].seed) % b.floors as u32;
-            (20 + floor * 12).min(140) / if act == Act::Shelter { 2 } else { 1 }
-        });
-        if let Some(way) = way.filter(|_| self.people[i].goal != to) {
-            self.people[i].goal = to;
-            self.people[i].leg = act as u16;
-            self.schedule(i, self.tick + way);
+        // The citizen is still in the building during the descent; only the door crossing changes occupancy.
+        if inside && self.b(place).is_some_and(|b|b.floors>0) && self.people[i].goal != to {
+            self.start_exit(i,to,act,false,0);
             return;
         }
         let from = if inside {
@@ -769,7 +847,10 @@ impl World {
             .unwrap_or_default();
         if path.is_empty() && start != Some(access) {
             self.people[i].goal = 0; self.people[i].path.clear(); self.people[i].leg = 0;
-            if inside { self.schedule(i, self.tick + 120 + (self.people[i].seed % 90)); }
+            if inside {
+                if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==2 && j.end<=self.tick) {self.exit_to_street(i,false);}
+                else {self.schedule(i, self.tick + 120 + (self.people[i].seed % 90));}
+            }
             return;
         }
         self.leave(i);
@@ -807,7 +888,7 @@ impl World {
         if self.b(to).is_some() {
             self.go(i, to, act);
         } else {
-            self.people[i].goal = 0;
+            self.exit_to_street(i,false);
             self.decide(i);
         }
     }
@@ -822,6 +903,7 @@ impl World {
         }
         let ticks = self.duration(i, act);
         self.enter(i, to, door, act, ticks);
+        if self.b(to).is_some_and(|b|b.floors>0 && b.progress>=1.0) {self.start_entry(i,to);}
     }
 
     fn duration(&mut self, i: usize, act: Act) -> u32 {
@@ -1095,6 +1177,7 @@ impl World {
             }
         }
         let (home, job) = (self.people[i].home, self.people[i].job);
+        let home=if self.b(home).is_some_and(|b|b.fire<=0.0 && b.integrity()>=0.55) {home} else {0};
         if self.people[i].hunger > 0.5 {
             self.share_meals(i);
         }

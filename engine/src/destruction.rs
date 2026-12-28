@@ -529,6 +529,7 @@ impl World {
             self.burning.insert(i as u32);
             let (x, z) = self.center_of(i);
             self.emit(Event::Fire, x, self.buildings[i].y, z, i as f32, seconds, 0.0);
+            self.evacuate_building(i);
         }
     }
 
@@ -548,6 +549,7 @@ impl World {
                 }
             }
         }
+        if self.buildings[i].integrity()<0.65 {self.evacuate_building(i);}
     }
 
     fn throw_module(&mut self, at: [f32; 3], vel: [f32; 3], style: u8, g: &Grid) {

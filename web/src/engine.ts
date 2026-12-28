@@ -2,7 +2,7 @@ import { Camera, type CameraMode } from './camera';
 import { INSET, Interior, type Solid } from './interior';
 import { Controls } from './controls';
 import { clamp, lerp, norm, type Vec3 } from './math';
-import { CELL, FRAME_MS, HEADER, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
+import { CELL, FRAME_MS, HEADER, OCCUPANT_WORDS, type Frame, type FromWorker, type GameEvent, type ToWorker, type WorldOptions } from './protocol';
 import { Renderer } from './renderer';
 import { Sound } from './audio';
 import { Requests } from './lifecycle';
@@ -345,8 +345,8 @@ export class ModertonEngine {
     this.current = f;
     this.send({ type: 'consumed' });
     r.apply(f);
-    const at = f.length - f.words[26] * 3;
-    r.occupants.sync(r.buildings.get(f.words[25] - 1), f.words.subarray(at, f.length), performance.now() / 1000);
+    const at = f.length - f.words[26] * OCCUPANT_WORDS;
+    r.syncOccupants(f.words[25]-1,f.words.subarray(at,f.length),f.words[0]);
     for (const e of r.readEvents(f)) { r.effect(e); this.sound.event(e, this.camera); this.onEvent(e); }
     const s = this.status, u = f.words, v = new Float32Array(u.buffer, 0, HEADER);
     s.tick = u[0]; s.day = u[1]; s.hour = v[2]; s.people = u[3]; s.outdoors = u[11]; s.births = u[13]; s.deaths = u[14]; s.vehicles = u[27];
@@ -381,7 +381,7 @@ export class ModertonEngine {
     }
     const alpha = clamp(this.alpha, 0, 1);
     this.controls.update(dt);
-    if (this.speedValue) this.renderer.occupants.update(dt);
+    if (this.current) this.renderer.updateOccupants(this.speedValue?dt:0,this.current.words[0]+(this.speedValue?alpha*this.current.ticks:0));
     if (this.camera.mode === 'person') this.personCamera(dt);
     this.view(now);
     this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? (this.current?.words[28] || this.followId) : 0);

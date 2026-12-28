@@ -790,20 +790,6 @@ impl World {
         self.services.bodies.insert(self.ph(i), Body { city: c.city, at, road, violent, tick: self.tick });
     }
 
-    /// Someone carried out of a building.
-    fn carry_out(&mut self, i: usize, at: (f32, f32)) {
-        self.leave(i);
-        let wake = self.tick + 4000;
-        let c = &mut self.people[i];
-        (c.x, c.z) = at;
-        c.state = State::Hurt;
-        c.goal = 0;
-        c.path.clear();
-        c.ride = Ride::Foot;
-        c.wake = wake;
-        self.movers.push(i as u32);
-    }
-
     fn set_free(&mut self, h: Handle) {
         if let Some(c) = self.p_mut(h).filter(|c| matches!(c.state, State::Duty | State::Transit | State::Hurt)) {
             c.state = State::Moving;
@@ -1734,33 +1720,9 @@ impl World {
                                 (c.x, c.z) = gate;
                             }
                             w.step = 0;
-                            // Those who can walk are shown the way out, one casualty is carried.
-                            let mut shown = 0;
-                            for &i in &inside {
-                                if self.people[i].state != State::Inside {
-                                    continue;
-                                }
-                                let door = gate;
-                                if self.people[i].health < 0.45 {
-                                    if w.carry == 0 {
-                                        self.carry_out(i, door);
-                                        self.services.rescued += 1;
-                                        (w.carry, w.step, w.t) = (STRETCHER, 3, 0);
-                                        t.load = self.ph(i);
-                                        break;
-                                    }
-                                } else if shown < 5 {
-                                    self.leave(i);
-                                    let c = &mut self.people[i];
-                                    (c.x, c.z) = door;
-                                    c.state = State::Moving;
-                                    c.goal = 0;
-                                    c.path.clear();
-                                    self.movers.push(i as u32);
-                                    self.services.rescued += 1;
-                                    shown += 1;
-                                }
-                            }
+                            // The occupants already have ordered routes through the building.
+                            // Never spawn them directly on the kerb when the crew reaches the door.
+                            self.evacuate_building(slot(h));
                         }
                         3 => {
                             let to = s.at(5.6, bay + (6.5 + k as f32 * 1.4) * fwd);
@@ -1887,7 +1849,8 @@ impl World {
             if medic {
                 let i = slot(h);
                 if indoors {
-                    self.carry_out(i, to);
+                    self.start_exit(i,0,Act::Shelter,true,0);
+                    return false;
                 }
                 let c = &mut self.people[i];
                 c.health = (c.health + 0.2).min(1.0);

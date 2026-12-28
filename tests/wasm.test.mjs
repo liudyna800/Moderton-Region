@@ -21,7 +21,7 @@ test('snapshot layout matches the renderer', async () => {
   const s = sim.snapshot(view).slice();
   const agents = s[4] + s[5] + s[6] + s[7];
   assert.ok(agents > 0);
-  assert.equal(s.length, 32 + agents * 6 + s[8] * 8 + s[9] * 12 + s[10] * 7 + s[26] * 3);
+  assert.equal(s.length, 32 + agents * 6 + s[8] * 8 + s[9] * 12 + s[10] * 7 + s[26] * 9);
   const world = sim.describe(0, 0);
   assert.equal(s[3], world.population);
   assert.equal(s[27], world.vehicles);

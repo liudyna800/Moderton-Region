@@ -611,3 +611,57 @@ fn pedestrians_cannot_enter_parked_car_but_can_leave_existing_overlap() {
     assert!(!w.pedestrian_clear(side(0.8),side(0.6)));
     assert!(w.pedestrian_clear(side(1.4),side(1.5)));
 }
+
+#[test]
+fn evacuation_preserves_real_people_and_drains_through_the_front_door() {
+    let mut w=world(1,1,600);
+    w.cfg.auto_growth=false;
+    let i=w.buildings.iter().position(|b|b.alive && b.floors>=3).expect("multistorey building");
+    let h=w.bh(i);
+    for k in 0..32 {w.put_inside(k,h,Act::Home,5000);}
+    let occupants:Vec<_>=w.people.iter().enumerate().filter(|(_,p)|p.alive&&p.state==State::Inside&&p.place==h).map(|(k,_)|w.ph(k)).collect();
+    assert_eq!(w.buildings[i].occupants as usize,occupants.len());
+    w.buildings[i].fire=20.0; // Standing building: test the evacuation alone, not fire damage.
+    assert_eq!(w.evacuate_building(i),occupants.len());
+    assert_eq!(w.evacuate_building(i),0,"scheduling twice must not duplicate people");
+    let first=occupants.iter().map(|h|w.indoor_journeys[h].end).min().unwrap();
+    let last=occupants.iter().map(|h|w.indoor_journeys[h].end).max().unwrap();
+    assert!(last>first); assert!(first>w.tick);
+    let mut w=World::load(&w.save()).unwrap();
+    assert_eq!(w.indoor_journeys.len(),occupants.len());
+    while w.tick+1<first {w.tick+=1;w.update_people();}
+    assert!(occupants.iter().all(|&h|w.p(h).is_some_and(|p|p.state==State::Inside&&p.place==w.bh(i))));
+    let mut released=std::collections::BTreeSet::new();
+    while w.tick<last {
+        w.tick+=1;w.update_people();
+        for &h in &occupants {if w.p(h).is_some_and(|p|p.state!=State::Inside || p.place!=w.bh(i)){released.insert(h);}}
+    }
+    assert_eq!(released.len(),occupants.len());
+    assert!(occupants.iter().all(|&h|!w.indoor_journeys.contains_key(&h)||w.p(h).is_some_and(|p|p.place!=w.bh(i))));
+    assert_eq!(w.buildings[i].occupants,0);
+    for h in released {let k=slot(h) as u32;assert!(w.movers.iter().filter(|&&x|x==k).count()<=1);}
+}
+
+#[test]
+fn indoor_snapshot_has_every_resident_even_above_old_380_limit() {
+    let mut w=world(1,1,600);
+    let i=w.buildings.iter().position(|b|b.alive && b.floors>=3).unwrap();let h=w.bh(i);
+    for k in 0..420 {w.put_inside(k,h,Act::Home,5000);}
+    let p=w.ph(0); let (x,z)=w.buildings[i].door;
+    let mut out=vec![];let view=View{x,z,dx:0.0,dz:0.0,near:100.0,far:300.0,follow:p,limit:10000};
+    w.snapshot(&view,&mut out);
+    assert_eq!(out[26],w.buildings[i].occupants as u32);
+    assert!(out[26]>=420);
+    let at=out.len()-out[26] as usize*moderton_engine::export::OCCUPANT_WORDS;
+    let ids:std::collections::BTreeSet<_>=out[at..].chunks_exact(moderton_engine::export::OCCUPANT_WORDS).map(|r|r[0]).collect();
+    assert_eq!(ids.len(),out[26] as usize);
+}
+
+#[test]
+fn mid_entry_evacuation_reverses_the_same_progress() {
+    use moderton_engine::people::IndoorJourney;
+    let enter=IndoorJourney{phase:1,start:100,end:200,from:0.0,floor:4};
+    assert_eq!(enter.progress(150),0.5);
+    let exit=IndoorJourney{phase:3,start:150,end:180,from:enter.progress(150),floor:4};
+    assert_eq!(exit.progress(150),0.5);assert_eq!(exit.progress(165),0.25);assert_eq!(exit.progress(180),0.0);
+}

@@ -43,7 +43,7 @@ export interface Building {
 /** Facade flags of a sooty wall with a broken pane into a dark room. */
 const OPENING = 1 << 26 | 1 << 25 | 2;
 /** Keeps the bays of the ground floor by the entrance apart from the storeys above. */
-const FRONT = 1 << 27;
+const FRONT = 1 << 7;
 
 export const enum Mat { Wall, Roof, Tiles, Interior, Concrete, Stripes, Metal, Curtain, Shopfront, Sign, Wood, Glow, Render = 19, Paving, Fracture }
 
@@ -140,16 +140,20 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     if (!(v & 1) || beside && !(far && beside === 128)) return -1;
     // Rooms are not drawn from afar: an empty dark opening instead.
     if (far && (beside || inside?.breached(z * nx + x, y, side))) return OPENING;
-    if ((b.scars[y * layer + z * nx + x] & (4 << side)) && (v >> 3 & 15) === 15) return 256 + j * 512 + 128;
+    if ((b.scars[y * layer + z * nx + x] & (4 << side)) && (v >> 3 & 15) === 15) return far ? OPENING : 256 + j * 512 + 128;
     if (inside?.breached(z * nx + x, y, side)) return 128 + j * 512;
-    if (y === 0 && side === b.side && inside?.entry === z * nx + x) return far ? 64 | FRONT : 32;
+    if (y === 0 && side === b.side && inside?.entry === z * nx + x) return 32;
     const c = z * nx + x;
     if (inside?.blank(c, y)) return 64;
     const blown = inside?.blown(c, y, side);
     const clean = !!((b.works?.[y * layer + c] ?? 0) & 7), soot = !clean && (inside?.charred(c, y) || (y > 0 && inside?.charred(c, y - 1)));
-    if (far) return (front && y === 0 && side === b.side ? FRONT : 0) | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[c + y * layer] >> (side * 2)) & 3);
+    // Both meshes use the same window materials and room palette. Keep the far
+    // merge key sensitive to appearance (including the facing shopfront).
+    let info = inside?.behind(c, y, side) ?? 0;
+    // The distant shell has no exposed room mesh to discard into.
+    if (far && (info >> 12 & 7) === 7) info &= 4095;
     const turn = corner(x, y, z, side);
-    return (blown ? 1 << 24 : 0) | (turn & 7) << 27 | (turn >> 3) << 23 | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | (inside?.behind(c, y, side) ?? 0) << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
+    return (far && front && y === 0 && side === b.side ? FRONT : 0) | (blown ? 1 << 24 : 0) | (turn & 7) << 27 | (turn >> 3) << 23 | (soot ? 1 << 25 : 0) | (torn && inside?.unlit(c, y) ? 1 << 26 : 0) | info << 8 | (clean ? 0 : (v >> 1) & 3) << 2 | ((b.glass[y * layer + z * nx + x] >> (side * 2)) & 3);
   };
   const cover = (j: number, y: number, z: number, up: boolean): number => {
     if (inside?.slab(z * nx + j, up ? y + 1 : y)) return far && up && has(j, y, z) && !has(j, y + 1, z) ? 3 : 0;
@@ -159,12 +163,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   /** Facade of the bays `k` to `e` and the storeys `y` to `end`. */
   const panel = (side: number, line: number, k: number, e: number, y: number, end: number, v: number): void => {
     const lo = y0 + y * FLOOR, hi = y0 + end * FLOOR, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
-    m.flags = (v & 15) | ((v >>> 20) & 112); m.info = far ? 0 : (v >>> 8) & 65535;
+    m.flags = (v & 15) | ((v >>> 20) & 112); m.info = (v >>> 8) & 65535;
     const face = v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
     // The spare high bits of the material carry the corner state.
-    const mat = far ? face : face | (v >>> 27 & 7) << 5;
+    const mat = face | (v >>> 27 & 7) << 5;
     const n: [number, number, number] = [dx, 0, dz];
-    const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, y + 1];
+    const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, end];
     const uv: [number, number, number, number] = [k, v0, e, v1];
     if (side === 2) { const z = z0 + (line + 1) * sz; m.quad([x0 + k * sx, lo, z], [x0 + e * sx, lo, z], [x0 + e * sx, hi, z], [x0 + k * sx, hi, z], n, wall, mat, uv); }
     if (side === 0) { const z = z0 + line * sz; m.quad([x0 + e * sx, lo, z], [x0 + k * sx, lo, z], [x0 + k * sx, hi, z], [x0 + e * sx, hi, z], n, wall, mat, [e, v0, k, v1]); }
@@ -181,15 +185,12 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   };
   if (far) {
     for (let side = 0; side < 4; side++) for (let line = 0; line < (side % 2 ? nx : nz); line++)
-      patches(side % 2 ? nz : nx, floors, (k, y) => bay(side, line, k, y) + 1, (k, e, y, end, v) => panel(side, line, k, e, y, end, v - 1));
+      patches(side % 2 ? nz : nx, floors, (k, y) => bay(side, line, k, y) + 1, (k, e, y, end, v) => {
+        if (v - 1 === 32 && inside) doorway(m, inside, wall, y0, true);
+        else panel(side, line, k, e, y, end, v - 1);
+      });
     for (let y = 0; y < floors; y++) for (const up of [true, false])
       patches(nx, nz, (x, z) => cover(x, y, z, up), (x, e, z, end, v) => plate(x, e, z, end, y, up, v));
-    if (inside && built) {
-      const [px, pz] = inside.front(), [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][b.side], w = DOOR;
-      if (bay(b.side, b.side % 2 ? (inside.entry % nx) : Math.floor(inside.entry / nx), b.side % 2 ? Math.floor(inside.entry / nx) : inside.entry % nx, 0) === (64 | FRONT))
-        m.quad([px + dz * -w + dx * 0.05, y0, pz + dx * w + dz * 0.05], [px + dz * w + dx * 0.05, y0, pz - dx * w + dz * 0.05],
-          [px + dz * w + dx * 0.05, y0 + DOOR_H, pz - dx * w + dz * 0.05], [px - dz * w + dx * 0.05, y0 + DOOR_H, pz + dx * w + dz * 0.05], [dx, 0, dz], doorColor(b), Mat.Wood, [0, 0, 1, 1]);
-    }
   } else for (let y = 0; y < floors; y++) {
     const lo = y0 + y * FLOOR, hi = lo + FLOOR;
     for (let side = 0; side < 4; side++) {
@@ -795,7 +796,7 @@ export function smokeSources(b: Building): [number, number, number, number][] {
 }
 
 /** Front wall of the entrance module with a hole for the door, and the leaf while nobody is near. */
-function doorway(m: MeshWriter, i: Interior, wall: number, y: number): void {
+function doorway(m: MeshWriter, i: Interior, wall: number, y: number, far = false): void {
   const [x, z] = i.front(), s = i.b.side, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s], half = (s % 2 ? i.sz : i.sx) / 2;
   const n: [number, number, number] = [dx, 0, dz];
   const part = (u0: number, u1: number, h0: number, h1: number, off: number, color: number, mat: number): void => {
@@ -804,9 +805,9 @@ function doorway(m: MeshWriter, i: Interior, wall: number, y: number): void {
   };
   part(-half, -DOOR, 0, FLOOR, 0, wall, Mat.Render); part(DOOR, half, 0, FLOOR, 0, wall, Mat.Render); part(-DOOR, DOOR, DOOR_H, FLOOR, 0, wall, Mat.Render);
   for (const k of [-1, 1]) part(k * DOOR - 0.05, k * DOOR + 0.05, 0, DOOR_H + 0.05, 0.02, WHITE, Mat.Wood);
-  if (i.b.open) return;
+  if (i.b.open && !far) return;
   part(-DOOR, DOOR, 0, DOOR_H, -0.05, doorColor(i.b), Mat.Wood);
-  part(DOOR - 0.2, DOOR - 0.14, 0.95, 1.15, -0.03, rgb(0xc9a14e), Mat.Wood);
+  if (!far) part(DOOR - 0.2, DOOR - 0.14, 0.95, 1.15, -0.03, rgb(0xc9a14e), Mat.Wood);
 }
 const DOOR = 0.68, DOOR_H = 2.3;
 const doorColor = (b: Building): number => rgb([0x6e4630, 0x2f4f46, 0x7b2f2a, 0x33475e][hash(b.seed) % 4]);

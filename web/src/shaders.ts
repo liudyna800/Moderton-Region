@@ -203,15 +203,26 @@ float shardEdge(vec2 f,vec2 lo,vec2 hi,float seed){
 }
 const vec3 PAINT[8]=vec3[8](vec3(.847,.796,.69),vec3(.765,.804,.749),vec3(.812,.827,.847),vec3(.863,.776,.714),vec3(.788,.761,.812),vec3(.878,.863,.812),vec3(.604,.596,.565),vec3(.91,.902,.878));
 const vec3 CLOTH[7]=vec3[7](vec3(0),vec3(.49,.294,.263),vec3(.247,.373,.451),vec3(.369,.42,.306),vec3(.541,.451,.314),vec3(.357,.29,.42),vec3(.604,.58,.533));
-/** Brick, panels or plaster, a stone plinth and dirt near the ground; h is the height over the ground. */
+/** Integral of a repeated interval: filter the pattern over the projected pixel,
+ * including pixels spanning several bays/storeys. No texture atlas or extra mesh. */
+vec2 tileIntegral(vec2 x,vec2 lo,vec2 hi){return floor(x)*(hi-lo)+clamp(fract(x)-lo,vec2(0),hi-lo);}
+float tileBox(vec2 f,vec2 lo,vec2 hi,vec2 width){
+ vec2 halfPixel=width*.5;
+ vec2 a=(tileIntegral(f+halfPixel,lo,hi)-tileIntegral(f-halfPixel,lo,hi))/width;
+ return clamp(a.x*a.y,0.,1.);
+}
+/** Brick, panels or plaster, a stone plinth and dirt near the ground; h is the height over the ground.
+ * At a distance retain the same average pigment, filtering out only subpixel detail. */
 vec3 facade(vec3 alb,vec2 q,float h){float k=h21(vec2(float(v_slot),3.)),px=max(fwidth(q.x),fwidth(q.y));
- alb*=.92+.12*ns(q*.8);
- if(k<.36){float row=floor(q.y/.09),x=q.x/.27+mod(row,2.)*.5;vec2 t=vec2(fract(x)*.27,fract(q.y/.09)*.09);float gap=min(min(t.x,.27-t.x),min(t.y,.09-t.y)),fade=1.-smoothstep(.02,.07,px);
+ if(px<1.4)alb*=mix(.98,.92+.12*ns(q*.8),1.-smoothstep(.4,1.4,px));else alb*=.98;
+ if(k<.36){if(px<.10){float row=floor(q.y/.09),x=q.x/.27+mod(row,2.)*.5;vec2 t=vec2(fract(x)*.27,fract(q.y/.09)*.09);float gap=min(min(t.x,.27-t.x),min(t.y,.09-t.y)),fade=1.-smoothstep(.02,.10,px);
   alb*=mix(vec3(.86,.72,.66),mix(vec3(1.12),vec3(.95,.72,.62)*(.8+.35*h21(vec2(floor(x),row))),smoothstep(.003,.012+px*.5,gap)),fade);}
- else if(k<.68){float e=min(fract(q.y/3.),1.-fract(q.y/3.))*3.;alb*=mix(.7,1.,smoothstep(.015,.03+px,e));if(px<.05)alb*=.94+.1*h21(floor(q*40.));}
- else if(px<.05)alb*=.9+.14*ns(q*14.)+.05*h21(floor(q*60.));
- if(h<.5){vec2 t=vec2(fract(q.x/.8),h);alb=mix(vec3(.23,.225,.215)*(.85+.3*ns(q*4.)),alb,smoothstep(.45,.45+px+.01,h));if(px<.05&&h<.45)alb*=mix(.7,1.,smoothstep(0.,.02,min(t.x,1.-t.x)));}
+  else alb*=vec3(.86,.72,.66);}
+ else if(k<.68){float e=min(fract(h/3.),1.-fract(h/3.))*3.;alb*=mix(.985,mix(.7,1.,smoothstep(.015,.03+px,e)),1.-smoothstep(.06,.65,px));if(px<.05)alb*=mix(1.,.94+.1*h21(floor(q*40.)),1.-smoothstep(.02,.05,px));}
+ else if(px<.10)alb*=mix(1.,.9+.14*ns(q*14.)+.05*h21(floor(q*60.)),1.-smoothstep(.025,.10,px));
+ float plinthAA=min(.45,fwidth(h)*.5);if(h<.46+plinthAA){vec2 t=vec2(fract(q.x/.8),h);float stone=px<.5?.85+.3*ns(q*4.):1.;alb=mix(vec3(.23,.225,.215)*stone,alb,smoothstep(.45-plinthAA,.46+plinthAA,h));if(px<.05&&h<.45)alb*=mix(1.,mix(.7,1.,smoothstep(0.,.02,min(t.x,1.-t.x))),1.-smoothstep(.02,.05,px));}
  return alb*mix(.72,1.,smoothstep(0.,1.3,h));}
+
 void main(){
  bool opened=any(equal(ivec4(int(v_slot)),u_open));
  // From the rooms the outer shell is only in the way.
@@ -257,30 +268,37 @@ void main(){
  if(v_mat==0||v_mat==7||v_mat==8){
   vec2 id=floor(v_uv),f=fract(v_uv);
   vec2 lo=v_mat==0?vec2(.24,.3):v_mat==7?vec2(.03,.05):vec2(.06,.12),hi=v_mat==0?vec2(.76,.82):v_mat==7?vec2(.97,.93):vec2(.94,.76);
-  vec2 aa=min(fwidth(v_uv)*.7,vec2(.12));
-  vec2 m=smoothstep(lo-aa,lo+aa,f)*(1.-smoothstep(hi-aa,hi+aa,f));float win=m.x*m.y;
+  vec2 footprint=clamp(fwidth(v_uv),vec2(.001),vec2(32.));
+  float win=tileBox(f,lo,hi,footprint);
+  float pixel=max(footprint.x,footprint.y);
   // The real rooms are behind this glass: leave only the opening.
   bool emptyPane=(v_dmg&16)!=0;
   if((emptyPane||pane==2)&&(v_info>>12&7u)==7u&&win>.5)discard;
   if(opened&&win>.5){ivec4 fl4=ivec4(int(id.y))-u_from;bvec4 me=equal(ivec4(int(v_slot)),u_open);for(int k=0;k<4;k++)if(me[k]&&fl4[k]>=0&&fl4[k]<=2)discard;}
-  if(v_mat==0&&dist<420.)alb=facade(alb,q,v_uv.y*3.);else alb*=.93+.1*ns(q*.8);
+  if(v_mat==0)alb=facade(alb,q,v_uv.y*3.);else if(pixel<.5)alb*=mix(.98,.93+.1*ns(q*.8),1.-smoothstep(.15,.5,pixel));else alb*=.98;
   float cells=float((v_info>>8)&15u),wide=cells>0.?6.-5./cells:5.;vec2 size=vec2(wide,3.);
-  if(!emptyPane&&v_mat==0&&dist<200.){vec2 fr=smoothstep(lo-.1/size,lo-.08/size,f)*(1.-smoothstep(hi+.08/size,hi+.1/size,f));alb=mix(alb,vec3(.70,.69,.66),fr.x*fr.y*.85);
-   float sill=step(lo.x-.16/wide,f.x)*step(f.x,hi.x+.16/wide)*step(lo.y-.06,f.y)*step(f.y,lo.y-.005);alb=mix(alb,vec3(.5)*(f.y<lo.y-.045?.55:1.),sill);}
+  if(!emptyPane&&v_mat==0){
+   float surround=tileBox(f,lo-.09/size,hi+.09/size,footprint);
+   // Compensate for the glass mix below so the filtered white trim stays visible.
+   alb=mix(alb,vec3(.70,.69,.66),clamp((surround-win)/max(1.-win,.001),0.,1.)*.85);
+   float sill=tileBox(f,vec2(lo.x-.16/wide,lo.y-.06),vec2(hi.x+.16/wide,lo.y-.005),footprint);
+   alb=mix(alb,vec3(.38),clamp(sill/max(1.-win,.001),0.,1.));}
   vec3 glass=vec3(0);
   // Everything behind the glass is worked out only where there is a window.
   if(win>0.){
   bool live=power&&(v_dmg&64)==0;
   float seed=h21(id+float(v_slot)*1.37+n.xz*9.);
+  float roomDetail=(1.-smoothstep(125.,280.,dist))*(1.-smoothstep(.075,.36,pixel));
   vec3 tx=abs(n.x)>.5?vec3(0,0,1):vec3(1,0,0),ray=vec3(dot(v,tx),v.y,max(-dot(v,n),.05));
   // The glass sits deeper than the wall, so the sides of the opening are visible.
   bool reveal=false;
-  if(win>.5&&dist<110.&&v_mat!=7){vec2 g=f+ray.xy/ray.z*.13/size;reveal=any(lessThan(g,lo))||any(greaterThan(g,hi));if(!reveal)f=g;}
+  float recess=(1.-smoothstep(75.,145.,dist))*(1.-smoothstep(.02,.14,pixel));
+  if(win>.5&&recess>0.&&v_mat!=7){vec2 g=f+ray.xy/ray.z*.13/size*recess;reveal=any(lessThan(g,lo))||any(greaterThan(g,hi));if(!reveal)f=g;}
   // Room behind the glass, traced as a box and painted like the real one.
   uint floor_=v_info&3u;vec3 paint=v_info>0u?pow(PAINT[int((v_info>>2)&7u)],vec3(2.2)):vec3(.5,.47,.42);
   bool lamps=live&&busy>0.&&fract(seed*7.3)<busy*.8+.1,warm=lamps&&u_night>.05;
   vec3 room=paint*.5,beyond=vec3(0);float through=0.;
-  if(win>0.&&dist<220.){
+  if(roomDetail>0.){
    vec2 p0=f*size;float tb=wide/ray.z,tu=(ray.x>0.?wide-p0.x:p0.x)/max(abs(ray.x),1e-4),tv=(ray.y>0.?2.88-p0.y:p0.y)/max(abs(ray.y),1e-4);
    float t=max(min(tb,min(tu,tv)),0.);vec3 hit=vec3(p0+ray.xy*t,ray.z*t);
    if(t==tv){if(ray.y>0.){room=vec3(.75);if(max(abs(hit.x-wide*.5),abs(hit.z-wide*.5))<.3)room=lamps?vec3(3.):vec3(.8);}
@@ -306,9 +324,12 @@ void main(){
        if(state==2&&shardEdge(g,a,b,s2)<=0.)beyond=mix(beyond*.7,vec3(.6,.68,.72)*u_skyCol,.4);}
      }
     }}
-   room*=1.-.35*clamp(hit.z/wide,0.,1.);}
-  int cloth=int((v_info>>5)&7u);bool drape=cloth>0&&min(f.x-lo.x,hi.x-f.x)*wide<.24;
-  if(drape){through=0.;room=pow(CLOTH[min(cloth,6)],vec3(2.2))*(.7+.45*abs(sin(f.x*wide*45.)));}
+   room*=1.-.35*clamp(hit.z/wide,0.,1.);room=mix(paint*.5,room,roomDetail);through*=roomDetail;}
+  int cloth=int((v_info>>5)&7u);
+  if(cloth>0){
+   float curtains=tileBox(f,lo,vec2(lo.x+.24/wide,hi.y),footprint)+tileBox(f,vec2(hi.x-.24/wide,lo.y),hi,footprint);
+   float drape=clamp(curtains/max(win,.001),0.,1.);
+   through*=1.-drape;room=mix(room,pow(CLOTH[min(cloth,6)],vec3(2.2))*mix(.99,.7+.45*abs(sin(f.x*wide*45.)),1.-smoothstep(.01,.07,pixel)),drape);}
   bool on=warm;vec3 lamp=mix(vec3(1.,.72,.4),vec3(1.,.86,.66),seed);
   glass=room*(mix(u_groundCol,u_skyCol,.55)*.42+(lamps&&u_night<.05?vec3(.32,.27,.2):vec3(0)))+(on?room*lamp*u_night*1.15:vec3(0));
   glass=mix(glass,beyond,through);
@@ -320,9 +341,13 @@ void main(){
   else glass=mix(glass,sky,clamp(fr*1.5+.08,0.,.85));
   if(pane==1)glass=mix(glass,vec3(.75,.8,.82)*(u_skyCol+u_sunCol*.3),crack(f,lo,hi,id,seed)*.55);
   if(pane==3)glass=lit(cover(f,lo,hi,seed),v_p,n,1.);
-  vec2 rim=min(f-lo,hi-f)*size;
-  if(!reveal&&dist<150.&&win>.5&&(min(rim.x,rim.y)<.06||pane<2&&abs(f.x-.5)*wide<.035))glass=lit(v_mat==7?vec3(.3,.33,.36):vec3(.72),v_p,n,1.)*.85;
-  if(reveal)glass=lit(alb*.62,v_p,n,1.)*.75;
+  if(!reveal&&!emptyPane){
+   float inner=tileBox(f,lo+.06/size,hi-.06/size,footprint);
+   float bars=pane<2?tileBox(f,vec2(.5-.035/wide,lo.y+.06/size.y),vec2(.5+.035/wide,hi.y-.06/size.y),footprint):0.;
+   float frame=clamp((win-inner+bars)/max(win,.001),0.,1.);
+   if(frame>0.)glass=mix(glass,lit(v_mat==7?vec3(.3,.33,.36):vec3(.72),v_p,n,1.)*.85,frame);
+  }
+  if(reveal)glass=mix(glass,lit(alb*.62,v_p,n,1.)*.75,recess);
   }
   vec3 base=lit(alb,v_p,n,1.);
   if(wear>0){float s=ns(q*.9+float(v_slot))*.6+ns(q*2.7)*.4;float w=smoothstep(1.-float(wear)*.24,1.02-float(wear)*.2,s+.25);base*=mix(1.,.28,w);}
@@ -345,7 +370,7 @@ void main(){
  else if(v_mat==19)alb=facade(alb,q,v_uv.y);
  else if(v_mat==20){float px=fwidth(q.x)+fwidth(q.y);vec2 t=fract(q/.4);alb*=(.86+.24*h21(floor(q/.4)))*mix(1.,mix(.6,1.,smoothstep(0.,.04,min(min(t.x,1.-t.x),min(t.y,1.-t.y)))),1.-smoothstep(.05,.25,px));}
  else if(v_mat==1)alb=mix(vec3(.20,.20,.205),alb*.5,.3)*(.8+.4*ns(q*.9));
- else if(v_mat==2){float r=fract(v_uv.y*2.6);alb*=.72+.28*smoothstep(0.,.35,r)+.16*(h21(floor(vec2(v_uv.x*2.2,v_uv.y*2.6)))-.5);}
+ else if(v_mat==2){vec2 uv=v_uv*vec2(2.2,2.6);float px=max(fwidth(uv.x),fwidth(uv.y));if(px<1.){float r=fract(uv.y);alb*=mix(.951,.72+.28*smoothstep(0.,.35,r)+.16*(h21(floor(uv))-.5),1.-smoothstep(.12,1.,px));}else alb*=.951;}
  else if(v_mat==3){float s=ns(q*1.6)*.6+ns(q*5.)*.4;alb=mix(vec3(.13,.11,.10),vec3(.36,.33,.29),s);alb*=.75+.25*step(.12,fract((v_p.y)/3.));}
  else if(v_mat==4)alb*=.86+.22*ns(q*.6);
  else if(v_mat==5)alb=fract(v_uv.y/6.)<.5?pow(v_c,vec3(2.2)):vec3(.72,.71,.68);

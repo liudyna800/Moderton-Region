@@ -274,3 +274,27 @@ test('an unfinished outside arrival redirected to another room enters through th
   assert.ok(!p.local&&doorReached&&maxStep<.4,'complete by physical steps through the door');
  }
 });
+
+test('a resident redirected halfway up an ordinary staircase follows the stair flight to the new room',()=>{
+ for(let side=0;side<4;side++){
+  const b={...building(1,2,2,3),side},i=Interior.of(b),g=new Occupants();
+  g.sync(b,Uint32Array.of(100,8,0,b.slot+1,0,0,0,0,2),0);
+  const p=g.people.get(100),old=p.spot;
+  const flight=i.route({cell:i.landing,floor:0},{cell:i.landing,floor:1});
+  const point=flight.find(q=>i.cellAt(q[0],q[2])===i.stairs&&q[1]>b.y+.5&&q[1]<b.y+2.5);
+  assert.ok(point,'normal staircase waypoint');
+  const target=i.spotsOnFloor(0).find(s=>s.use==='stand'&&i.routeAt(point,s).length);
+  assert.ok(target,'a reachable lower-floor room');
+  Object.assign(p,{x:point[0],y:point[1],z:point[2],spot:old});
+  g.send(p,target,100);
+  assert.equal(p.spot,target,'new activity must reserve its new destination even midway up stairs');
+  assert.deepEqual(p.local.route[0],point);
+  assert.deepEqual(p.local.route.at(-1),[target.x,target.y,target.z]);
+  let maxStep=0;
+  for(let t=1;t<=500&&p.local;t++){
+   const before=[p.x,p.y,p.z];g.update(.1,t);
+   maxStep=Math.max(maxStep,Math.hypot(p.x-before[0],p.y-before[1],p.z-before[2]));
+  }
+  assert.ok(!p.local&&maxStep<.4,'new staircase route completes without positional jumps');
+ }
+});

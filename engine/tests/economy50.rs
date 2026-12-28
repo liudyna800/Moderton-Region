@@ -102,3 +102,45 @@ fn farms_match_shipments_to_paying_wholesale_market() {
     w.pay_shift(p,farm);
     assert!((w.cities[0].stock[FOOD]-10.).abs()<0.001);
 }
+
+#[test]
+fn civilian_shops_and_cafes_pay_for_available_electricity_only() {
+    let (mut w,shop,cafe,_,p)=city();
+    for place in [shop,cafe] {
+        w.found_company(moderton_engine::types::slot(place),w.ph(p));
+        let firm=w.b(place).unwrap().company as usize-1;
+        w.companies[firm].cash=500.;w.companies[firm].income=0.;w.companies[firm].spent=0.;
+        let fee=w.def(w.b(place).unwrap()).demand as f64*0.1;
+        assert!(fee>0.);
+        // Ordinary grid-disconnected storefront: healthy and finished but
+        // no electricity is currently being provided by a power network.
+        w.b_mut(place).unwrap().powered=false;
+        let money=w.total_money();let city_cash=w.cities[0].cash;
+        w.company_day(firm);
+        assert_eq!(w.companies[firm].cash,500.,"no active power means no power fee");
+        assert_eq!(w.cities[0].cash,city_cash);
+        assert_eq!(w.companies[firm].losses,0);
+        assert!((w.total_money()-money).abs()<1e-7);
+        // Once connected, the existing rate and money transfer still apply.
+        w.b_mut(place).unwrap().powered=true;
+        w.company_day(firm);
+        assert!((w.companies[firm].cash-(500.-fee)).abs()<1e-7);
+        assert!((w.cities[0].cash-city_cash-fee).abs()<1e-7);
+        assert_eq!(w.companies[firm].losses,1);
+        assert!((w.total_money()-money).abs()<1e-7);
+        // An older saved unfinished premise may retain a stale power flag.
+        // It does not consume grid power regardless of that flag.
+        w.b_mut(place).unwrap().progress=0.5;
+        w.company_day(firm);
+        assert!((w.companies[firm].cash-(500.-fee)).abs()<1e-7);
+        assert_eq!(w.companies[firm].losses,0);
+        assert!((w.total_money()-money).abs()<1e-7);
+    }
+    let loaded=World::load(&w.save()).unwrap();
+    for place in [shop,cafe] {
+        let firm=w.b(place).unwrap().company as usize-1;
+        assert_eq!(loaded.companies[firm].cash,w.companies[firm].cash);
+        assert_eq!(loaded.companies[firm].losses,w.companies[firm].losses);
+    }
+    assert!((loaded.total_money()-w.total_money()).abs()<1e-7);
+}

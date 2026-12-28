@@ -12,12 +12,12 @@ function state(slot=0) {
     modules:new Uint8Array(8).fill(1),glass:new Uint8Array(8),scars:new Uint8Array(8)};
 }
 function snapshot(b) {
-  const words=new Uint32Array(1+17+6+(b.works?2:0)),f=new Float32Array(words.buffer);
+  const tiles=Math.ceil(b.modules.length/4),words=new Uint32Array(1+17+tiles*(b.works?4:3)),f=new Float32Array(words.buffer);
   words[0]=1;const at=1;
-  for(const [i,v] of [[0,b.slot],[1,1],[2,b.kind],[3,b.style],[4,b.x],[5,b.z],[6,b.w],[7,b.d],[8,b.floors],[9,b.side],[10,b.seed],[14,b.handle],[16,b.works?1<<16:0]])words[at+i]=v;
+  for(const [i,v] of [[0,b.slot],[1,1],[2,b.kind],[3,b.style],[4,b.x],[5,b.z],[6,b.w],[7,b.d],[8,b.floors],[9,b.side|((b.parkingEntrance??0)<<8)],[10,b.seed],[14,b.handle],[16,b.works?1<<16:0]])words[at+i]=v;
   f[at+11]=b.y;f[at+12]=b.progress;f[at+15]=b.integrity;
-  const u=new Uint8Array(words.buffer);u.set(b.modules,(at+17)*4);u.set(b.glass,(at+19)*4);u.set(b.scars,(at+21)*4);
-  if(b.works)u.set(b.works,(at+23)*4);
+  const u=new Uint8Array(words.buffer);u.set(b.modules,(at+17)*4);u.set(b.glass,(at+17+tiles)*4);u.set(b.scars,(at+17+tiles*2)*4);
+  if(b.works)u.set(b.works,(at+17+tiles*3)*4);
   return words;
 }
 function fixture() {
@@ -146,4 +146,17 @@ test('a pending shell cannot overwrite later floor geometry or facade opening me
   r.baked({id:orders[2].id,...mesh(2,2)});
   assert.equal(r.buildings.get(b.slot).mesh.near.length,64);
  }
+});
+
+test('a parking layout bake cannot publish the previous driveway after its road access changes',()=>{
+ const {r,c}=fixture(),b={...state(),kind:29,style:29,w:2,d:2,floors:0,parkingEntrance:-6,modules:new Uint8Array(0),glass:new Uint8Array(0),scars:new Uint8Array(0)},orders=[];
+ r.worker={postMessage:o=>orders.push(o)};
+ r.applyBuildings(snapshot(b));r.order();assert.equal(orders.length,1);r.baked({id:orders[0].id,...mesh(4,4)});
+ const displayed=r.buildings.get(b.slot).mesh;c.dirty=false;
+ r.clock=2;b.parkingEntrance=0;r.applyBuildings(snapshot(b));r.order();assert.equal(orders.length,2);
+ assert.equal(orders[1].b.parkingEntrance,0);
+ b.parkingEntrance=6;r.applyBuildings(snapshot(b));r.baked({id:orders[1].id,...mesh(6,6)});
+ assert.equal(r.buildings.get(b.slot).mesh,displayed,'old painted driveway must not overwrite the displayed layout');assert.equal(c.dirty,false);
+ r.order();assert.equal(orders.length,3);assert.equal(orders[2].b.parkingEntrance,6);
+ r.baked({id:orders[2].id,...mesh(9,9)});assert.equal(r.buildings.get(b.slot).mesh.near.length,9*32);assert.equal(c.dirty,true);
 });

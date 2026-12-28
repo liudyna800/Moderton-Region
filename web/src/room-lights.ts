@@ -37,15 +37,22 @@ export class RoomLights {
         const at=y*i.layer+c;words[at>>>5]|=1<<(at&31);
       };
       const floors=new Set<number>();
+      let transitTop=-1;
       for(let k=0;k<people.length;k+=2){
         const id=people[k],packed=people[k+1],flat=packed&4095,floor=(packed>>>12)&255,act=(packed>>>20)&63,phase=packed>>>26;
+        // Stationary sleepers illuminate neither rooms nor circulation.
+        // Avoid resolving destinations that cannot contribute a single bit.
+        if(act===1&&!phase)continue;
         const room=i.activityRoom(id,act,flat,floor);
         if(!room)continue;
         if(act!==1)for(const c of room.cells)on(c,room.floor);
         if(act!==1||phase)floors.add(room.floor);
         // People entering/leaving can use the entire staircase to their floor.
-        if(phase)for(let y=0;y<=room.floor;y++)floors.add(y);
+        if(phase)transitTop=Math.max(transitTop,room.floor);
       }
+      // All entrants/leavers use the same contiguous floor range. Union
+      // that range once, rather than iterating it separately per resident.
+      for(let y=0;y<=transitTop;y++)floors.add(y);
       for(const y of floors)for(const c of i.circulation(y))on(c,y);
       // Resident order and activities may change without changing any lit
       // module. Avoid rebuilding the full atlas unless the packed output

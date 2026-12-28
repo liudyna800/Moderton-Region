@@ -96,3 +96,38 @@ test('metadata row growth and shrink clear a formerly high building slot exactly
  assert.deepEqual(clear.meta.subarray(0,1024*4),low.meta);assert.deepEqual(clear.words,low.words);
  assert.equal(a.update(Uint32Array.from(lo),world,flags),null);const restored=a.update(Uint32Array.from([...lo,...hi]),world,flags);assert.deepEqual(restored,both);
 });
+
+test('night roster skips stationary sleeper room lookups but still lights all actual awake and transit rooms',()=>{
+ const world=new Map(),flags=new Uint8Array(541),records=[];
+ for(let slot=1;slot<=540;slot++){
+  const b=make(slot,1,5,2,2);world.set(slot,b);flags[slot]=1;
+  for(let j=0;j<10;j++) records.push(packet(slot,slot*10+j,1+j%4,j%5,j<8?1:12,j===7||j===9?1:0));
+ }
+ const flat=Uint32Array.from(records.flat()),reversed=Uint32Array.from(records.slice().reverse().flat());
+ const atlas=new RoomLights(),original=Interior.prototype.activityRoom;
+ let calls=0,stationary=0;
+ Interior.prototype.activityRoom=function(id,act,...rest){
+  calls++;if(act===1&&id%10!==7)stationary++;return original.call(this,id,act,...rest);
+ };
+ let actual;
+ try{
+  actual=atlas.update(flat,world,flags);
+  assert.equal(calls,540*3);assert.equal(stationary,0);
+  calls=0;assert.equal(atlas.update(reversed,world,flags),null);assert.equal(calls,540*3);
+ }finally{Interior.prototype.activityRoom=original;}
+ // Calculate the authoritative expected bits using the original room
+ // lookup for every ordinary person (including the stationary sleepers).
+ for(const b of world.values()){
+  const i=Interior.of(b),cells=new Set(),floors=new Set();
+  for(let j=0;j<10;j++){
+   const act=j<8?1:12,phase=j===7||j===9?1:0;
+   const room=original.call(i,b.slot*10+j,act,1+j%4,j%5);
+   if(!room)continue;
+   if(act!==1)for(const c of room.cells)cells.add(room.floor*i.layer+c);
+   if(act!==1||phase)floors.add(room.floor);
+   if(phase)for(let y=0;y<=room.floor;y++)floors.add(y);
+  }
+  for(const y of floors)for(const c of i.circulation(y))cells.add(y*i.layer+c);
+  for(let y=0;y<b.floors;y++)for(let c=0;c<i.layer;c++)assert.equal(at(actual,b,c,y),cells.has(y*i.layer+c)&&i.present(c,y));
+ }
+});

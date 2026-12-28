@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFileSync} from 'node:fs';
+import ts from 'typescript';
+
+// Exercise the real atlas request lifecycle with a normal city snapshot.
+const source=readFileSync(new URL('../web/src/atlas.ts',import.meta.url),'utf8');
+const code=ts.transpileModule(source.slice(source.indexOf('type Town')).replace('export function atlas','function atlas'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+function fixture(){
+ const nodes=new Map(),calls=[],pending=[],updates=[],errors=[];
+ const make=()=>({hidden:false,textContent:'',value:'',style:{},dataset:{},children:[],scrollTop:0,onclick:null,
+  setAttribute(){},append(b){this.children.push(b)},replaceChildren(){this.children=[]},querySelectorAll(){return this.children.filter(c=>c.tag==='button')},querySelector(){return this.children.find(c=>c.className==='searchEmpty')},
+  getContext(){return new Proxy({measureText:()=>({width:1})},{get:(t,k)=>t[k]??(()=>{})})}});
+ const document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)},createElement:tag=>({...make(),tag}),hidden:false,pointerLockElement:null};
+ const window={setInterval(){},addEventListener(){}};
+ const Subject={Territories:1,World:2,City:3,Country:4};
+ const engine={active:true,speed:1,renderer:{size:2,politics:1,cells:new Uint32Array(4),setTerritories:grid=>updates.push([...grid])},controls:{enabled:true,reset(){}},describe:(what,id)=>{
+  calls.push([what,id]);return new Promise((resolve,reject)=>pending.push({what,id,resolve,reject}));
+ }};
+ const build=new Function('document','window','Subject','CELL','Path2D','console',code+';return atlas;');
+ const map=build(document,window,Subject,12,class{moveTo(){}lineTo(){}},{error:e=>errors.push(e)})(engine,()=>{},()=>{},()=>{});
+ const el=id=>document.getElementById(id);el('atlas').hidden=false;
+ return {map,el,engine,calls,pending,updates,errors,Subject};
+}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('a failed atlas refresh resolves cleanly and reports a retryable map status',async()=>{
+ const f=fixture(),query=f.map.refresh();
+ f.pending.shift().reject(new Error('Симуляция не отвечает'));
+ await query;
+ assert.match(f.el('mapStats').textContent,/Не удалось обновить карту/);
+ assert.equal(f.updates.length,0);
+});
+
+test('a stale atlas response after reset does not request old city rows or show a stale error',async()=>{
+ const f=fixture(),query=f.map.refresh();
+ f.pending.shift().resolve(new Uint16Array([1,1,0,0]));await settle();
+ assert.equal(f.pending[0].what,f.Subject.World);
+ f.map.reset();f.pending.shift().resolve({cities:[0],countries:[0],population:120,buildings:40,companies:2});await settle();
+ for(const request of f.pending.splice(0))request.resolve(null);await query;
+ assert.equal(f.calls.filter(([what])=>what===f.Subject.City||what===f.Subject.Country).length,0);
+ f.el('atlas').hidden=false;f.engine.renderer.politics=1;
+ const stale=f.map.refresh();f.map.reset();f.pending.shift().reject(new Error('Мир сменился'));await stale;
+ assert.doesNotMatch(f.el('mapStats').textContent,/Не удалось/);
+});
+
+test('the same atlas can be retried after a failed read and display a current ordinary city',async()=>{
+ const f=fixture(),first=f.map.refresh();f.pending.shift().reject(new Error('temporary'));await first;
+ const second=f.map.refresh();f.pending.shift().resolve(new Uint16Array([1,1,0,0]));await settle();
+ f.pending.shift().resolve({cities:[0],countries:[0],population:120,buildings:40,companies:2});await settle();
+ f.pending.shift().resolve({id:0,name:'Джонсон',people:120,country:0,x:6,z:6});
+ f.pending.shift().resolve({id:0,name:'Модертон',capital:0});await second;
+ assert.match(f.el('mapStats').textContent,/Жителей 120/);
+ assert.ok(f.el('places').children.some(b=>b.textContent.includes('Джонсон')));
+ assert.equal(typeof f.el('geo').onclick,'function');
+});

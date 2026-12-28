@@ -387,8 +387,13 @@ export class Occupants {
     // starts. Its reserved spot may be upstairs, but its actual approach
     // must go from the ground-level entrance, never from that reservation.
     const exterior=cell<0&&Math.abs(p.y-i.b.y)<.15&&i.cellAt(to.x,to.z)>=0;
-    const from=exterior?{cell:i.entry,floor:0}:cell>=0?{cell,floor}:p.spot,way=i.route(from,to);
-    if(!way.length&&(from.cell!==to.cell||from.floor!==to.floor))return;
+    const from=exterior?{cell:i.entry,floor:0}:cell>=0?{cell,floor}:p.spot;
+    // Stair cells cannot be BFS origins: the graph joins floor landings.
+    // Re-route from the actual point on the flight, through a reachable
+    // landing, rather than keeping the obsolete upstairs activity.
+    const onStair=cell>=0&&cell===i.stairs;
+    const way=onStair?i.routeAt(this.point(p),to).slice(1):i.route(from,to);
+    if(!way.length&&(onStair||from.cell!==to.cell||from.floor!==to.floor))return;
     // A short walk inside one room need not visit its centre first.
     // Bypass that waypoint only when the entire flat segment stays in
     // this cell and clears its furniture, never at a stair or doorway.

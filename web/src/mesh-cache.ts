@@ -21,6 +21,8 @@ export function sameBuildingTopology(a:Building,b:Building):boolean {
   a.x===b.x && a.z===b.z && a.w===b.w && a.d===b.d && a.floors===b.floors &&
   (a.catalogueFloors??a.floors)===(b.catalogueFloors??b.floors) &&
   a.y===b.y && a.side===b.side && a.seed===b.seed &&
+  // The parking entrance offset determines the painted stalls and apron.
+  (a.style!==29 || (a.parkingEntrance??0)===(b.parkingEntrance??0)) &&
   (a.progress>=1)===(b.progress>=1) &&
   Math.ceil(a.progress*a.floors)===Math.ceil(b.progress*b.floors) &&
   a.modules.length===b.modules.length &&

@@ -44,16 +44,29 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   async function refresh() {
     const token=++serial, n=r.size;
     if(!engine.active || !n || (panel.hidden && !enabled())) return;
+    try {
+      await refreshWorld(token,n);
+    } catch (e) {
+      // Resetting a worker rejects its pending requests. Old requests must
+      // not interrupt the next world or leave the atlas stuck on loading.
+      if(token!==serial || n!==r.size || panel.hidden) return;
+      el('mapStats').textContent='Не удалось обновить карту. Нажми ↻ для повтора.';
+      console.error(e);
+    }
+  }
+  async function refreshWorld(token:number,n:number) {
+    const current=()=>token===serial && n===r.size;
     const grid=new Uint16Array(await engine.describe(Subject.Territories));
-    if(token!==serial || grid.length!==n*n || n!==r.size) return;
+    if(!current() || grid.length!==n*n) return;
     r.setTerritories(grid);
     if(panel.hidden) return;
     const w=await engine.describe(Subject.World);
+    if(!current() || panel.hidden) return;
     const [cityRows,countryRows]:[(Town|null)[],(Country|null)[]]=await Promise.all([
       Promise.all(w.cities.map((i:number)=>engine.describe(Subject.City,i))),
       Promise.all(w.countries.map((i:number)=>engine.describe(Subject.Country,i)))
     ]);
-    if(token!==serial || panel.hidden) return;
+    if(!current() || panel.hidden) return;
     const cities = cityRows.filter((c): c is Town => c !== null), countries = countryRows.filter((c): c is Country => c !== null);
     const byId=new Map(cities.map(c=>[c.id+1,c]));
     const hue=(id:number)=>Math.round((id*222.492+354)%360);

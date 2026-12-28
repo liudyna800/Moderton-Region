@@ -276,7 +276,16 @@ impl World {
         }
         let city = self.companies[id].city;
         let rate = self.tax(city);
-        let energy: f64 = self.companies[id].buildings.iter().filter_map(|&h| self.b(h)).map(|b| self.def(b).demand as f64 * 0.1).sum();
+        let energy: f64 = self.companies[id].buildings.iter().filter_map(|&h| self.b(h)).map(|b| {
+            let def = self.def(b);
+            // Retail and cafes use the current grid-service snapshot for
+            // their existing daily power fee. No service means no charge.
+            if matches!(def.role, Role::Shop | Role::Meal) && (!b.powered || b.progress < 1.0) {
+                0.0
+            } else {
+                def.demand as f64 * 0.1
+            }
+        }).sum();
         let c = &mut self.companies[id];
         let energy = energy.min(c.cash.max(0.0));
         c.cash -= energy;

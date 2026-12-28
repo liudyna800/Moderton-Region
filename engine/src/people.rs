@@ -1630,16 +1630,19 @@ impl World {
         let (c, n) = (&self.people[i], self.people.len());
         let age = self.age(c);
         let key = c.seed;
-        (0..24u32)
-            .map(|k| (hash(key ^ k.wrapping_mul(0x9e37)) as usize) % n)
-            .filter(|&j| j != i)
-            .filter(|&j| {
-                let p = &self.people[j];
-                p.alive && p.state != State::Corpse && p.health > 0.0 && p.city == c.city && p.home != c.home && (self.age(p) - age).abs() < 11.0
-            })
-            .take(4)
-            .map(|j| self.ph(j))
-            .collect()
+        let mut friends=Vec::with_capacity(4);
+        if n<2 {return friends;}
+        for k in 0..48u32 {
+            let j=hash(key^k.wrapping_mul(0x9e37)) as usize%n;
+            if j==i {continue;}
+            let p=&self.people[j];
+            if p.alive&&p.state!=State::Corpse&&p.health>0.0&&p.city==c.city&&p.home!=c.home&&(self.age(p)-age).abs()<11.0 {
+                let h=self.ph(j);
+                if !friends.contains(&h) {friends.push(h);}
+                if friends.len()==4 {break;}
+            }
+        }
+        friends
     }
 
     /// What this person wants from life right now; what has been reached makes room for the next thing.
@@ -1687,6 +1690,43 @@ impl World {
     pub fn on_shift(&self, i: usize) -> bool {
         let c = &self.people[i];
         c.job != 0 && (self.hour() - self.work_start(i)).rem_euclid(24.0) < 7.0 && !self.activity_closed(c.job,Act::Work)
+    }
+
+    /// Food outings are chosen from businesses that are actually open and
+    /// affordable. They never require a global scan: the city's market stock
+    /// and price are authoritative for both grocers and restaurants.
+    fn food_outing(&mut self,i:usize)->Option<(Handle,Act)> {
+        let p=&self.people[i];
+        let city=self.cities.get(p.city.checked_sub(1)? as usize)?;
+        if city.stock[FOOD]<1.0 {return None;}
+        let price=city.price[FOOD] as f64;
+        let money=p.money;
+        // A resident in a hurry or without a kitchen prefers a meal if
+        // affordable. Save-minded households usually buy groceries instead.
+        let meal_first=money>60.0 && (p.home==0||p.hunger>=0.95||self.aim(i)!="money");
+        let order=if meal_first {[Role::Meal,Role::Shop]}else{[Role::Shop,Role::Meal]};
+        for role in order {
+            let markup=if role==Role::Meal {2.2}else{1.25};
+            if money<price*markup*1.05 {continue;}
+            let to=self.pick(i,role);
+            if to!=0 {return Some((to,if role==Role::Meal{Act::Eat}else{Act::Shop}));}
+        }
+        None
+    }
+    /// Pick a real, available friend for a visit. Ranking is cheap because
+    /// friends() returns at most four handles, and closer hosts avoid long,
+    /// repetitive cross-city errands. No invitation is fabricated.
+    fn social_host(&self,i:usize)->Option<Handle> {
+        let me=&self.people[i];
+        self.friends(i).into_iter().filter_map(|h|{
+            let p=self.p(h)?;
+            let b=self.b(p.home)?;
+            if p.state!=State::Inside||p.place!=p.home||p.goal!=0||!matches!(p.act,Act::Home|Act::Read|Act::Relax|Act::Phone)
+                || b.fire>0.0||b.integrity()<0.55||b.occupants as u32>=crowd_capacity(b) {return None;}
+            let distance=(me.x-b.door.0).hypot(me.z-b.door.1);
+            let score=distance+(hash(me.seed^p.seed^(self.day() as u32))%47) as f32;
+            Some((h,score))
+        }).min_by(|a,b|a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|v|v.0)
     }
 
     fn decide(&mut self, i: usize) {
@@ -1745,9 +1785,13 @@ impl World {
                 let act=if !prepared && age>=12.0 && hunger<1.15 && energy>0.18 && !self.on_shift(i) {Act::Cook}else{Act::Eat};
                 return self.go(i, home, act);
             }
-            let to = self.pick(i, if money > 60.0 { Role::Meal } else { Role::Shop });
-            if to != 0 && age >= 12.0 && money > 5.0 {
-                return self.go(i, to, if money > 60.0 { Act::Eat } else { Act::Shop });
+            if age>=12.0 {
+                if self.frontier {
+                    let to=self.pick(i,if money>60.0 {Role::Meal}else{Role::Shop});
+                    if to!=0&&money>5.0 {return self.go(i,to,if money>60.0 {Act::Eat}else{Act::Shop});}
+                } else if let Some((to,act))=self.food_outing(i) {
+                    return self.go(i,to,act);
+                }
             }
         }
         if self.frontier && (18.0..65.0).contains(&age) && energy > 0.25 && hunger < 1.2
@@ -1770,7 +1814,7 @@ impl World {
         }
         if !alarm && hunger < 0.75 && energy > 0.35 && health > 0.65 && self.visit_dealer(i) { return; }
         // Small children go wherever their parents go for a walk.
-        if (2.0..13.0).contains(&age) && (!school_age || !(school_start..13.0).contains(&hour)) {
+        if (2.0..13.0).contains(&age) && (!school_age || !(school_start..13.0).contains(&hour)) && self.diary(i).done&WALKED==0 {
             let kin = [self.people[i].mother, self.people[i].father];
             let walk = kin.iter().filter_map(|&h| self.p(h)).find(|p| matches!(p.act,Act::Leisure|Act::Walk) && p.home == home && p.goal != 0).map(|p| p.goal);
             if let Some(to) = walk.filter(|&to| self.b(to).is_some_and(|b| self.def(b).role == Role::Park)) {
@@ -1790,7 +1834,8 @@ impl World {
         // hunger is never delayed by the convenience schedule.
         let shop_time=8.0+self.schedule_fraction(i,0x6b1b_d17e,true)*11.0;
         let shop_ready=self.frontier||home==0||meals<=2||(!commute_soon&&hour>=shop_time);
-        if shop_ready && (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
+        let stocked=self.frontier||self.cities.get(city.wrapping_sub(1) as usize).is_some_and(|c|c.stock[FOOD]>=1.0&&money>=c.price[FOOD] as f64*1.25*1.05);
+        if shop_ready && stocked && (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
             let to = self.pick(i, Role::Shop);
             if to != 0 {
                 return self.go(i, to, Act::Shop);
@@ -1804,15 +1849,20 @@ impl World {
             let wash=if before {AM_WASH}else{PM_WASH};
             let head=self.head(i)==self.ph(i);
             let seed=self.people[i].seed;
+            // Different households do the same chores at different times,
+            // and leisure routines follow their own interests. A long task
+            // does not start just before an existing work/school obligation.
+            let due=|salt,start:f32,span:f32| self.frontier||hour>=start+self.schedule_fraction(i,salt,true)*span;
+            let free=!commute_soon||self.frontier;
             let task=if r.done&wash==0 || self.hygiene(i)<0.3 {Some(Act::Wash)}
                 else if age>=10.0 && r.dishes {Some(Act::Dishes)}
-                else if hour>=18.0 && r.done&BATH==0 {Some(Act::Bathe)}
-                else if head && age>=12.0 && r.done&CLEAN==0 && (8.0..20.0).contains(&hour) {Some(Act::Clean)}
-                else if age>=14.0 && head && seed%3==self.day() as u32%3 && r.done&LAUNDRY==0 {Some(Act::Laundry)}
-                else if age>=8.0 && seed%3==0 && r.done&PLANTS==0 {Some(Act::Plants)}
-                else if age>=6.0 && r.done&READ==0 && (seed%3!=0 || joy<0.65) && hour>=14.0 {Some(Act::Read)}
-                else if age>=10.0 && seed%5!=0 && r.done&PHONE==0 && hour>=13.0 {Some(Act::Phone)}
-                else if r.done&RELAX==0 && (hour>=17.0 || (joy<0.65 && hour>=9.0+self.schedule_fraction(i,0xbde9_0123,true)*7.0)) {Some(Act::Relax)}
+                else if free&&hour>=18.0 && r.done&BATH==0 && due(0x8d71_81cb,18.0,2.5) {Some(Act::Bathe)}
+                else if free&&head && age>=12.0 && r.done&CLEAN==0 && (8.0..21.0).contains(&hour) && due(0x0175_42e9,8.0,6.0) {Some(Act::Clean)}
+                else if free&&age>=14.0 && head && seed%3==self.day() as u32%3 && r.done&LAUNDRY==0 && due(0xbf2a_8d13,9.0,7.0) {Some(Act::Laundry)}
+                else if free&&age>=8.0 && seed%3==0 && r.done&PLANTS==0 && due(0x4240_a574,8.0,4.5) {Some(Act::Plants)}
+                else if free&&age>=6.0 && r.done&READ==0 && (seed%3!=0 || joy<0.65) && hour>=14.0 && due(0x9881_56de,14.0,4.0) {Some(Act::Read)}
+                else if free&&age>=10.0 && seed%5!=0 && r.done&PHONE==0 && hour>=13.0 && due(0x1902_2ace,13.0,4.0) {Some(Act::Phone)}
+                else if free&&r.done&RELAX==0 && (hour>=17.0 || (joy<0.65 && hour>=9.0+self.schedule_fraction(i,0xbde9_0123,true)*7.0)) {Some(Act::Relax)}
                 else {None};
             if let Some(act)=task {return self.go(i,home,act);}
         }
@@ -1824,6 +1874,7 @@ impl World {
         let home_day=self.schedule_fraction(i,0x5da2_f41a,true)<0.48;
         let leisure_ready=self.frontier||home==0||(!commute_soon&&hour>=leisure_time
             && (!home_day||joy<0.32) && (r.done&(WALKED|OUTING)==0||joy<0.32));
+        if self.frontier {
         if leisure_ready && !self.frontier && r.done&WALKED==0 && joy<0.86 && age>=10.0 && energy>0.4 && hunger<0.75 && (10.0..20.0).contains(&hour) {
             let to=self.pick(i,Role::Park);
             if to!=0 {return self.go(i,to,Act::Walk);}
@@ -1844,6 +1895,32 @@ impl World {
             if to != 0 {
                 return self.go(i, to, if role==Role::Park {Act::Walk}else{Act::Leisure});
             }
+        }
+        } else {
+        // One daily outing is selected by preferences instead of always
+        // walking to the park first (which formerly starved visits/dining).
+        // Social residents, learners and children more often visit a friend;
+        // those with spare money can choose a restaurant, otherwise walking.
+        if leisure_ready && joy < 0.86 && age>=5.0 && energy>0.35 && hunger<0.8 && (9.0..22.0).contains(&hour) {
+            let aim=self.aim(i);
+            let preference=self.schedule_fraction(i,0x74fb_9d21,true);
+            let social=if matches!(aim,"friends"|"play"|"school"|"rest"|"love"){0.48}else{0.23};
+            if joy<0.75 && age>=8.0 && (10.0..21.0).contains(&hour) && preference<social {
+                if let Some(h)=self.social_host(i) {
+                    let (me,to)=(self.ph(i),self.p(h).map_or(0,|p|p.home));
+                    self.hosts.insert(me,h);
+                    return self.go(i,to,Act::Visit);
+                }
+            }
+            if joy<0.75 && money>150.0 && aim!="money" && preference>0.68 {
+                let to=self.pick(i,Role::Meal);
+                if to!=0 {return self.go(i,to,Act::Leisure);}
+            }
+            if (10.0..20.0).contains(&hour) && age>=10.0 && r.done&WALKED==0 {
+                let to=self.pick(i,Role::Park);
+                if to!=0 {return self.go(i,to,Act::Walk);}
+            }
+        }
         }
         if home != 0 {
             self.go(i, home, Act::Home);
@@ -1929,17 +2006,21 @@ impl World {
         if self.age(c) < 58.0 { c.children as u32 } else { 0 }
     }
 
-    /// A child without food takes it from the parents' larder.
-    fn share_meals(&mut self, i: usize) {
-        if self.people[i].meals > 0 || self.age(&self.people[i]) >= 18.0 {
-            return;
-        }
-        for h in [self.people[i].mother, self.people[i].father] {
-            if let Some(p) = self.p_mut(h).filter(|p| p.meals > 0 && p.state != State::Corpse) {
-                let n = p.meals.min(3);
-                p.meals -= n;
-                self.people[i].meals = n;
-                return;
+    /// Real household supplies: children can take a parent's food, and
+    /// spouses share their spare reserves. No food is created or moved from
+    /// unrelated neighbors or a different address.
+    fn share_meals(&mut self,i:usize) {
+        let p=&self.people[i];
+        if p.meals>0 {return;}
+        let child=self.age(p)<18.0;
+        let home=p.home;
+        if home==0 {return;}
+        let kin=if child {[p.mother,p.father]}else{[p.spouse,0]};
+        for h in kin {
+            if let Some(p)=self.p_mut(h).filter(|p|p.home==home&&p.state!=State::Corpse&&p.health>0.0) {
+                let reserve=if child{0}else{2};
+                let n=p.meals.saturating_sub(reserve).min(3);
+                if n>0 {p.meals-=n;self.people[i].meals=n;return;}
             }
         }
     }
@@ -2096,5 +2177,80 @@ impl World {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod life50_tests {
+    use super::*;
+
+    fn civilian_city()->World {
+        let mut w=World::new(192,7);
+        w.cfg.auto_war=false;
+        w.cfg.auto_growth=false;
+        w.populate(1,1,550);
+        w
+    }
+
+    #[test]
+    fn hungry_resident_uses_available_affordable_business_or_stays_home() {
+        let mut w=civilian_city();
+        let i=w.people.iter().position(|c|c.alive&&c.home!=0&&w.age(c)>=18.0).unwrap();
+        w.tick=w.hour_ticks()*10;
+        w.people[i].hunger=1.2;
+        w.people[i].money=100.0;
+        w.cities[0].stock[FOOD]=100.0;
+        w.cities[0].price[FOOD]=2.0;
+        let (to,act)=w.food_outing(i).expect("restaurant at lunchtime");
+        assert_eq!(act,Act::Eat);
+        assert_eq!(w.def(w.b(to).unwrap()).role,Role::Meal);
+        let meal_ids:Vec<_>=w.cities[0].buildings.iter().copied().filter(|&j|w.role(j as usize)==Role::Meal).collect();
+        for j in meal_ids {w.buildings[j as usize].progress=0.5;}
+        let (to,act)=w.food_outing(i).expect("grocery fallback when restaurants close");
+        assert_eq!(act,Act::Shop);
+        assert_eq!(w.def(w.b(to).unwrap()).role,Role::Shop);
+        w.people[i].money=0.0;
+        assert!(w.food_outing(i).is_none());
+        w.people[i].money=100.0;
+        w.cities[0].stock[FOOD]=0.0;
+        assert!(w.food_outing(i).is_none());
+    }
+
+    #[test]
+    fn spouses_share_surplus_without_creating_food_or_feeding_from_another_address() {
+        let mut w=civilian_city();
+        let (a,b)=(w.spawn(1,30.0,true,1001).unwrap(),w.spawn(1,30.0,false,1001).unwrap());
+        let home=w.people.iter().find(|p|p.home!=0).unwrap().home;
+        w.people[a].home=home;w.people[b].home=home;
+        w.people[a].spouse=w.ph(b);w.people[b].spouse=w.ph(a);
+        w.people[a].meals=0;w.people[b].meals=4;
+        w.share_meals(a);
+        assert_eq!((w.people[a].meals,w.people[b].meals),(2,2));
+        w.people[a].meals=0;
+        w.share_meals(a);
+        assert_eq!(w.people[a].meals,0,"keep two meals for donor");
+        w.people[b].meals=8;w.people[b].home=0;
+        w.share_meals(a);
+        assert_eq!((w.people[a].meals,w.people[b].meals),(0,8));
+    }
+
+    #[test]
+    fn friends_are_unique_and_hosts_must_be_awake_at_their_own_home() {
+        let mut w=civilian_city();
+        let (i,fs)=(0..w.people.len()).find_map(|i| {
+            let friends=w.friends(i);
+            (!friends.is_empty()&&w.people[i].home!=0).then_some((i,friends))
+        }).unwrap();
+        assert!(fs.len()<=4);
+        assert_eq!(fs.iter().collect::<BTreeSet<_>>().len(),fs.len());
+        for h in fs.iter().copied() {
+            let j=slot(h);let home=w.people[j].home;
+            w.put_inside(j,home,Act::Sleep,600);
+        }
+        assert!(w.social_host(i).is_none());
+        let host=fs.into_iter().find(|&h|w.p(h).is_some_and(|p|p.home!=0)).unwrap();
+        let j=slot(host);let home=w.people[j].home;
+        w.put_inside(j,home,Act::Relax,600);
+        assert_eq!(w.social_host(i),Some(host));
     }
 }

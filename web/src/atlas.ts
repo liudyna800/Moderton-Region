@@ -8,6 +8,19 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   const el = (id:string) => document.getElementById(id)!;
   const panel=el('atlas'), layer=el('layer'), canvas=el('geo') as HTMLCanvasElement, r=engine.renderer;
   let serial=0;
+  const search=el('citySearch') as HTMLInputElement;
+  function filterPlaces() {
+    const query=search.value.trim().toLocaleLowerCase('ru');
+    let matches=0;
+    for(const b of el('places').querySelectorAll<HTMLButtonElement>('button')) {
+      b.hidden=!!query && !(b.dataset.search ?? '').includes(query);
+      if(!b.hidden) matches++;
+    }
+    const empty=el('places').querySelector<HTMLElement>('.searchEmpty');
+    if(empty) empty.hidden=matches>0;
+  }
+  search.oninput=filterPlaces;
+  el('refreshMap').onclick=()=>void refresh();
   // City blocks can grow between founding and capture events.
   window.setInterval(() => {
     if (!document.hidden && enabled() && panel.hidden && engine.speed) void refresh();
@@ -39,22 +52,23 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
     const hue=(id:number)=>Math.round((id*222.492+354)%360);
     const places=el('places'), scroll=places.scrollTop;
     places.replaceChildren();
-    function row(text:string,fn:()=>void, color?:string) {
+    function row(text:string,fn:()=>void, words:string, color?:string) {
       const b=document.createElement('button');
-      b.textContent=text; b.onclick=fn;
+      b.textContent=text; b.onclick=fn; b.dataset.search=words.toLocaleLowerCase('ru');
       if(color) b.style.color=color;
       places.append(b);
     }
     for(const c of countries) {
-      row('◆  '+c.name,()=>{ close(); void state(c.id); },'hsl('+hue(c.id)+' 94% 77%)');
-      for(const t of cities.filter(t=>t.country===c.id)) row((c.capital===t.id?'★ ':'• ')+t.name+' · '+t.people.toLocaleString('ru'),()=>{
+      const towns=cities.filter(t=>t.country===c.id);
+      row('◆  '+c.name,()=>{ close(); void state(c.id); }, [c.name,...towns.map(t=>t.name)].join(' '),'hsl('+hue(c.id)+' 94% 77%)');
+      for(const t of towns) row((c.capital===t.id?'★ ':'• ')+t.name+' · '+t.people.toLocaleString('ru'),()=>{
         visit(t.x,t.z); void town(t.id);
-      });
+      }, c.name+' '+t.name);
     }
-    if(!cities.length) places.textContent='Городов пока нет';
-    const stats=document.createElement('p');
-    stats.textContent='Жителей '+w.population.toLocaleString('ru')+' · Зданий '+w.buildings+' · Компаний '+w.companies;
-    places.append(stats);
+    const empty=document.createElement('p'); empty.className='searchEmpty';
+    empty.textContent=cities.length?'Ничего не найдено':'Городов пока нет';
+    places.append(empty); filterPlaces();
+    el('mapStats').textContent='Жителей '+w.population.toLocaleString('ru')+' · Зданий '+w.buildings+' · Компаний '+w.companies;
     places.scrollTop=scroll;
     const scale=Math.max(1,Math.ceil(1152/n));
     canvas.width=canvas.height=n*scale;
@@ -115,5 +129,9 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   el('show').onclick=()=>{toggle(!enabled());close();};
   panel.onclick=e=>{if(e.target===panel) close();};
   window.addEventListener('keydown',e=>{if(e.key==='Escape') close();});
-  return { refresh, open:()=>{panel.hidden=false;toggle(true);}, reset:()=>{serial++;close();toggle(false);} };
+  return { refresh, open:()=>{
+    // Never make stale city rows clickable during the asynchronous refresh.
+    el('places').replaceChildren(); el('mapStats').textContent='Обновляю карту…'; canvas.onclick=null;
+    panel.hidden=false; toggle(true);
+  }, reset:()=>{serial++;search.value='';close();toggle(false);} };
 }

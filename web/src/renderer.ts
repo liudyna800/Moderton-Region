@@ -1,3 +1,4 @@
+import { daylight, type Daylight } from './daylight';
 import { bake, type Baked, type Order } from './bake';
 import { sameBuildingPicture, sameMeshLayout } from './mesh-cache';
 import { Fleet, serviceModels } from './fleet';
@@ -11,7 +12,7 @@ import { carriageway, KERB, lampAt, signalsAt, writeStreets } from './street';
 import { fireVents, smokeSources, type Building } from './buildings';
 import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
-import { clamp, hash, lerp, lookTo, mul, norm, ortho, rand, visible, type Mat4, type Vec3 } from './math';
+import { clamp, hash, lerp, lookTo, mul, ortho, rand, visible, type Mat4, type Vec3 } from './math';
 import { MeshWriter } from './mesh';
 import { meshSpans, visibleSpans,visibleStatic } from './render-spans';
 import * as models from './models';
@@ -1108,18 +1109,10 @@ export class Renderer {
   }
   private bindWorld(p: Program): void { p.i('u_cells', 1).i('u_heights', 2).f('u_n', this.size); }
 
-  private sun(): { dir: Vec3; col: Vec3; sky: Vec3; ground: Vec3; fog: Vec3 } {
-    const a = ((this.hour - 6) / 12) * Math.PI;
-    const h = Math.sin(a);
-    const day = clamp(h * 3.2 + 0.25, 0, 1), warm = clamp(1 - Math.abs(h) * 2.6, 0, 1);
-    this.night = 1 - clamp(h * 4 + 0.5, 0, 1);
-    const moon = h < -0.06;
-    const dir = norm([Math.cos(a) * (moon ? -0.8 : 0.8), Math.max(0.16, Math.abs(h)), 0.42]);
-    const mix = (x: Vec3, y: Vec3, t: number): Vec3 => [lerp(x[0], y[0], t), lerp(x[1], y[1], t), lerp(x[2], y[2], t)];
-    const col = moon ? ([0.16, 0.21, 0.34] as Vec3) : mix(mix([0.1, 0.07, 0.06], [2.5, 2.3, 2.0], day), [2.1, 1.05, 0.5], warm * day);
-    const sky = mix([0.045, 0.07, 0.14], mix([0.52, 0.72, 1.05], [0.55, 0.52, 0.7], warm), day);
-    const fog = mix([0.03, 0.045, 0.085], mix([0.62, 0.74, 0.88], [0.92, 0.56, 0.36], warm * 0.8), day);
-    return { dir, col, sky, ground: mix([0.02, 0.022, 0.03], [0.26, 0.24, 0.2], day), fog };
+  private sun(): Daylight {
+    const sun=daylight(this.hour);
+    this.night=sun.night;
+    return sun;
   }
 
   private shadowVP: Mat4 | null = null;
@@ -1262,7 +1255,7 @@ export class Renderer {
     }
     const t = Math.tan(cam.fov / 2);
     gl.depthFunc(gl.LEQUAL);
-    common(this.programs.sky).f('u_right', ...(cam.right.map((v) => v * t * cam.aspect) as Vec3)).f('u_up', ...(cam.up.map((v) => v * t) as Vec3)).f('u_fwd', ...cam.dir);
+    common(this.programs.sky).f('u_solarDir', ...sun.solar).f('u_lunarDir', ...sun.lunar).f('u_solarCol', ...sun.solarCol).f('u_right', ...(cam.right.map((v) => v * t * cam.aspect) as Vec3)).f('u_up', ...(cam.up.map((v) => v * t) as Vec3)).f('u_fwd', ...cam.dir);
     gl.bindVertexArray(this.empty);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.enable(gl.BLEND);

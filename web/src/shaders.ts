@@ -586,15 +586,43 @@ export const EMPTY_FS = `void main(){}`;
 
 export const SKY_VS = `out vec2 v;void main(){v=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(v,.99999,1.);}`;
 export const SKY_FS = `
-in vec2 v;out vec4 o;uniform vec3 u_right,u_up,u_fwd;
+in vec2 v;out vec4 o;uniform vec3 u_right,u_up,u_fwd,u_solarDir,u_lunarDir,u_solarCol;
 ${NOISE}${LIGHT}
 void main(){vec3 d=normalize(u_fwd+u_right*v.x+u_up*v.y);
  float y=max(d.y,0.);vec3 c=mix(u_fogCol,u_skyCol*1.15,pow(y,.55));
- float s=max(dot(d,u_sunDir),0.);c+=u_sunCol*(pow(s,900.)*14.+pow(s,9.)*.13);
- float m=max(dot(d,-u_sunDir),0.);c+=vec3(.75,.8,.9)*smoothstep(.9993,.9996,m)*u_night;
- if(d.y>.02){vec2 p=d.xz/(d.y+.12)*2.2+u_time*.006;float k=ns(p)*.5+ns(p*2.1+4.)*.28+ns(p*4.3)*.15+ns(p*9.)*.07;
-  k=smoothstep(.52,.8,k)*smoothstep(.02,.2,d.y);c=mix(c,(u_sunCol*.55+u_skyCol*.9)*(1.05-k*.25),k*.8);
-  vec2 g=d.xz/(d.y+.3)*90.;float t=h21(floor(g));c+=vec3(step(.9965,t)*smoothstep(.5,.1,length(fract(g)-.5)))*u_night*(1.-k)*.8;}
+ // Atmospheric twilight persists below the horizon, but the solar
+ // disc itself must never be mistaken for the moon or its light.
+ float s=max(dot(d,u_solarDir),0.);
+ float solarVisible=smoothstep(-.018,.02,u_solarDir.y)*smoothstep(-.012,.004,d.y);
+ float halo=smoothstep(-.17,.15,u_solarDir.y);
+ c+=u_solarCol*(pow(s,1250.)*10.*solarVisible+pow(s,12.)*.16*halo);
+ float m=dot(d,u_lunarDir);
+ if(u_night>.015&&u_lunarDir.y>-.025&&d.y>.0){
+  float lunarVisible=smoothstep(-.015,.055,u_lunarDir.y)*u_night;
+  c+=vec3(.19,.27,.45)*pow(max(m,0.),70.)*.16*lunarVisible;
+  if(m>.99924){
+   float disc=smoothstep(.99924,.99945,m);
+   vec3 axis=normalize(cross(vec3(0.,1.,0.),u_lunarDir));
+   vec2 p=vec2(dot(d,axis),dot(d,cross(u_lunarDir,axis)))*27.;
+   float maria=ns(p*4.+vec2(17.,36.));
+   float rim=smoothstep(.0,.001,max(0.,m-.99924));
+   c+=mix(vec3(.33,.37,.43),vec3(.71,.76,.83),maria)*disc*(.76+.24*rim)*lunarVisible;
+  }
+ }
+ if(d.y>.02){
+  vec2 p=d.xz/(d.y+.12)*2.2+vec2(u_time*.006,u_time*.002);
+  float k=ns(p)*.5+ns(p*2.1+4.)*.28+ns(p*4.3)*.15+ns(p*9.)*.07;
+  k=smoothstep(.47,.76,k)*smoothstep(.02,.2,d.y);
+  // Clouds shade the brighter sunward side, retain cool grey bases,
+  // and tint naturally with the dawn/sunset horizon.
+  vec3 cloud=mix(u_skyCol*.63+u_fogCol*.29,u_skyCol*.91+u_solarCol*.20*halo,1.-k*.65);
+  if(u_night>.02){
+   vec2 g=d.xz/(d.y+.3)*90.;float t=h21(floor(g));vec2 f=fract(g)-.5;
+   float star=step(.9962,t)*(1.-smoothstep(.075,.28,length(f)))*u_night*smoothstep(.03,.22,d.y);
+   c+=mix(vec3(.68,.78,1.),vec3(1.,.87,.70),fract(t*317.))*star*(1.-smoothstep(.9989,.99924,m));
+  }
+  c=mix(c,cloud,k*.82);
+ }
  c=c*(1.+c*.12)/(1.+c*.55);o=vec4(pow(c*1.32,vec3(1./2.2)),1.);}`;
 
 /** Particles move along closed-form paths, so a live particle costs no CPU time at all. */

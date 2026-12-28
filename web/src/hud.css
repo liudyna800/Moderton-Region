@@ -117,3 +117,40 @@ aside h2{margin:0;font-size:16px}
 
 #menu [role=alert] { display:grid; gap:12px; padding:8px; }
 #menu [role=alert] p { font-size:15px; line-height:1.5; letter-spacing:normal; text-transform:none; margin:0; }
+
+/* Civilian inspector: status at a glance, and a manual refresh instead of
+   polling the worker while the player is looking at the city. */
+#card{width:min(320px,calc(100vw - 20px))}
+.cardHead{position:sticky;top:-16px;z-index:1;background:var(--p);display:flex;align-items:center;justify-content:space-between;gap:6px;margin:-16px -16px 10px;padding:6px 10px;border-bottom:1px solid var(--l);border-radius:16px 16px 0 0}
+#card .cardHead h2{margin:0;line-height:1.25;overflow-wrap:anywhere}
+.cardControls{display:flex;flex:none}
+.cardControls button,#refreshMap{width:44px;min-height:44px;padding:0;font-size:22px}
+#card .cardControls #close{position:static}
+#updateCard{color:var(--mint)}
+#updateCard:disabled{opacity:.5}
+#cardMetrics{display:grid;gap:6px;margin-bottom:12px}
+.metric{display:grid;grid-template-columns:1fr auto;gap:2px 7px;align-items:center;font-size:12px}
+.metric strong{font-variant-numeric:tabular-nums;color:#edf6fd}
+.metricBar{height:5px;grid-column:1/-1;border-radius:4px;background:#ffffff22;overflow:hidden}
+.metricBar>span{height:100%;display:block;background:var(--mint);border-radius:4px}
+.metricBar>span[data-level=mid]{background:var(--y)}
+.metricBar>span[data-level=low]{background:#ff9883}
+#card:not([data-list=true]) #actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+#card:not([data-list=true]) #actions button{min-height:44px;padding:7px 5px;font-size:12px}
+#card:not([data-list=true]) #actions button:only-child{grid-column:1/-1}
+#mapStats{font-size:11px;color:#abc6db;line-height:1.35}
+.mapSearch{display:flex;gap:4px;align-items:center}
+#citySearch{font:inherit;color:white;min-width:0;flex:1;width:100%;height:38px;border-radius:9px;background:#0b1f32;border:1px solid var(--l);padding:6px 9px;user-select:text;-webkit-user-select:text}
+#citySearch:focus-visible{outline:2px solid var(--y);outline-offset:-2px}
+#refreshMap{color:var(--mint)}
+.searchEmpty{font-size:12px;color:#abc6db;text-align:center}
+#qualityHint{color:#b6cede;margin:0!important;letter-spacing:0!important;text-transform:none!important}
+.qualitySetting select{min-width:110px}
+@media(max-width:610px){
+ #sheet{width:min(94vw,55dvh)}
+ aside{height:40dvh;min-height:230px}
+ #card{width:min(310px,calc(100vw - 20px))}
+}
+@media(max-height:500px){
+ #card .cardHead{top:-16px}
+}

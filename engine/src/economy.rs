@@ -6,6 +6,14 @@ use crate::world::World;
 
 const SALES_TAX: f64 = 0.05;
 const USED_CAR: f64 = 420.0;
+const PANTRY_CAP: u8 = 30;
+
+/// Stable civilian prices move toward a supply-dependent quote instead of
+/// compounding indefinitely. When a shortage ends, affordability recovers.
+fn civilian_quote(old: f32, base: f32, gap: f32) -> f32 {
+    let target = base * if gap >= 0.0 { 1.0 + 1.25 * gap } else { 1.0 + 0.35 * gap };
+    (old + (target - old) * 0.16).clamp(base * 0.5, base * 2.5)
+}
 
 impl World {
     /// The state pays; when the treasury is empty it issues money, and `minted` records it.
@@ -82,6 +90,15 @@ impl World {
 
     fn produce(&mut self, k: usize, company: u16, def: &Def, mut q: f32) {
         let city = &mut self.cities[k];
+        // Ordinary food, consumer-goods and office production needs a paying
+        // buyer. Do not consume inputs for a shipment the market can't afford.
+        // The market replenishes liquidity with retail sales and daily grants.
+        if matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
+            && matches!(def.output as usize, FOOD | GOODS | SERVICE)
+            && (def.input_rate <= 0.0 || def.input as usize != ARMS) {
+            let unit = city.price[def.output as usize] as f64 * 0.85;
+            if unit > 0.0 { q = q.min((city.market.max(0.0) / unit) as f32); }
+        }
         let Some(firm) = self.companies.get_mut(company.wrapping_sub(1) as usize) else { return };
         if def.input_rate > 0.0 {
             let good = def.input as usize;
@@ -106,17 +123,37 @@ impl World {
 
     /// Retail purchase: the market gets the wholesale price, the shop its margin, the city the tax.
     pub fn buy(&mut self, i: usize, place: Handle, good: usize, want: f32, markup: f32) {
-        let Some((company, bcity)) = self.b(place).map(|b| (b.company, b.city)) else { return };
+        if !matches!(good, FOOD | GOODS | SERVICE) || !want.is_finite() || want <= 0.0
+            || !markup.is_finite() || markup < 1.0 { return; }
+        let Some(b) = self.b(place) else { return };
+        let role = self.def(b).role;
+        if b.progress < 1.0 || b.fire > 0.0 || b.integrity() < 0.55 { return; }
+        // A restaurant serves a meal on site, a store fills a pantry, and a
+        // park offers leisure. Closed or inappropriate venues don't sell.
+        let served = good == FOOD && markup > 2.0;
+        if !match good {
+            FOOD if served => role == Role::Meal,
+            FOOD | GOODS => role == Role::Shop,
+            SERVICE => matches!(role, Role::Park | Role::Meal),
+            _ => false,
+        } { return; }
+        let (company, bcity) = (b.company, b.city);
         let Some(city) = self.cities.get_mut(bcity.wrapping_sub(1) as usize) else { return };
         let price = (city.price[good] * markup) as f64 * (1.0 + SALES_TAX);
+        if !(price > 0.0 && price.is_finite()) { return; }
         let c = &mut self.people[i];
-        let mut q = want.min(city.stock[good]).min((c.money / price) as f32).max(0.0);
+        let room = if good == FOOD && !served { PANTRY_CAP.saturating_sub(c.meals) as f32 }
+            else if served { 1.0 } else { want };
+        let mut q = want.min(room).min(city.stock[good]).min((c.money / price) as f32).max(0.0);
         if good == FOOD {
             q = q.floor();
         }
-        if q <= 0.0 {
-            return;
+        // Conversion to f32 can round a fractional affordable quantity up.
+        // Preserve a nonnegative wallet even at the exact price boundary.
+        if q as f64 * price > c.money {
+            q = if good == FOOD { q - 1.0 } else { f32::from_bits(q.to_bits().saturating_sub(1)) };
         }
+        if q <= 0.0 { return; }
         let total = q as f64 * price;
         let wholesale = (q * city.price[good]) as f64;
         let tax = total * SALES_TAX / (1.0 + SALES_TAX);
@@ -137,7 +174,7 @@ impl World {
                 c.hunger = (c.hunger - 0.8).max(0.0);
                 c.joy = (c.joy + 0.15).min(1.0);
             }
-            FOOD => c.meals = (c.meals + q as u8).min(30),
+            FOOD => c.meals = c.meals.saturating_add(q as u8).min(PANTRY_CAP),
             _ => c.joy = (c.joy + 0.12 * q).min(1.0),
         }
     }
@@ -276,7 +313,11 @@ impl World {
         for g in 0..GOOD_COUNT {
             let target = (people * DAYS[g]).max(20.0);
             let gap = ((target - c.stock[g]) / target).clamp(-1.0, 1.0);
-            c.price[g] = (c.price[g] * (1.0 + 0.08 * gap)).clamp(BASE_PRICE[g] * 0.5, BASE_PRICE[g] * 2.5);
+            c.price[g] = if matches!(g, FOOD | GOODS | SERVICE) {
+                civilian_quote(c.price[g], BASE_PRICE[g], gap)
+            } else {
+                (c.price[g] * (1.0 + 0.08 * gap)).clamp(BASE_PRICE[g] * 0.5, BASE_PRICE[g] * 2.5)
+            };
         }
         c.stock[SERVICE] *= 0.7;
         // Food spoils above a two-month reserve.

@@ -5,6 +5,7 @@ import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
 import { decorate } from './icons';
+import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, type Metric } from './city-hud';
 /** Moderton Region: the god game on top of Moderton Engine. */
 import { EventKind, ModertonEngine, Shot, Subject, type CameraMode, type GameEvent, type Hit, type Quality } from './index';
 import { Terrain } from './engine';
@@ -121,11 +122,38 @@ function group(id: string): void {
 
 type Row = [string, string];
 interface Action { label: string; run: () => unknown }
-function closeCard(): void { endTalk(); $('#card').hidden = true; }
-function card(title: string, rows: Row[], actions: Action[] = [], conversation = false): void {
+let cardEpoch = 0, cardKey = '', refreshCard: (() => Promise<void>) | undefined;
+interface CardDetail { key: string; metrics?: Metric[]; refresh?: () => Promise<void> }
+function beginCard(): number { return ++cardEpoch; }
+function closeCard(): void { beginCard(); refreshCard = undefined; cardKey = ''; endTalk(); $('#card').hidden = true; }
+$('#updateCard').onclick = async () => {
+  const button = $<HTMLButtonElement>('#updateCard'), update = refreshCard;
+  if (!update || button.disabled) return;
+  const before = cardKey, scroll = $('#card').scrollTop;
+  button.disabled = true;
+  try { await update(); if (before === cardKey && !$('#card').hidden) $('#card').scrollTop = scroll; }
+  catch (e) { report(e); }
+  finally { button.disabled = false; }
+};
+function showMetrics(metrics: Metric[]): void {
+  const section = $('#cardMetrics');
+  section.replaceChildren(...metrics.map(m => {
+    const row = document.createElement('div'); row.className = 'metric';
+    const label = document.createElement('span'); label.textContent = m.label;
+    const value = document.createElement('strong'); value.textContent = m.value;
+    const bar = document.createElement('span'); bar.className = 'metricBar';
+    const fill = document.createElement('span'); fill.style.width = `${Math.round(m.fraction * 100)}%`;
+    fill.dataset.level = m.fraction < .4 ? 'low' : m.fraction < .75 ? 'mid' : 'high';
+    bar.append(fill); row.append(label, value, bar); return row;
+  }));
+  section.hidden = !metrics.length;
+}
+function card(title: string, rows: Row[], actions: Action[] = [], conversation = false, detail?: CardDetail): void {
   if (!conversation) endTalk();
   $('#card').dataset.list='false';
   $('#title').textContent = title;
+  cardKey = detail?.key ?? ''; refreshCard = detail?.refresh;
+  $('#updateCard').hidden = !refreshCard; showMetrics(detail?.metrics ?? []);
   $('#rows').innerHTML = rows.map(([a, b]) => `<dt>${safe(a)}</dt><dd>${safe(b)}</dd>`).join('');
   const box = $('#actions'); $('#card').scrollTop = 0;
   box.replaceChildren(...actions.map((a) => { const b = document.createElement('button'); b.textContent = a.label; b.onclick = () => void a.run(); return b; }));
@@ -152,7 +180,9 @@ function followTrip(id: number): void {
 }
 async function dispatcher(): Promise<void> {
   group('');
+  const token = beginCard();
   const s = await engine.describe(Subject.Services), list = trips().sort((a, b) => a.duty - b.duty);
+  if (token !== cardEpoch) return;
   card('Службы города', [
     ['Машин на выезде', num(list.length)], ['Завалов осталось', num(s.rubble)], ['Вывезено на свалку', num(s.dumped)], ['Спасено людей', num(s.rescued)],
     ['Получили помощь врачей', num(s.treated)], ['Похоронено', num(s.buried)], ['Разобрано домов', num(s.demolished)], ['Рейсов с материалами', num(s.shipments)],
@@ -164,18 +194,27 @@ $('#dispatch').onclick=()=>void dispatcher();
 $('#view').addEventListener('pointerdown',stopTracking);
 
 async function citizen(id: number): Promise<void> {
+  const token = beginCard();
   const p = await engine.describe(Subject.Citizen, id);
+  if (token !== cardEpoch) return;
   if (!p) return say('Этого жителя больше нет');
   const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
   const named = async (list: number[]): Promise<string> => (await Promise.all(list.filter(Boolean).map((h) => engine.describe(Subject.Citizen, h)))).filter(Boolean).map((q: any) => q.name).join(', ');
-  const [family, friends] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends)]);
-  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Здоровье', percent(p.health)], ['Энергия',percent(p.energy)], ['Сытость',percent(Math.max(0,1-p.hunger))], ['Гигиена',percent(p.hygiene??1)], ['Настроение', percent(p.joy)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', (await engine.describe(Subject.Citizen, p.host))?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
-    [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])]);
+  const [family, friends, host] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends), p.host ? engine.describe(Subject.Citizen, p.host) : null]);
+  if (token !== cardEpoch) return;
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Опыт', percent(p.skill)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', host?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
+    [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, { label: 'Где находится', run: () => look(p.x, p.z) }, ...(p.home ? [{ label: 'Дом жителя', run: () => house(p.home, true) }] : []), ...(p.job ? [{ label: 'Место работы', run: () => house(p.job, true) }] : []), ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])], false,
+    { key: 'citizen:'+id, metrics: citizenMetrics(p), refresh: () => citizen(id) });
 }
-async function house(id: number): Promise<void> {
+async function house(id: number, focus = false): Promise<void> {
+  const token = beginCard();
   const b = await engine.describe(Subject.Building, id);
-  if (!b) return;
-  const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Работает', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет'], ['Целостность', percent(b.integrity)]];
+  if (!b || token !== cardEpoch) return;
+  if (focus) {
+    const shape = engine.renderer.buildings.get(id & 0xfffff);
+    if (shape) look((shape.x + shape.w/2)*CELL, (shape.z + shape.d/2)*CELL);
+  }
+  const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Сотрудников', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет']];
   if (b.workers && b.style > 2) rows.push(['Работает ночью', b.nights ? 'да, посменно' : b.locked ? 'нет, закрыто на ключ' : 'нет']);
   if(b.condemned) rows.unshift(['Состояние','Опасный, под снос']);
   if(b.rubble) rows.unshift(['Завалы', num(b.rubble) + ' (кузов вмещает 10)']);
@@ -188,14 +227,17 @@ async function house(id: number): Promise<void> {
       ['Решение владельца', b.choice === 3 ? `отложил восстановление примерно на ${num(Math.max(1, Math.round(b.wait)))} дн.` : b.ownerKind === 0 ? (b.slow > 1.2 ? 'чинить по мере денег в бюджете' : 'чинить сразу') : b.choice === 2 ? 'чинить частями, недостающее добавит город' : 'чинить сразу, денег хватает']);
   }
   if(b.wiring) rows.unshift(['Проводка','Нужен ремонт']);
-  if (b.progress < 1) rows.unshift(['Построено', percent(b.progress)]);
   if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);
   if (b.style === 29) rows.unshift(['Занято и забронировано', `${b.parking} из 14`]);
   if (b.style === 27 || b.style === 28) rows.unshift(['Машин в наличии', num(b.cars)]);
   const parkName = b.style === 21 ? PARKS[hash(engine.renderer.buildings.get(id & 0xfffff)?.seed ?? 0) % 5] : null;
-  card(parkName ?? BUILDINGS[b.style >= 27 ? b.style : b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : []);
+  if (b.owner) rows.push(['Владелец', b.owner]);
+  if (b.locked) rows.push(['Вход', 'Закрыто']);
+  card(parkName ?? BUILDINGS[b.style >= 27 ? b.style : b.kind] ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : [], false,
+    { key: 'building:'+id, metrics: buildingMetrics(b), refresh: () => house(id) });
 }
 async function vehicle(id: number): Promise<void> {
+  const token = beginCard();
   const v = await engine.describe(Subject.Vehicle, id);
   if (!v) return;
   const owner = v.ownerKind === 'citizen' ? await engine.describe(Subject.Citizen, v.owner)
@@ -206,6 +248,7 @@ async function vehicle(id: number): Promise<void> {
     v.goal ? engine.describe(Subject.Building, v.goal) : null,
     Promise.all(v.passengers.map((h: number) => engine.describe(Subject.Citizen, h))),
   ]);
+  if (token !== cardEpoch) return;
   const rows: Row[] = [['Владелец', owner?.name ?? BUILDINGS[owner?.style] ?? 'Муниципалитет'],
     ['Состояние', v.parked ? 'на стоянке' : v.stalled ? 'остановилась вне парковки' : 'в пути'],
     ['Пассажиры', riders.map((p) => p?.name).filter(Boolean).join(', ') || 'нет']];
@@ -213,20 +256,26 @@ async function vehicle(id: number): Promise<void> {
   if (goal) rows.push(['Куда едет', BUILDINGS[goal.style] ?? BUILDINGS[goal.kind] ?? 'Здание']);
   card(`Машина №${id}`, rows, [
     { label: 'Показать на карте', run: () => look(v.x, v.z) },
-    ...(v.driver ? [{ label: 'Глазами водителя', run: () => person(v.driver, false) }] : []),
-  ]);
+    ...(v.driver ? [{ label: 'О водителе', run: () => citizen(v.driver) }, { label: 'Глазами водителя', run: () => person(v.driver, false) }] : []),
+  ], false, { key: 'vehicle:'+id, refresh: () => vehicle(id) });
 }
-async function town(id: number): Promise<void> {
+async function town(id: number, market = false): Promise<void> {
+  const token = beginCard();
   const c = await engine.describe(Subject.City, id);
-  if (!c) return;
+  if (!c || token !== cardEpoch) return;
   const country = await engine.describe(Subject.Country, c.country);
-  card(c.name, [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Строится', num(c.sites)], ['Мест в домах', num(c.housing)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Настроение', percent(c.mood)], ['Электричество', `${num(c.supply)} из ${num(c.demand)} кВт`], ['Бюджет', num(c.cash)]],
-    [{ label: 'Страна', run: () => state(c.country) }, { label: 'Показать', run: () => look(c.x, c.z) }]);
+  if (token !== cardEpoch) return;
+  const rows: Row[] = market ? cityMarket(c) : [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Зданий', num(c.buildings)], ['Строится', num(c.sites)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Зданий без света', num(c.dark)], ['Бюджет', num(c.cash)]];
+  card(market ? c.name+' · Рынок' : c.name, rows,
+    [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
+    { key: (market ? 'market:' : 'city:')+id, metrics: market ? [] : cityMetrics(c), refresh: () => town(id, market) });
 }
 async function state(id: number): Promise<void> {
+  const token = beginCard();
   const c = await engine.describe(Subject.Country, id), w = await engine.describe(Subject.World);
   if (!c) return;
   const others = (await Promise.all(w.countries.filter((k: number) => k !== id).map((k: number) => engine.describe(Subject.Country, k)))) as any[];
+  if (token !== cardEpoch) return;
   const enemies = others.filter((o) => c.war.includes(o.id));
   card(c.name, [['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
     others.map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
@@ -432,6 +481,7 @@ function endTalk(notify = true): void {
   talkingTo = speaker = 0;
 }
 async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promise<void> {
+  beginCard();
   const me = engine.controlling ? engine.followed_ : 0;
   if (me === id) return say('Нельзя разговаривать с собой');
   if (talkingTo !== id) endTalk();
@@ -496,9 +546,11 @@ engine.controls.onTap = async (u, v) => {
   const h = engine.pick(u, v);
   if (!h) return;
   if (TOOLS[tool]) return void TOOLS[tool].use(h);
+  const tapToken = beginCard();
   if (engine.controlling) {
     const c = engine.camera.eye, inside = engine.renderer.occupants;
     let id = await engine.citizenNear(h.x, h.z, 2.5), best = 4;
+    if (tapToken !== cardEpoch) return;
     if (id === engine.followed_ || Math.hypot(h.x - c[0], h.z - c[2]) > 7) id = 0;
     if (!id) for (const [k, p] of inside.people) { const d = Math.hypot(p.x - c[0] - engine.camera.dir[0] * 1.5, p.z - c[2] - engine.camera.dir[2] * 1.5); if (Math.abs(p.y + 1.6 - c[1]) < 1.2 && d < best && k !== engine.followed_) { best = d; id = k; } }
     if (id) void talk(id);
@@ -510,11 +562,14 @@ engine.controls.onTap = async (u, v) => {
   if (car) return vehicle(car);
   if (engine.renderer.politics) {
     const cell = await engine.describe(Subject.Cell, h.cell);
+    if (tapToken !== cardEpoch) return;
     if (cell?.city >= 0) return town(cell.city);
   }
   const id = await engine.citizenNear(h.x, h.z, engine.camera.mode === 'pixel' ? 3 : 2.5);
+  if (tapToken !== cardEpoch) return;
   if (id) return citizen(id);
   const cell = await engine.describe(Subject.Cell, h.cell);
+  if (tapToken !== cardEpoch) return;
   if (cell?.building) return house(cell.building);
   if (cell?.city >= 0) return town(cell.city);
   closeCard();
@@ -581,10 +636,21 @@ setInterval(() => {
   if (s.tick) $('#stat').textContent = `День ${s.day}, ${String(Math.floor(s.hour)).padStart(2, '0')}:${String(m).padStart(2, '0')} · жителей ${num(s.people)} · машин ${num(s.vehicles)} · ${Math.round(s.fps)} FPS`;
 }, 400);
 
-const quality = params.get('quality') as Quality;
-const fixedQuality = ['low','medium','high'].includes(quality);
-engine.renderer.quality = fixedQuality ? quality : (phone ? 'medium' : 'high');
-engine.renderer.adaptive = !fixedQuality;
+const qualityControl = $<HTMLSelectElement>('#quality');
+const qualityChoices = ['auto', 'low', 'medium', 'high'] as const;
+const qualityChoice = (value: unknown): typeof qualityChoices[number] => qualityChoices.includes(value as typeof qualityChoices[number]) ? value as typeof qualityChoices[number] : 'auto';
+let savedQuality = 'auto';
+try { savedQuality = localStorage.getItem('moderton-quality') ?? 'auto'; } catch { /* private browsing */ }
+function applyQuality(value: typeof qualityChoices[number], storeChoice = false): void {
+  qualityControl.value = value;
+  engine.renderer.quality = value === 'auto' ? (phone ? 'medium' : 'high') : value as Quality;
+  engine.renderer.adaptive = value === 'auto';
+  engine.renderer.hud.scale = 1;
+  $('#qualityHint').textContent = value === 'auto' ? 'Авто: качество подстраивается под устройство.' : 'Выбран уровень графики; разрешение подстраивается под FPS.';
+  if (storeChoice) try { localStorage.setItem('moderton-quality', value); } catch { /* private browsing */ }
+}
+qualityControl.onchange = () => applyQuality(qualityChoice(qualityControl.value), true);
+applyQuality(qualityChoice(params.get('quality') ?? savedQuality));
 if (params.has('seed') || params.has('mode')) {
   const m = params.get('mode') as CameraMode;
   void menuTask(async () => { await world(intParam(params.get('seed'), 7, 1, 2147483647), intParam(params.get('countries'), 3, 0, 5)); await mode(['iso','free','pixel','person'].includes(m) ? m : 'iso'); });

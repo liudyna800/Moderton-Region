@@ -20,6 +20,12 @@ const REACH: f32 = 210.0;
 const SPARE_BAYS: usize = 5;
 type Point = (f32, f32);
 
+/// Braking envelope in metres per tick. No square root during cruising.
+fn road_speed_limit(distance: f32, straight: bool) -> f32 {
+    if straight || distance >= 5.1 { 1.35 }
+    else { (0.55_f32.powi(2)+0.30*distance).sqrt().min(1.35) }
+}
+
 /// Reused sparse-linked grid: one cell lookup per walking step instead of eighteen tree lookups.
 /// Cars may move later in the tick, so their indexed bounds include the maximum step margin.
 #[derive(Default)]
@@ -250,8 +256,8 @@ impl World {
         Some((b.door.0 - center.0) * -dz as f32 + (b.door.1 - center.1) * dx as f32)
     }
 
-    /// A bay's position, orientation and manoeuvring points from the entrance.
-    fn bay_geometry(&self, bay: Bay) -> Option<(Point, f32, Vec<Point>)> {
+    /// The allocation-free parking layout shared by search and manoeuvring.
+    fn bay_layout(&self, bay: Bay) -> Option<(Point, f32, [Point;4])> {
         self.bay_road(bay)?;
         let b = self.b(bay.lot)?;
         let (dx, dz) = DIRS[b.side as usize];
@@ -271,7 +277,12 @@ impl World {
         let gate = (b.door.0 - dx * 12.0, b.door.1 - dz * 12.0);
         let dir = if front { 1.0 } else { -1.0 };
         let p = (aisle.0 + dx * 7.0 * dir, aisle.1 + dz * 7.0 * dir);
-        Some((p, (dx * dir).atan2(dz * dir), vec![b.door, gate, aisle, p]))
+        Some((p, (dx * dir).atan2(dz * dir), [b.door, gate, aisle, p]))
+    }
+
+    /// Materialize a route only for a bay actually used by a vehicle.
+    fn bay_geometry(&self, bay: Bay) -> Option<(Point, f32, Vec<Point>)> {
+        self.bay_layout(bay).map(|(point,yaw,path)| (point,yaw,path.to_vec()))
     }
 
     /// Vacant bays around a building, nearest first; the wider circle is searched only when the close one is full.
@@ -342,7 +353,7 @@ impl World {
                     if Some(bay) == exclude || self.traffic.bays.contains_key(&bay) {
                         continue;
                     }
-                    if let Some((point, _, _)) = self.bay_geometry(bay) {
+                    if let Some((point, _, _)) = self.bay_layout(bay) {
                         let d = distance(point, b.door);
                         if d <= reach {
                             result.push((d, bay));
@@ -586,19 +597,7 @@ impl World {
         } else {
             pickup.push(start);
         }
-        let chosen = self
-            .free_bays(goal, old_bay)
-            .into_iter()
-            .take(12)
-            .find_map(|(_, bay)| {
-                let end = self.bay_road(bay)?;
-                if road == end {
-                    return None;
-                }
-                self.roads
-                    .route(&self.map, road, end)
-                    .map(|path| (bay, path))
-            });
+        let chosen = self.choose_drive_bay(road, goal, old_bay);
         let Some((bay, path)) = chosen else {
             return false;
         };
@@ -628,6 +627,45 @@ impl World {
         self.people[i].path = path;
         if !delivery&&from!=0{self.late_boarders(i,id,from,goal);}
         true
+    }
+
+    /// Pick parking by the entire trip, not by the closest parking space alone.
+    /// Adjacent spaces share the same entrance and road route, so searching
+    /// their routes again wastes work and can hide a reachable second lot.
+    /// Search the wider walking radius only when the close lots are unusable.
+    fn choose_drive_bay(&mut self, road: usize, goal: Handle, exclude: Option<Bay>) -> Option<(Bay, Vec<u32>)> {
+        let mut tried = BTreeSet::new();
+        for reach in [NEAR, REACH] {
+            let mut best: Option<(f32, Bay, Vec<u32>)> = None;
+            // A few distinct, connected entrances are enough to choose a
+            // practical car+walk itinerary. Cheap component checks avoid
+            // repeatedly searching a road island disconnected from the car.
+            let mut searched = 0;
+            for (walk, bay) in self.bays_within(goal, exclude, reach) {
+                let Some(end) = self.bay_road(bay) else { continue };
+                if end == road || self.roads.net.get(road) != self.roads.net.get(end) || !tried.insert(end) {
+                    continue;
+                }
+                let (a,b) = (self.map.xz(road), self.map.xz(end));
+                let lower = walk + ((a.0-b.0).abs()+(a.1-b.1).abs()) as f32*CELL*0.35;
+                if best.as_ref().is_some_and(|(score,_,_)| lower > *score) { continue; }
+                searched += 1;
+                let Some(path) = self.roads.route(&self.map, road, end) else { continue };
+                let distance: f32 = path.windows(2).map(|w| {
+                    let (a,b) = (self.map.xz(w[0] as usize),self.map.xz(w[1] as usize));
+                    ((a.0-b.0).abs()+(a.1-b.1).abs()) as f32*CELL
+                }).sum();
+                // Walking is slower than driving; a slightly farther lot
+                // can win when it avoids a long drive around the district.
+                let score = walk + distance*0.35;
+                if best.as_ref().is_none_or(|(prev,old,_)| score < *prev || score == *prev && bay < *old) {
+                    best = Some((score,bay,path));
+                }
+                if searched >= 4 { break; }
+            }
+            if let Some((_,bay,path)) = best { return Some((bay,path)); }
+        }
+        None
     }
 
     /// Room/door exit times are staggered, so somebody leaving the same
@@ -1584,8 +1622,18 @@ impl World {
         };
         let (dx, dz) = (target.0 - at.0, target.1 - at.1);
         let d = dx.hypot(dz);
-        let max_speed = if t.stage == Stage::Road && d > 3.0 {
-            1.35
+        let straight = t.stage == Stage::Road && d < 5.1 && {
+            let path = &self.people[i].path;
+            leg > 0 && leg+1 < path.len() && {
+                let (a,b,c) = (self.map.xz(path[leg-1] as usize),self.map.xz(path[leg] as usize),self.map.xz(path[leg+1] as usize));
+                ((b.0-a.0).signum(),(b.1-a.1).signum()) == ((c.0-b.0).signum(),(c.1-b.1).signum())
+            }
+        };
+        // Keep cruising along straight road segments. On approach to a bend
+        // or the parking turn, progressively brake to the manoeuvring speed,
+        // rather than dropping from full speed to 0.55 in one step.
+        let max_speed = if t.stage == Stage::Road {
+            road_speed_limit(d,straight)
         } else {
             0.55
         };
@@ -2427,5 +2475,54 @@ mod pedestrian_cache_tests {
                 assert_eq!((actual.0.to_bits(),actual.1.to_bits()),(expected.0.to_bits(),expected.1.to_bits()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod arrival_parking50_tests {
+    use super::*;
+    use crate::catalog::kind;
+    use crate::map::terrain;
+
+    #[test]
+    fn cars_brake_progressively_for_turns_but_cruise_through_straights() {
+        assert_eq!(road_speed_limit(0.0,true),1.35);
+        assert_eq!(road_speed_limit(12.0,false),1.35);
+        assert_eq!(road_speed_limit(0.0,false),0.55);
+        let mut previous=0.0;
+        for step in 0..60 {
+            let speed=road_speed_limit(step as f32/10.0,false);
+            assert!(speed>=previous && speed<=1.35);
+            previous=speed;
+        }
+    }
+
+    #[test]
+    fn destination_parking_checks_distinct_reachable_entrances_and_widens_search() {
+        let mut w = World::new(128,42);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        w.cfg.auto_growth=false;
+        w.cfg.auto_war=false;
+        w.draw_road(10,20,65,20);
+        w.draw_road(34,26,47,26);
+        w.roads.rebuild(&w.map);
+        let goal=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+        let disconnected=w.place(PARKING,39,24,1,1.0).unwrap();
+        let reachable=w.place(PARKING,52,18,1,1.0).unwrap();
+        let start=w.map.idx(15,20).unwrap();
+        let close=w.bays_within(goal,None,NEAR);
+        assert!(!close.is_empty());
+        assert!(close.iter().all(|(_,b)| b.lot==disconnected));
+        assert_ne!(w.roads.net[w.b(disconnected).unwrap().access as usize],w.roads.net[start]);
+        let (chosen,path)=w.choose_drive_bay(start,goal,None).expect("farther reachable parking");
+        assert_eq!(chosen.lot,reachable);
+        assert_eq!(path.first().copied(),Some(start as u32));
+        assert_eq!(path.last().copied(),Some(w.b(reachable).unwrap().access));
+        let near=w.place(PARKING,43,18,1,1.0).unwrap();
+        let (chosen,_)=w.choose_drive_bay(start,goal,None).unwrap();
+        assert_eq!(chosen.lot,near,"near reachable entrance should beat disconnected bay");
     }
 }

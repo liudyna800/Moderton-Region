@@ -1029,6 +1029,18 @@ impl World {
         *cache.entry((c.place,floor)).or_insert_with(||!self.indoor_exit_open(b,floor))
     }
 
+    /// Read-only city card status: 0 no active assignment, 1 en route,
+    /// 2 crew at the site. Returning, boarding to depart and abandoned
+    /// vehicles are not presented as crews currently working.
+    pub(crate) fn municipal_cleanup_status(&self, id: Handle) -> u8 {
+        self.services.fleet.iter().filter(|t| t.duty==Demolish && t.target==id)
+            .map(|t| match t.phase {
+                Out => 1,
+                Work if t.step!=ABANDON_CAB => 2,
+                _ => 0,
+            }).max().unwrap_or(0)
+    }
+
     fn dispatch(&mut self) {
         let day = (7.0..18.0).contains(&self.hour());
         let mut calls: Vec<(Duty, u16, Handle, u32, (f32, f32))> = vec![];
@@ -1187,12 +1199,13 @@ impl World {
         for t in &self.services.fleet {
             let retryable=matches!(t.duty,Medic|Morgue|Funeral)
                 || t.duty==Fire && assistance.contains(&t.target);
-            // A municipal cleanup vehicle already on its way back or unloading
-            // is no longer performing work at its target. If the job remains
-            // outstanding, another available crew may take it; returning
-            // vehicles still count toward street capacity and gate occupancy.
-            let returned_cleanup=t.duty==Demolish && matches!(t.phase,Back|Unload);
-            if (!retryable || Self::claims_patient(t)) && !returned_cleanup {
+            // A municipal cleanup vehicle on its way back, unloading, or
+            // stopped while its crew exits a blocked cab no longer works on
+            // the site. Retrying that outstanding job must not depend on the
+            // eventual success of the blocked cab exit. All those vehicles
+            // still count toward street capacity and gate occupancy.
+            let inactive_cleanup=t.duty==Demolish && (matches!(t.phase,Back|Unload) || t.phase==Work&&t.step==ABANDON_CAB);
+            if (!retryable || Self::claims_patient(t)) && !inactive_cleanup {
                 *running.entry((t.duty, t.target)).or_default() += 1;
             }
             *streets.entry((t.duty, self.b(t.base).map_or(0, |b| b.city))).or_default() += 1;
@@ -3781,6 +3794,57 @@ mod staff_readiness64_tests {
 #[cfg(test)]
 mod municipal_maintenance71_tests {
     use super::*;
+    #[test]
+    fn abandoned_cab_does_not_block_empty_municipal_site_retry() {
+        let mut w=World::new(128,72);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,80,20);w.roads.rebuild(&w.map);
+        let base=w.place(BUILDERS,20,21,1,1.0).unwrap();
+        let hall=w.place(CITY_HALL,36,21,1,1.0).unwrap();
+        w.tick=w.hour_ticks()*9;
+        for k in 0..4 {
+            let i=w.spawn(1,30.,true,100+k).unwrap();
+            w.people[i].job=base;w.put_inside(i,base,Act::Work,10000);
+        }
+        // Authored unoccupied maintenance fixture, no incident simulation.
+        let g=w.b(hall).unwrap().grid();let n=g.nx*g.nz*g.floors;
+        w.b_mut(hall).unwrap().damage=Some(Box::new(Damage{whole:n as u32*255,hp:vec![60;n],glass:vec![0;n],glaze:0}));
+        assert!(w.condemned(slot(hall)));assert_eq!(w.b(hall).unwrap().occupants,0);
+        assert_eq!(w.municipal_cleanup_status(hall),0);
+        w.dispatch();
+        assert_eq!(w.municipal_cleanup_status(hall),1);
+        let first=w.services.fleet.iter().position(|t|t.duty==Demolish&&t.target==hall).expect("initial municipal trip");
+        let old_id=w.services.fleet[first].id;
+        let gate=w.b(base).unwrap().door;
+        let crew=w.services.fleet[first].crew.iter().map(|hand|hand.who).collect::<Vec<_>>();
+        assert_eq!(crew.len(),2);
+        w.services.fleet[first].phase=Work;
+        w.services.fleet[first].step=ABANDON_CAB;
+        assert_eq!(w.municipal_cleanup_status(hall),0);
+        (w.services.fleet[first].x,w.services.fleet[first].z)=gate;
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),1,"gate remains reserved until the stopped cab is clear");
+        (w.services.fleet[first].x,w.services.fleet[first].z)=(gate.0+30.,gate.1);
+        w.services.fleet[first].step=EXITING_CAB;
+        assert_eq!(w.municipal_cleanup_status(hall),2);
+        w.services.fleet[first].step=0;
+        assert_eq!(w.municipal_cleanup_status(hall),2);
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),1,"active municipal workers retain their claim");
+        w.services.fleet[first].step=ABANDON_CAB;
+        // Old saves can already have a cab waiting for a free exit.
+        let mut w=World::load(&w.save()).unwrap();
+        assert_eq!(w.municipal_cleanup_status(hall),0);
+        w.dispatch();
+        assert_eq!(w.municipal_cleanup_status(hall),1);
+        assert!(w.services.fleet.iter().any(|t|t.duty==Demolish&&t.target==hall&&t.id!=old_id&&t.phase==Out),"a blocked abandoned cab must not permanently own the empty municipal site");
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),2);
+        assert!(crew.iter().all(|&who|w.p(who).is_some_and(|p|p.state==State::Transit)));
+        assert_eq!(w.b(hall).unwrap().occupants,0);
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),2,"active retry owns the job and fleet cap remains unchanged");
+    }
     #[test]
     fn returning_vehicle_does_not_block_civilian_municipal_cleanup_retry() {
         let mut w=World::new(128,71);

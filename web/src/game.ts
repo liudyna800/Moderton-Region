@@ -2,6 +2,7 @@ import { hash } from './math';
 import { intParam } from './lifecycle';
 import { store } from './world-store';
 import { exportWorld } from './world-download';
+import { readWorldFile } from './world-import';
 import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK_LINE_TICKS, TALK_LINES, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
@@ -221,7 +222,9 @@ async function house(id: number, focus = false): Promise<void> {
   }
   const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Сотрудников', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет']];
   if (b.workers && b.style > 2) rows.push(['Работает ночью', b.nights ? 'да, посменно' : b.locked ? 'нет, закрыто на ключ' : 'нет']);
-  if(b.condemned) rows.unshift(['Состояние','Опасный, под снос']);
+  if (b.condemned) {
+    rows.unshift(['Состояние', 'Опасный, под снос'], ['Городская служба', b.cleanup === 2 ? 'Бригада на месте' : b.cleanup === 1 ? 'Бригада едет' : 'Нет активной бригады']);
+  }
   if(b.rubble) rows.unshift(['Завалы', num(b.rubble) + ' (кузов вмещает 10)']);
   else if(b.cleared) rows.unshift(['Завалы','Убраны']);
   if (b.repair) rows.unshift(['Ремонт', ['', 'ждёт вывоза завалов', 'наводят порядок в комнатах', 'чинят проводку и вешают временные лампочки', 'закрывают окна фанерой', 'счищают гарь', 'восстанавливают каркас', 'кладут стены', 'чинят перегородки и полы', 'чинят потолки', 'ждёт новых стёкол'][b.repair]]);
@@ -382,24 +385,40 @@ async function open(): Promise<void> {
   await menuTask(async () => {
     const data = await store('readonly', (s) => s.get('main'));
     if (!data) return say('Сохранённого мира нет');
-    if (!(data instanceof Uint8Array) || data.length < 8) return say('Сохранение повреждено');
-    engine.onError('Загружаю мир…');
-    endTalk();
-    const previousSpeed = engine.active ? engine.speed : 1;
-    // Reconstruct the loaded world without advancing its clock. Keep the
-    // user's chosen simulation speed (including pause) when reloading.
-    speed(0);
-    try {
-      if (!engine.active) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
-      if (!await engine.load(data)) return say('Сохранение повреждено или сделано в несовместимой версии');
-      await ready(previousSpeed);
-    } finally {
-      if (engine.speed !== previousSpeed) speed(previousSpeed);
-    }
-    if (data[4] === 15 || data[4] === 16) {
-      const world = await engine.describe(Subject.World);
-      if (world.towed > 0) say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);
-    }
+    await loadWorld(data);
+  });
+}
+async function loadWorld(data: unknown, fromFile = false): Promise<void> {
+  if (!(data instanceof Uint8Array) || data.length < 8) return say('Сохранение повреждено');
+  engine.onError('Загружаю мир…');
+  endTalk();
+  const wasActive = engine.active;
+  const previousSpeed = wasActive ? engine.speed : 1;
+  let loaded = false;
+  // Reconstruct the loaded world without advancing its clock. Keep the
+  // user's chosen simulation speed (including pause) when reloading.
+  speed(0);
+  try {
+    if (!engine.active) await engine.start({ size: 64, seed: 1, countries: 0, cities: 0, people: 0 });
+    if (!await engine.load(data)) return say('Сохранение повреждено или сделано в несовместимой версии');
+    await ready(previousSpeed);
+    loaded = true;
+  } finally {
+    if (!wasActive && !loaded && engine.active) engine.discardWorld();
+    if (engine.speed !== previousSpeed) speed(previousSpeed);
+  }
+  if (data[4] === 15 || data[4] === 16) {
+    const world = await engine.describe(Subject.World);
+    if (world.towed > 0) return say(`Машин перемещено на стоянки при загрузке — ${num(world.towed)}`);
+  }
+  if (fromFile) say('Мир открыт из файла. Слот сохранения не изменён');
+}
+async function importSave(file: File): Promise<void> {
+  await menuTask(async () => {
+    // Loading a file does not replace the saved browser slot; the user can
+    // explicitly save the imported world there afterwards.
+    const data = await readWorldFile(file);
+    await loadWorld(data, true);
   });
 }
 const speed = (v: number): void => { engine.speed = v; for (const b of all('[data-speed]')) b.setAttribute('aria-pressed', String(Number(b.dataset.speed) === v)); };
@@ -609,6 +628,13 @@ $('#back').onclick = () => { $('#menu').hidden = true; engine.controls.enabled =
 $('#save').onclick = () => void save();
 $('#downloadSave').onclick = () => void downloadSave();
 $('#load').onclick = () => void open();
+const saveFile = $<HTMLInputElement>('#saveFile');
+$('#importSave').onclick = () => { if (!busy) saveFile.click(); };
+saveFile.onchange = () => {
+  const file = saveFile.files?.[0];
+  saveFile.value = ''; // selecting the same backup again must fire change
+  if (file) void importSave(file);
+};
 let size=256;
 const seed=$<HTMLInputElement>('#seed');
 const randomSeed=()=>Math.floor(Math.random()*1e6)+1;

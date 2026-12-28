@@ -834,16 +834,17 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       flag(m, x0 - 0.2, y0, z1 + 0.3, 8, rgb(0x3f79b5));
       break;
     case 13:
-      if (solid) m.box(x1 - 3, top, z0, x1, top + 5, z0 + 3, wall, Mat.Concrete);
+      if (solid && roofedArea(x1-3,z0,x1,z0+3)) m.box(x1 - 3, top, z0, x1, top + 5, z0 + 3, wall, Mat.Concrete);
       if(!civicEntrance())for (const k of [0.2, 0.5, 0.8]) if (ez) m.box(x0 + (x1 - x0) * k - 1.5, y0, (ez > 0 ? z1 : z0) - 0.08, x0 + (x1 - x0) * k + 1.5, y0 + 2.7, (ez > 0 ? z1 : z0) + 0.08, WHITE, Mat.Metal);
       break;
     case 14:
       parapetIf();
-      if (solid) m.box(cx - 1.2, top, cz - 0.3, cx + 1.2, top + 0.45, cz + 0.3, rgb(0x2b5fd0), Mat.Glow);
+      if (solid && roofedArea(cx-1.2,cz-.3,cx+1.2,cz+.3)) m.box(cx - 1.2, top, cz - 0.3, cx + 1.2, top + 0.45, cz + 0.3, rgb(0x2b5fd0), Mat.Glow);
       if(!civicEntrance())porch(1.8, 2.3);
       break;
     case 15:
-      if (solid) {
+      // Only mount the decorative rooftop pavilion on its full authored footprint.
+      if (solid && roofedArea(cx-2,cz-2,cx+2,cz+2)) {
         m.box(cx - 2, top, cz - 2, cx + 2, top + 6, cz + 2, wall, Mat.Concrete);
         m.lathe(cx, top + 6, cz, [[2.6, 0], [0, 4]], 4, rgb(0x4f7d6c), Mat.Tiles);
         m.box(cx - 1, top + 3.4, cz - 2.06, cx + 1, top + 5.4, cz + 2.06, WHITE, Mat.Glow);
@@ -852,7 +853,7 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
       if(!civicEntrance())porch(2.4, 2.6);
       break;
     case 16:
-      if (solid) {
+      if (solid && roofedArea(cx-3.6,cz-3.6,cx+3.6,cz+3.6)) {
         m.lathe(cx, top, cz, [[3.6, 0], [3.6, 2.2], [3.3, 2.4], [3.1, 3.6], [2.2, 5], [0.9, 5.8], [0.3, 6], [0.15, 8], [0, 8]], 20, rgb(0x5f8f7f), Mat.Metal);
         flag(m, cx, top + 7, cz, 4, RED);
       }
@@ -1219,15 +1220,17 @@ function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number,
   const edge = (x: number, z: number): boolean => !(at(x, floors - 1, z) & 129);
   const open = (x: number, z: number): boolean => !has(x, z) || Interior.of(b)?.slab(z*nx+x,floors)===2;
   if (m.coarse) {
-    // One rail for the whole side: its faces and the top.
+    // Merge each straight run into one closed rail. Using the same box
+    // winding and UVs as the near mesh also keeps exposed end caps visible
+    // on irregular plans, without adding a face at every bay seam.
     for (let side = 0; side < 4; side++) for (let line = 0; line < (side % 2 ? nx : nz); line++) {
       const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
       patches(side % 2 ? nz : nx, 1, (k) => { const [x, z] = side % 2 ? [line, k] : [k, line]; return +(!open(x, z) && edge(x + dx, z + dz)); }, (k, e) => {
-        const alongX = side % 2 === 0, o = alongX ? z0 + (line + (side === 2 ? 1 : 0)) * sz : x0 + (line + (side === 1 ? 1 : 0)) * sx, i = o - (alongX ? dz : dx) * t;
-        const [u, v] = alongX ? [x0 + k * sx, x0 + e * sx] : [z0 + k * sz, z0 + e * sz], at = (u: number, h: number, d: number): [number, number, number] => alongX ? [u, h, d] : [d, h, u], w: [number, number, number, number] = [0, 0, v - u, h];
-        m.quad(at(u, top, o), at(v, top, o), at(v, top + h, o), at(u, top + h, o), [dx, 0, dz], color, Mat.Concrete, w);
-        m.quad(at(u, top, i), at(v, top, i), at(v, top + h, i), at(u, top + h, i), [-dx, 0, -dz], color, Mat.Concrete, w);
-        m.quad(at(u, top + h, o), at(v, top + h, o), at(v, top + h, i), at(u, top + h, i), [0, 1, 0], color, Mat.Concrete, w);
+        const alongX = side % 2 === 0, outer = alongX ? z0 + (line + (side === 2 ? 1 : 0)) * sz : x0 + (line + (side === 1 ? 1 : 0)) * sx;
+        const inner = outer - (alongX ? dz : dx) * t;
+        const a = Math.min(outer, inner), c = Math.max(outer, inner);
+        if (alongX) m.box(x0 + k * sx, top, a, x0 + e * sx, top + h, c, color, Mat.Concrete);
+        else m.box(a, top, z0 + k * sz, c, top + h, z0 + e * sz, color, Mat.Concrete);
       });
     }
     return;

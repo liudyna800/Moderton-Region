@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {rolldown} from 'rolldown';
 import {createHash} from 'node:crypto';
+import {withoutFarParapets} from './parapet-snapshot.fixture.mjs';
 const root=new URL('../web/src/',import.meta.url);
 const b=await rolldown({input:'virtual:visual64',plugins:[{name:'visual64',resolveId(id){if(id==='virtual:visual64')return id},load(id){if(id==='virtual:visual64')return ['bake','interior','math'].map(f=>'export * from '+JSON.stringify(new URL(f+'.ts',root).pathname)).join(';')}}]});
 const {output}=await b.generate({format:'esm'});
@@ -94,11 +95,14 @@ test('warehouse fascia retains original color and exact geometry when an unrelat
  console.log({warehouseFrontLodChecks:checks});
 });
 
-test('healthy civilian meshes retain identical original triangles, materials and flags across all road orientations',()=>{
- const h=createHash('sha256');let bytes=0;
+test('healthy civilian mesh snapshots include closed distant parapets while all other triangles, materials and flags remain identical',()=>{
+ const h=createHash('sha256'),stable=createHash('sha256');let bytes=0,stableBytes=0;
  for(const kind of [0,5,6,7,11,26,27,30,31,32])for(let side=0;side<4;side++){
-  const r=bake({id:1,b:building(kind,side),shell:true,rooms:false});
+  const b=building(kind,side),r=bake({id:1,b,shell:true,rooms:false});
   for(const data of [r.near,r.far]){h.update(data);bytes+=data.byteLength;}
+  for(const data of [r.near,withoutFarParapets(r.far,b)]){stable.update(data);stableBytes+=data.byteLength;}
  }
- assert.equal(h.digest('hex'),'7f98330654e9bf0e4e14402bcb2736c61aba925490617f7ea822a1a7f3d1e02f');assert.equal(bytes,2617152);
+ assert.equal(h.digest('hex'),'a33ccdcfd5790f27c4bcd8a330593cf9753c234edddd198cb78f240ce48b02d6');assert.equal(bytes,2623296);
+ // Computed on the original 0.0.71 meshes, removing the old rail triangles.
+ assert.equal(stable.digest('hex'),'f1f4d6acd2b84814b9b1f718977baee9dde7fc9560d3d383c0604cc5ae2c17f9');assert.equal(stableBytes,2607936);
 });

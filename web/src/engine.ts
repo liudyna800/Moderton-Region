@@ -76,6 +76,9 @@ export class ModertonEngine {
     this.follow(0, false);
   }
 
+  /** Drop a provisional world created only to decode a failed local load. */
+  discardWorld(): void { this.stop(new Error('Мир не загружен')); }
+
   start(options: WorldOptions): Promise<void> {
     this.stop(new Error('Мир сменился'));
     this.status = { tick: 0, day: 0, hour: 0, people: 0, outdoors: 0, births: 0, deaths: 0, vehicles: 0, fps: 0, draws: 0, triangles: 0, simMs: 0, ticksPerSecond: 0 };

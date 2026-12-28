@@ -509,8 +509,8 @@ impl World {
                     let (choice, wait) = self.decision(i);
                     write!(
                         s,
-                        r#"{{"id":{id},"condemned":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"style":{},"parking":{},"cars":{},"locked":{},"nights":{},"reactor":{r}}}"#,
-                        self.condemned(crate::types::slot(id)),self.services.waste.get(&id).map_or(0, |w|w.left),
+                        r#"{{"id":{id},"condemned":{},"cleanup":{},"rubble":{},"cleared":{},"wiring":{},"repair":{},"days":{:.1},"slow":{:.2},"owner":"{}","ownerKind":{},"funds":{:.0},"cost":{:.0},"choice":{},"wait":{:.1},"crew":{},"kind":{},"role":"{:?}","city":{},"company":{},"floors":{},"progress":{:.3},"integrity":{:.3},"powered":{},"fire":{:.1},"residents":{},"workers":{},"occupants":{},"onDuty":{},"style":{},"parking":{},"cars":{},"locked":{},"nights":{},"reactor":{r}}}"#,
+                        self.condemned(crate::types::slot(id)),self.municipal_cleanup_status(id),self.services.waste.get(&id).map_or(0, |w|w.left),
                         self.services.cleared(id),
                         b.fault==u32::MAX,
                         self.repair_state(crate::types::slot(id)),

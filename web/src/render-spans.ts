@@ -27,6 +27,35 @@ export function meshSpans(bytes: Uint8Array): Float32Array {
 
 export type DrawRange = { at: number; count: number };
 
+/** Merge smallest gaps exactly, keeping later gaps on tie. O(n*limit). */
+export function mergeDrawRanges(out:DrawRange[],limit:number):void {
+  if(out.length>limit){
+    // Merging the smallest gaps repeatedly leaves the largest gaps.
+    // On equal gaps the original scan merged the earliest first, so preserve
+    // the latest gap first. Keep only the needed candidates in descending order rather
+    // than repeatedly scanning and splicing a potentially huge run array.
+    const keep:number[]=[],sizes:number[]=[];
+    for(let i=0;i+1<out.length;i++){
+      const d=out[i+1].at-out[i].at-out[i].count;
+      let j=keep.length;
+      while(j>0&&d>=sizes[j-1])j--;
+      if(j>=limit-1)continue;
+      keep.splice(j,0,i);sizes.splice(j,0,d);
+      if(keep.length>limit-1){keep.pop();sizes.pop();}
+    }
+    keep.sort((a,b)=>a-b);
+    let start=out[0].at,write=0;
+    for(const i of keep){
+      const end=out[i].at+out[i].count;
+      out[write++]={at:start,count:end-start};
+      start=out[i+1].at;
+    }
+    const end=out[out.length-1].at+out[out.length-1].count;
+    out[write++]={at:start,count:end-start};out.length=write;
+  }
+}
+
+
 /** Cull only entirely offscreen groups, keeping original vertex order and
  * bounding extra GL draw overhead. A modest saving is not worth extra draws. */
 export function visibleSpans(vp: Mat4, spans: Float32Array | undefined, count: number): DrawRange[] {
@@ -42,15 +71,7 @@ export function visibleSpans(vp: Mat4, spans: Float32Array | undefined, count: n
   }
   // When a highly fragmented mesh would require many draws, join runs
   // across the smallest invisible gaps. Joined groups are still legal.
-  while (runs.length > 12) {
-    let best = 0, gap = Infinity;
-    for (let i = 0; i + 1 < runs.length; i++) {
-      const d = runs[i+1].at - runs[i].at - runs[i].count;
-      if (d < gap) { best = i; gap = d; }
-    }
-    const a = runs[best], b = runs[best+1];
-    a.count = b.at+b.count-a.at; runs.splice(best+1,1);
-  }
+  mergeDrawRanges(runs,12);
   let submitted = 0;
   for (const r of runs) submitted += r.count;
   return runs.length > 1 && submitted > count * .8 ? [{at:0,count}] : runs;

@@ -106,12 +106,18 @@ export class Controls {
     const { camera: c } = this.engine;
     if (c.mode === 'person') return;
     if (c.mode === 'free') { const s = (1 - f) * 260; c.eye = [c.eye[0] + c.dir[0] * s, c.eye[1] + c.dir[1] * s, c.eye[2] + c.dir[2] * s]; return; }
+    // Other pointer events may have moved the camera since the last frame.
+    c.update(this.engine.renderer.ground);
     const before = this.engine.pick(u, v);
     c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 40 : 45, c.mode === 'pixel' ? Math.max(1200, this.engine.renderer.size * CELL * 1.1) : 1500);
     c.update(this.engine.renderer.ground);
     const after = this.engine.pick(u, v);
     // Zoom towards the pointer.
-    if (before && after) { c.x += before.x - after.x; c.z += before.z - after.z; }
+    if (before && after) {
+      c.x += before.x - after.x; c.z += before.z - after.z;
+      // Keep the projection in sync for the very next input event.
+      c.update(this.engine.renderer.ground);
+    }
   }
 
   private drag(e: PointerEvent): void {

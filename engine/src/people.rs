@@ -2294,21 +2294,25 @@ impl World {
         if age < 18.0 {
             // Parents feed their children.
             let (m, f) = (self.people[i].mother, self.people[i].father);
-            for p in [m, f] {
-                // Transfer only the child's available pantry space, not a
-                // full three meals that would be discarded by the cap.
-                let room = 14u8.saturating_sub(self.people[i].meals);
-                if let Some(p) = self.p_mut(p) {
-                    let n = p.meals.min(3).min(room);
-                    p.meals -= n;
-                    self.people[i].meals += n;
-                    let gift = (self.p(m).or(self.p(f)).map_or(0.0, |p| p.money) * 0.1).clamp(0.0, 25.0);
-                    if let Some(p) = if self.p(m).is_some() { self.p_mut(m) } else { self.p_mut(f) } {
-                        p.money -= gift;
-                    }
-                    self.people[i].money += gift;
-                    break;
-                }
+            // Share at most three meals total, drawing the remainder from
+            // the other parent if the first one's pantry is short. Keep
+            // the monetary allowance separate and pay it only once.
+            let mut remaining = 14u8.saturating_sub(self.people[i].meals).min(3);
+            let mut allowance_paid = false;
+            for h in [m, f] {
+                let Some(parent) = self.p_mut(h) else { continue };
+                let n = parent.meals.min(remaining);
+                parent.meals -= n;
+                let gift = if !allowance_paid {
+                    allowance_paid = true;
+                    let gift = (parent.money * 0.1).clamp(0.0, 25.0);
+                    parent.money -= gift;
+                    gift
+                } else { 0.0 };
+                self.people[i].meals += n;
+                self.people[i].money += gift;
+                remaining -= n;
+                if remaining == 0 { break; }
             }
         } else {
             self.pay_bills(i, city);
@@ -2609,6 +2613,27 @@ mod route51_tests {
 #[cfg(test)]
 mod family_pantry67_tests {
     use super::*;
+
+    #[test]
+    fn daily_parent_transfer_uses_both_pantry_reserves_without_double_allowance() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let mother=w.spawn(1,30.0,false,1001).unwrap();
+        let father=w.spawn(1,30.0,true,1001).unwrap();
+        let child=w.spawn(1,7.0,true,1001).unwrap();
+        w.people[child].mother=w.ph(mother);w.people[child].father=w.ph(father);
+        w.people[mother].meals=1;w.people[father].meals=10;w.people[child].meals=0;
+        w.people[mother].money=100.;w.people[father].money=100.;w.people[child].money=100.;
+        let total=w.total_money();
+        w.daily(child,1);
+        assert_eq!((w.people[mother].meals,w.people[father].meals,w.people[child].meals),(0,8,3));
+        assert_eq!((w.people[mother].money,w.people[father].money,w.people[child].money),(90.,100.,110.));
+        assert_eq!(w.total_money(),total);
+        let mut loaded=World::load(&w.save()).unwrap();
+        loaded.daily(child,1);
+        assert_eq!((loaded.people[mother].meals,loaded.people[father].meals,loaded.people[child].meals),(0,5,6));
+    }
 
     #[test]
     fn daily_parent_transfer_preserves_food_when_child_pantry_nearly_full() {

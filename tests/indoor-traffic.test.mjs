@@ -202,3 +202,44 @@ test('a lone resident does not walk in place when the journey endpoint is alread
  assert.equal(p.pose,0,'standing while waiting for next roster update');
  assert.equal(p.gait,0,'walking blend settles to zero without displacement');
 });
+
+test('ordinary same-cell walking takes a clear direct route rather than retreating to the centre',()=>{
+ const b=building(1,2,2,3),i=Interior.of(b),g=new Occupants();
+ g.sync(b,Uint32Array.of(101,0,0,13,0,0,0,0,0),0);
+ const p=g.people.get(101);let pair;
+ for(let c=0;c<i.layer&&!pair;c++){
+  if(c===i.stairs||c===i.landing)continue;
+  const [cx,cz]=i.centre(c),spots=i.standingSpots(c,0);
+  for(const a of spots)for(const z of spots){
+   const d=Math.hypot(a.x-z.x,a.z-z.z),via=Math.hypot(a.x-cx,a.z-cz)+Math.hypot(z.x-cx,z.z-cz);
+   if(d<.6||via<d+.35)continue;
+   if(Array.from({length:33},(_,k)=>k/32).every(t=>i.clearStanding(a.x+(z.x-a.x)*t,a.z+(z.z-a.z)*t,a.y)))pair=[a,z];
+  }
+ }
+ assert.ok(pair,'a real clear walk between generated room standing points');
+ const [a,z]=pair;Object.assign(p,{spot:a,x:a.x,y:a.y,z:a.z,heading:a.heading});
+ g.send(p,z,101);
+ assert.deepEqual(p.local.route,[[a.x,a.y,a.z],[z.x,z.y,z.z]],'no unnecessary centre waypoint');
+ let moved=0;
+ for(let t=1;t<=100&&p.local;t++){const old=[p.x,p.y,p.z];g.update(.1,t);moved+=Math.hypot(p.x-old[0],p.y-old[1],p.z-old[2]);}
+ assert.ok(!p.local);
+ assert.ok(Math.abs(moved-Math.hypot(a.x-z.x,a.z-z.z))<.001);
+});
+
+test('same-cell shortcut is rejected when generated furniture obstructs the segment',()=>{
+ const b=building(1,2,2,3),i=Interior.of(b),g=new Occupants();
+ g.sync(b,Uint32Array.of(101,0,0,13,0,0,0,0,0),0);
+ const p=g.people.get(101);let pair;
+ for(let c=0;c<i.layer&&!pair;c++){
+  if(c===i.stairs||c===i.landing)continue;
+  const spots=i.standingSpots(c,0);
+  for(const a of spots)for(const z of spots){
+   const d=Math.hypot(a.x-z.x,a.z-z.z),steps=Math.max(1,Math.ceil(d/.12));
+   if(d<.6||!i.clearStanding(a.x,a.z,a.y)||!i.clearStanding(z.x,z.z,z.y))continue;
+   if(Array.from({length:steps+1},(_,k)=>k/steps).some(t=>!i.clearStanding(a.x+(z.x-a.x)*t,a.z+(z.z-a.z)*t,a.y)))pair=[a,z];
+  }
+ }
+ assert.ok(pair,'actual furnishing between two valid standing points');
+ const [a,z]=pair;Object.assign(p,{spot:a,x:a.x,y:a.y,z:a.z,heading:a.heading});g.send(p,z,101);
+ assert.ok(p.local.route.length>2,'retain original room route rather than blindly taking shortcut');
+});

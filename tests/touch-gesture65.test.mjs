@@ -82,3 +82,29 @@ test('three-finger transition and delayed lost capture retain the current two-fi
  fire('pointermove',2,250,100);
  assert.ok(Math.abs(camera.zoom-200*100/150)<1e-6,'first move after returning to two contacts must zoom');
 });
+
+const cameraBundle=await rolldown({input:new URL('../web/src/camera.ts',import.meta.url).pathname});
+const cameraOutput=await cameraBundle.generate({format:'esm'});
+const {Camera}=await import('data:text/javascript;base64,'+Buffer.from(cameraOutput.output[0].code).toString('base64'));
+
+test('consecutive wheel events before the next render preserve the point under the mouse',()=>{
+ for(const mode of ['iso','pixel']){
+  const {controls,handlers}=fixture(),camera=new Camera();
+  camera.mode=mode;camera.x=500;camera.z=500;camera.zoom=200;camera.width=400;camera.height=400;
+  const ground=()=>0;
+  camera.update(ground);
+  const pick=(u,v)=>{
+   const o=camera.origin(u,v),d=camera.ray(u,v),t=-o[1]/d[1];
+   return {x:o[0]+d[0]*t,z:o[2]+d[2]*t};
+  };
+  controls.engine.camera=camera;controls.engine.pick=pick;
+  const target=pick(.75,.35);
+  for(let j=0;j<3;j++)handlers.get('wheel')({deltaY:-120,clientX:300,clientY:140,preventDefault(){}});
+  // Flush the next real camera frame; also verify it doesn't change the anchor.
+  for(let j=0;j<2;j++){
+   const actual=pick(.75,.35);
+   assert.ok(Math.hypot(actual.x-target.x,actual.z-target.z)<1e-6,mode+' zoom must retain ground anchor');
+   camera.update(ground);
+  }
+ }
+});

@@ -1,5 +1,5 @@
 import { visible, type Mat4 } from './math';
-import type { DrawRange } from './render-spans';
+import { mergeDrawRanges, type DrawRange } from './render-spans';
 
 /** A conservative radial bound around every actual model vertex. Rotation
  * about the model origin preserves the norm, including pitch/yaw. */
@@ -63,30 +63,7 @@ function runs(vp:Mat4,spans:Float32Array,span:number,count:number):DrawRange[] {
     if(last&&last.at+last.count===at)last.count+=n;
     else out.push(last={at,count:n});
   }
-  if(out.length>8){
-    // Merging the smallest gaps repeatedly leaves the seven largest ones.
-    // On equal gaps the original scan merged the earliest first, so preserve
-    // the latest gap first. Keep seven candidates in descending order rather
-    // than repeatedly scanning and splicing a potentially huge run array.
-    const keep:number[]=[],sizes:number[]=[];
-    for(let i=0;i+1<out.length;i++){
-      const d=out[i+1].at-out[i].at-out[i].count;
-      let j=keep.length;
-      while(j>0&&d>=sizes[j-1])j--;
-      if(j>=7)continue;
-      keep.splice(j,0,i);sizes.splice(j,0,d);
-      if(keep.length>7){keep.pop();sizes.pop();}
-    }
-    keep.sort((a,b)=>a-b);
-    let start=out[0].at,write=0;
-    for(const i of keep){
-      const end=out[i].at+out[i].count;
-      out[write++]={at:start,count:end-start};
-      start=out[i+1].at;
-    }
-    const end=out[out.length-1].at+out[out.length-1].count;
-    out[write++]={at:start,count:end-start};out.length=write;
-  }
+  mergeDrawRanges(out,8);
   const submitted=out.reduce((n,r)=>n+r.count,0);
   return out.length>1&&submitted>count*.8?[{at:0,count}]:out;
 }

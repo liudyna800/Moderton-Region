@@ -385,7 +385,18 @@ export class Occupants {
     const i=this.inside!,cell=i.cellAt(p.x,p.z),floor=Math.max(0,Math.min(i.top,Math.round((p.y-i.b.y)/FLOOR)));
     const from=cell>=0?{cell,floor}:p.spot,way=i.route(from,to);
     if(!way.length&&(from.cell!==to.cell||from.floor!==to.floor))return;
-    const route=this.throughDoor([[p.x,p.y,p.z],...way,[to.x,to.y,to.z]]);
+    // A short walk inside one room need not visit its centre first.
+    // Bypass that waypoint only when the entire flat segment stays in
+    // this cell and clears its furniture, never at a stair or doorway.
+    let direct=way.length>0&&cell===to.cell&&floor===to.floor&&cell!==i.stairs&&cell!==i.landing&&Math.abs(p.y-to.y)<.05;
+    if(direct){
+      const steps=Math.max(1,Math.ceil(Math.hypot(p.x-to.x,p.z-to.z)/.12));
+      for(let k=0;k<=steps;k++){
+        const t=k/steps,x=p.x+(to.x-p.x)*t,z=p.z+(to.z-p.z)*t,y=p.y+(to.y-p.y)*t;
+        if(i.cellAt(x,z)!==cell||!i.clearStanding(x,z,y)){direct=false;break;}
+      }
+    }
+    const route=this.throughDoor([[p.x,p.y,p.z],...(direct?[]:way),[to.x,to.y,to.z]]);
     this.taken.release(id);
     this.taken.reserve(id,to);p.spot=to;
     p.local={route,start:this.atTick,end:this.atTick+Math.max(1,routeLength(route)/.15)};

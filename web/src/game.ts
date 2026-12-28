@@ -305,7 +305,7 @@ async function world(seed: number, countries: number, size?: number): Promise<vo
   await ready();
 }
 async function ready(): Promise<void> {
-  endTalk(false); known.clear(); scripts.clear(); bubbles.replaceChildren();
+  endTalk(false); known.clear(); scripts.clear(); invalidateBubbles();
   const w = await engine.describe(Subject.World), c = w.cities.length ? await engine.describe(Subject.City, w.cities[0]) : null;
   frontier = w.frontier;
   motorKinds = w.motorKinds;
@@ -361,12 +361,16 @@ bubbles.id = 'bubbles'; document.body.append(bubbles);
 const known = new Map<number, Promise<any>>();
 const who = (id: number): Promise<any> => { let p = known.get(id); if (!p) { if (known.size > 200) known.clear(); known.set(id, (p = engine.describe(Subject.Citizen, id).catch((e) => { known.delete(id); throw e; }))); } return p; };
 const scripts = new Map<string, { lines: Line[]; from: number }>();
-let listening = false;
+let listening = false, bubbleEpoch = 0;
+const canSpeak = (p: any): boolean => !!p && p.health > 0 && !['Corpse','Hurt','Transit'].includes(p.state) && !['Sleep','Shelter'].includes(p.act);
+function invalidateBubbles(): void { bubbleEpoch++; bubbles.replaceChildren(); }
+
 async function listen(): Promise<void> {
   const c = engine.camera, walk = c.mode === 'person' || c.mode === 'free';
   if (!engine.active || busy || document.hidden || !$('#menu').hidden) { bubbles.replaceChildren(); return; }
   if (listening || !(walk || c.mode === 'iso' && c.zoom < 110)) { if (!listening) bubbles.replaceChildren(); return; }
   listening = true;
+  const epoch = bubbleEpoch;
   try {
     const now = performance.now() / 1000, [ex, ez] = walk ? [c.eye[0], c.eye[2]] : [c.x, c.z], shown: HTMLElement[] = [];
     const list = ((await engine.describe(Subject.Talks)) as [number, number, number, number, number, number, number, string][])
@@ -377,14 +381,14 @@ async function listen(): Promise<void> {
     for (const t of near) {
       const key = `${t.a}:${t.b}:${t.start}`;
       let s = scripts.get(key);
-      if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([who(t.a), who(t.b)]); if (!p || !q) continue; scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
+      if (!s) { if (scripts.size > 60) scripts.clear(); const [p, q] = await Promise.all([engine.describe(Subject.Citizen,t.a), engine.describe(Subject.Citizen,t.b)]); if (!canSpeak(p) || !canSpeak(q)) continue; scripts.set(key, (s = { lines: dialogue(t.a * 31 + t.b + t.start, p, q, t.place), from: now })); }
       const k = Math.floor((now - s.from) / 3.6), line = s.lines[k];
       if (!line) continue;
       const [x, y, z] = t.at[line.who], p = engine.screen(x, y + 2.05, z);
       if (!p) continue;
       const el = document.createElement('p'); el.textContent = line.text; el.style.left = `${p[0]}px`; el.style.top = `${p[1]}px`; shown.push(el);
     }
-    if (!busy && $('#menu').hidden && engine.active) bubbles.replaceChildren(...shown);
+    if (epoch === bubbleEpoch && !busy && $('#menu').hidden && engine.active) bubbles.replaceChildren(...shown);
   } catch { bubbles.replaceChildren(); } finally { listening = false; }
 }
 setInterval(() => void listen(), 250);
@@ -402,25 +406,59 @@ async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promi
   const token = ++talkSerial;
   const p = await engine.describe(Subject.Citizen, id);
   if (token !== talkSerial) return;
-  if (!p || p.state === 'Corpse') return say('С ним уже не поговорить');
+  if (!p || p.state === 'Corpse' || p.health <= 0) { closeCard(); return say('С ним уже не поговорить'); }
+  if (p.state === 'Hurt' || p.state === 'Transit') { closeCard(); return say('Сейчас он не может разговаривать'); }
   if (p.act === 'Sleep') return say(`${p.name} спит, не стоит будить`);
   if (p.act === 'Shelter') return say(`${p.name} прячется, сейчас не до разговоров`);
-  if (me) { speaker = me; void engine.command(25, me, id, 1200).catch(report); }
+  if (me) {
+    const inside = engine.renderer.occupants.people.get(id);
+    if (!inside) {
+      const ok = await engine.command(25, me, id, 1200);
+      if (token !== talkSerial) { if (ok) void engine.command(25, me, 0).catch(report); return; }
+      if (!ok) { closeCard(); return say('Подойди ближе: житель ушёл или не может говорить'); }
+      speaker = me;
+    }
+  }
   talkingTo = id;
   const names = async (l: number[]): Promise<string> => (await Promise.all(l.filter(Boolean).map(who))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [job, family, friends] = await Promise.all([p.job ? engine.describe(Subject.Building, p.job) : null, names([p.spouse, p.mother, p.father]), names(p.friends)]);
+  const current = await engine.describe(Subject.Citizen,id);
   if (token !== talkSerial) return;
-  const reply = answer(topic, p, { job: job ? BUILDINGS[job.style >= 27 ? job.style : job.kind] ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
+  if (!canSpeak(current)) { closeCard(); return say('Разговор прерван: житель недоступен'); }
+  const reply = answer(topic, current, { job: job ? BUILDINGS[job.style >= 27 ? job.style : job.kind] ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
   const rows: Row[] = [...said, ['Ты', ASK.find((a) => a[0] === topic)![1]], [p.name.split(' ')[0], reply]].slice(-8) as Row[];
   card(p.name, rows, topic === 'bye' ? [{ label: 'О жителе', run: () => citizen(id) }] : ASK.map(([t, label]) => ({ label, run: () => talk(id, t, rows) })), true);
   if (topic === 'bye') endTalk();
 }
 
-engine.onEvent = (e) => void news(e);
-engine.onLost = () => { endTalk(); engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
+let checkingTalk = false;
+async function checkTalk(): Promise<void> {
+  if (checkingTalk || !talkingTo || !engine.active || busy) return;
+  checkingTalk = true;
+  const id = talkingTo, token = talkSerial;
+  try {
+    const p = await engine.describe(Subject.Citizen,id);
+    if (id !== talkingTo || token !== talkSerial) return;
+    const eye = engine.camera.eye;
+    const indoors = engine.renderer.occupants.people.get(id);
+    const near = indoors ? Math.abs(indoors.y + 1.6-eye[1]) < 2 && Math.hypot(indoors.x-eye[0],indoors.z-eye[2]) < 7 : Math.hypot(p?.x-eye[0],p?.z-eye[2]) < 7;
+    if (!canSpeak(p) || engine.controlling && !near) { closeCard(); say('Разговор прерван: житель ушёл или недоступен'); }
+  } catch { /* failed request must not revive a stale conversation */ }
+  finally { checkingTalk = false; }
+}
+setInterval(() => void checkTalk(), 350);
+engine.onEvent = (e) => {
+  if (e.kind === EventKind.Death) {
+    // Never leave a previous speaker's bubble visible over a newly dead resident.
+    known.delete(e.a); scripts.clear(); invalidateBubbles();
+    if (talkingTo) void checkTalk();
+  }
+  void news(e);
+};
+engine.onLost = () => { closeCard(); invalidateBubbles(); engine.setMode('iso'); mark(); say('Этого жителя больше нет, камера вернулась к городу'); };
 let knocked = 0;
 engine.onLocked = () => { if (performance.now() - knocked > 4000) { knocked = performance.now(); say('Дверь закрыта на ключ'); } };
-engine.onReleased = () => { endTalk(); mark(); say('Управление прервано: житель ранен или его забрали'); };
+engine.onReleased = () => { closeCard(); invalidateBubbles(); mark(); say('Управление прервано: житель ранен или его забрали'); };
 engine.controls.onTap = async (u, v) => {
   if (!engine.active || busy || !$('#menu').hidden) return;
   const h = engine.pick(u, v);

@@ -571,3 +571,43 @@ fn people_stop_to_talk_and_go_on() {
     assert!(met >= 4, "{met}");
     assert!(w.describe(10, 0).starts_with('['));
 }
+
+#[test]
+fn conversations_end_on_death_injury_distance_and_explicit_close() {
+    let mut w = world(1, 1, 200);
+    let a = w.ph(5); let b = w.ph(6);
+    assert!(w.possess(a) && w.possess(b));
+    let p = w.p(a).unwrap(); let (x,z) = (p.x,p.z);
+    w.drive(b, x + 1.0, z, 0.0, false);
+    assert!(w.greet(a,b,100));
+    assert_eq!(w.talks.len(),2);
+    assert!(w.greet(a,0,0)); assert!(w.talks.is_empty());
+    assert!(w.greet(a,b,100));
+    w.kill(slot(b));
+    assert!(w.talks.is_empty()); assert_eq!(w.describe(10,0),"[]");
+    assert!(!w.greet(a,b,100));
+    // A damaged legacy save could contain lingering records after a death.
+    w.talks.insert(a,(b,w.tick,w.tick+50)); w.talks.insert(b,(a,w.tick,w.tick+50));
+    assert_eq!(w.describe(10,0),"[]");
+    assert!(World::load(&w.save()).unwrap().talks.is_empty());
+    let c = w.ph(7); assert!(w.possess(c)); w.drive(c,x+1.0,z,0.0,false);
+    assert!(w.greet(a,c,100)); w.p_mut(c).unwrap().state = State::Hurt;
+    w.update_people(); assert!(w.talks.is_empty());
+    w.p_mut(c).unwrap().state = State::Possessed;
+    assert!(w.greet(a,c,100)); w.drive(c,x+20.0,z,0.0,false);
+    w.update_people(); assert!(w.talks.is_empty()); assert!(!w.greet(a,c,100));
+}
+
+#[test]
+fn pedestrians_cannot_enter_parked_car_but_can_leave_existing_overlap() {
+    let w = world(1, 1, 600);
+    let car = w.traffic.vehicles.first().expect("starting car");
+    let center=(car.x,car.z); let (s,c)=car.heading.sin_cos();
+    let side=|d:f32| (car.x+c*d, car.z-s*d);
+    assert!(World::car_clearance(side(1.5),center,car.heading)>0.0);
+    assert!(World::car_clearance(center,center,car.heading)<0.0);
+    assert!(!w.pedestrian_clear(side(1.5),side(1.0)));
+    assert!(w.pedestrian_clear(side(0.8),side(1.0)));
+    assert!(!w.pedestrian_clear(side(0.8),side(0.6)));
+    assert!(w.pedestrian_clear(side(1.4),side(1.5)));
+}

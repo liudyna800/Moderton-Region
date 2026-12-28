@@ -98,6 +98,7 @@ impl World {
     }
 
     fn enter(&mut self, i: usize, b: Handle, door: (f32, f32), act: Act, ticks: u32) {
+        self.part(i);
         self.cancel_drive(i);
         self.release_lane(i);
         if let Some(b) = self.b_mut(b) {
@@ -162,11 +163,13 @@ impl World {
         if !self.people[i].alive || self.people[i].state == State::Corpse {
             return;
         }
+        self.part(i);
         let (x, z, me) = (self.people[i].x, self.people[i].z, self.ph(i));
         let outdoors = self.people[i].state != State::Inside;
         self.inherit_car(i);
         self.report_death(i);
         self.hosts.remove(&me);
+        self.hosts.retain(|_, host| *host != me);
         if let Some(flat) = self.flats.remove(&me) {
             // The family stays where it lives.
             let c = &self.people[i];
@@ -199,6 +202,7 @@ impl World {
         self.emit(Event::Death, x, self.map.ground(x, z), z, me as f32, rank as u8 as f32, 0.0);
         self.on_leader_lost(me, rank);
         let c = &mut self.people[i];
+        c.health = 0.0; c.goal = 0; c.path.clear(); c.leg = 0; c.place = 0;
         if outdoors {
             c.state = State::Corpse;
             c.ride = Ride::Foot;
@@ -217,6 +221,8 @@ impl World {
     // ---- update --------------------------------------------------------------------------
 
     pub fn update_people(&mut self) {
+        self.index_pedestrians();
+        self.prune_talks();
         self.meet();
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
         due.sort_unstable();
@@ -230,7 +236,7 @@ impl World {
                 self.depart(i as usize);
             } else if c.wake == self.tick {
                 self.finish_activity(i as usize);
-                if self.people[i as usize].alive {
+                if self.people[i as usize].alive && self.people[i as usize].state != State::Corpse {
                     self.decide(i as usize);
                 }
             } else if c.wake > self.tick {
@@ -246,7 +252,12 @@ impl World {
             let i = self.movers[k] as usize;
             let keep = match (self.people[i].alive, self.people[i].state) {
                 (true, State::Moving) => {
-                    self.advance(i);
+                    if !self.frontier && (self.tick + i as u32) % 600 == 0 {
+                        self.update_needs(i);
+                        if self.people[i].health <= 0.0 { self.kill(i); }
+                        else if self.people[i].act != Act::Shelter && self.active_car(self.ph(i)).is_none() && (self.people[i].hunger > 1.8 || self.people[i].energy < 0.08) { self.part(i); self.decide(i); }
+                    }
+                    if self.people[i].alive && self.people[i].state == State::Moving { self.advance(i); }
                     matches!(self.people[i].state, State::Moving) || self.people[i].alive && self.people[i].state != State::Inside
                 }
                 (true, State::Corpse) if self.people[i].wake <= self.tick => {
@@ -350,6 +361,7 @@ impl World {
 
     fn advance(&mut self, i: usize) {
         if self.advance_vehicle(i) { return; }
+        if !self.people[i].alive || self.people[i].state != State::Moving { return; }
         if self.talking(i) { return; }
         let look = self.look(i);
         let goal = self.people[i].goal;
@@ -359,7 +371,7 @@ impl World {
                 self.people[i].goal = 0;
                 self.people[i].path.clear();
                 self.decide(i);
-                if self.people[i].goal == 0 {
+                if self.people[i].alive && self.people[i].state == State::Moving && self.people[i].goal == 0 {
                     self.wander(i);
                 }
             }
@@ -411,9 +423,29 @@ impl World {
                         }
                     }
                 }
+                if self.people[i].ride == Ride::Foot {
+                    let desired = (nx, nz);
+                    let Some(next) = self.pedestrian_step(i, desired, !on_road) else {
+                        let c = &mut self.people[i]; c.waited = c.waited.saturating_add(1);
+                        if c.waited >= 150 { c.waited = 0; self.repath(i); }
+                        return;
+                    };
+                    (nx,nz) = next;
+                    let moved = (nx-x).hypot(nz-z);
+                    if (nx-desired.0).hypot(nz-desired.1) > 0.001 {
+                        let c = &mut self.people[i]; (c.x,c.z) = (nx,nz); c.heading = (nx-x).atan2(nz-z);
+                        // Detours must not consume the original waypoint. If it is covered by a parked car,
+                        // safely move on to the next road leg instead of circling the same point forever.
+                        c.waited = c.waited.saturating_add(1);
+                        if on_road && dist < 3.0 && c.waited > 40 && leg+1 < c.path.len() { c.leg += 1; c.waited = 0; }
+                        return;
+                    }
+                    self.people[i].waited = 0;
+                    if moved < take * 0.3 { return; }
+                }
                 let c = &mut self.people[i];
                 (c.x, c.z) = (nx, nz);
-                c.heading = dx.atan2(dz);
+                c.heading = (nx-x).atan2(nz-z);
                 left -= take;
             }
             if left <= 1e-4 {
@@ -439,7 +471,7 @@ impl World {
         let from = lot.map_or(at, |b| b.access as usize);
         let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to, 1, 2));
         let c = &mut self.people[i];
-        (c.path, c.leg) = (path.unwrap_or_default(), 0);
+        if let Some(path) = path { (c.path, c.leg) = (path, 0); } else { c.path.clear(); c.leg = 0; c.goal = 0; }
     }
 
     /// Point of the pavement or lawn this person aims for; everybody keeps a line of their own.
@@ -455,42 +487,49 @@ impl World {
         (x + (a - 0.5) * 8.0, z + (b - 0.5) * 8.0)
     }
 
+    fn can_talk(&self, h: Handle) -> bool {
+        self.p(h).is_some_and(|p| matches!(p.state, State::Moving | State::Possessed)
+            && p.ride == Ride::Foot && p.act != Act::Shelter && p.health > 0.0)
+    }
+
+    pub(crate) fn valid_talk(&self, a: Handle, b: Handle, until: u32) -> bool {
+        if a == b || until <= self.tick || !self.can_talk(a) || !self.can_talk(b) { return false; }
+        let (p,q) = (self.p(a).unwrap(),self.p(b).unwrap());
+        (p.x-q.x).hypot(p.z-q.z) <= 7.0 && self.talks.get(&b).is_some_and(|v| v.0 == a && v.2 == until)
+    }
+
+    /// Remove dead, injured, separated, expired or asymmetric conversations, also after loading an old save.
+    pub(crate) fn prune_talks(&mut self) {
+        let invalid: Vec<_> = self.talks.iter().filter(|(&a,&(b,_,until))| !self.valid_talk(a,b,until)).map(|(&a,_)|a).collect();
+        for a in invalid { self.talks.remove(&a); }
+    }
+
     /// Ends the conversation of this person, for both sides.
     pub fn part(&mut self, i: usize) {
-        if self.talks.is_empty() {
-            return;
-        }
         let me = self.ph(i);
         if let Some((other, ..)) = self.talks.remove(&me) {
-            self.talks.remove(&other);
+            if self.talks.get(&other).is_some_and(|v|v.0 == me) { self.talks.remove(&other); }
         }
     }
     /// Stands face to face until the talk is over.
     fn talking(&mut self, i: usize) -> bool {
-        if self.talks.is_empty() {
-            return false;
-        }
-        let Some(&(other, _, until)) = self.talks.get(&self.ph(i)) else { return false };
-        let at = self.p(other).filter(|p| p.state != State::Corpse && p.state != State::Hurt).map(|p| (p.x, p.z));
-        let Some(at) = at.filter(|_| until > self.tick) else {
-            self.part(i);
-            return false;
-        };
+        let me = self.ph(i);
+        let Some(&(other, _, until)) = self.talks.get(&me) else { return false };
+        if !self.valid_talk(me,other,until) { self.part(i); return false; }
+        let p = self.p(other).unwrap(); let at = (p.x,p.z);
         let c = &mut self.people[i];
         c.heading = (at.0 - c.x).atan2(at.1 - c.z);
         true
     }
-    /// Lets two people stop for a talk; the player may start one with anybody who is on foot.
+    /// Start a nearby conversation, or explicitly end one when b=0 (closing the dialog).
     pub fn greet(&mut self, a: Handle, b: Handle, ticks: u32) -> bool {
-        let free = |w: &World, h: Handle| w.p(h).is_some_and(|p| matches!(p.state, State::Moving | State::Possessed) && p.ride == Ride::Foot && p.act != Act::Shelter);
-        if a == b || !free(self, a) || !free(self, b) {
-            return false;
-        }
-        self.part(slot(a));
-        self.part(slot(b));
-        let until = self.tick + ticks;
-        self.talks.insert(a, (b, self.tick, until));
-        self.talks.insert(b, (a, self.tick, until));
+        if b == 0 { if self.p(a).is_some() { self.part(slot(a)); return true; } return false; }
+        if a == b || ticks == 0 || !self.can_talk(a) || !self.can_talk(b) { return false; }
+        let (p,q) = (self.p(a).unwrap(),self.p(b).unwrap());
+        if (p.x-q.x).hypot(p.z-q.z) > 7.0 { return false; }
+        self.part(slot(a)); self.part(slot(b));
+        let until = self.tick.saturating_add(ticks.min(2000));
+        self.talks.insert(a, (b, self.tick, until)); self.talks.insert(b, (a, self.tick, until));
         true
     }
     /// Those who come across each other on foot sometimes stop, friends and people in parks more often.
@@ -502,7 +541,7 @@ impl World {
         for m in 0..self.movers.len() {
             let i = self.movers[m] as usize;
             let c = &self.people[i];
-            if !c.alive || c.state != State::Moving || c.ride != Ride::Foot || c.act == Act::Shelter || c.goal == 0 || self.active_car(self.ph(i)).is_some() || self.talks.contains_key(&self.ph(i)) {
+            if !c.alive || c.state != State::Moving || c.ride != Ride::Foot || c.act == Act::Shelter || c.goal == 0 || c.health < 0.4 || c.hunger > 1.2 || c.energy < 0.2 || self.active_car(self.ph(i)).is_some() || self.talks.contains_key(&self.ph(i)) {
                 continue;
             }
             let Some(cell) = self.map.at(c.x, c.z) else { continue };
@@ -517,10 +556,10 @@ impl World {
             if !(0.7..3.2).contains(&gap) || self.age(c) < 4.0 || self.age(p) < 4.0 || self.talks.contains_key(&self.ph(j)) {
                 continue;
             }
-            let close = c.family == p.family || c.home == p.home || c.job == p.job && c.job != 0;
+            let close = c.family != 0 && c.family == p.family || c.home != 0 && c.home == p.home || c.job != 0 && c.job == p.job;
             let odds = if c.place == c.goal { 0.35 } else if close { 0.2 } else { 0.05 };
             if self.rng.chance(odds) {
-                let ticks = 140 + self.rng.below(140) as u32;
+                let ticks = 100 + self.rng.below(if close { 180 } else { 90 }) as u32;
                 self.greet(self.ph(i), self.ph(j), ticks);
             }
         }
@@ -575,8 +614,10 @@ impl World {
                     (nx, nz) = (c.x + tx / l * speed.min(l), c.z + tz / l * speed.min(l));
                 }
             }
-            c.heading = (nx - c.x).atan2(nz - c.z);
-            (c.x, c.z) = (nx, nz);
+            let from=(c.x,c.z);
+            if let Some(next)=self.pedestrian_step(i,(nx,nz),true) {
+                let c=&mut self.people[i]; c.heading=(next.0-from.0).atan2(next.1-from.1); (c.x,c.z)=next;
+            }
         }
     }
 
@@ -671,8 +712,8 @@ impl World {
         let c = &mut self.people[i];
         let (nx, nz) = (c.x + dx, c.z + dz);
         if self.map.at(nx, nz).is_some_and(|k| !self.map.is_water(k) && self.map.building[k] == 0) {
-            c.heading = dx.atan2(dz);
-            (c.x, c.z) = (nx, nz);
+            let from=(c.x,c.z);
+            if let Some(next)=self.pedestrian_step(i,(nx,nz),false) { let c=&mut self.people[i]; c.heading=(next.0-from.0).atan2(next.1-from.1); (c.x,c.z)=next; }
         }
     }
 
@@ -726,6 +767,11 @@ impl World {
             .or_else(|| from.and_then(|a| self.roads.route(&self.map, a, access)))
             .or_else(|| self.map.detour(start?, access, 1, 2))
             .unwrap_or_default();
+        if path.is_empty() && start != Some(access) {
+            self.people[i].goal = 0; self.people[i].path.clear(); self.people[i].leg = 0;
+            if inside { self.schedule(i, self.tick + 120 + (self.people[i].seed % 90)); }
+            return;
+        }
         self.leave(i);
         let cells: i32 = path
             .windows(2)
@@ -768,6 +814,12 @@ impl World {
 
     fn arrive(&mut self, i: usize, to: Handle, door: (f32, f32)) {
         let act = self.people[i].act;
+        let available = self.b(to).is_some_and(|b| b.progress >= 1.0 && b.fire <= 0.0 && b.integrity() >= 0.55 && (!matches!(act, Act::Shop|Act::Eat|Act::Study) || to == self.people[i].home || self.open_now(b)));
+        let visit = act != Act::Visit || self.hosts.get(&self.ph(i)).and_then(|&h|self.p(h)).is_some_and(|p|p.state == State::Inside && p.place == to && p.act != Act::Sleep);
+        if !(available || act == Act::Build) || !visit {
+            self.hosts.remove(&self.ph(i)); self.people[i].goal = 0; self.people[i].path.clear(); self.people[i].leg = 0;
+            return;
+        }
         let ticks = self.duration(i, act);
         self.enter(i, to, door, act, ticks);
     }
@@ -886,21 +938,30 @@ impl World {
         }
     }
 
-    fn pick(&mut self, city: u16, role: Role) -> Handle {
-        let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) else { return 0 };
-        let n = c.buildings.len();
-        if n == 0 {
+    fn pick(&mut self, i: usize, role: Role) -> Handle {
+        let p = &self.people[i];
+        let Some(c) = self.cities.get(p.city.wrapping_sub(1) as usize) else { return 0 };
+        // Small settlements distribute errands across their few businesses instead of
+        // everyone converging on the same nearest building and starving the others of trade.
+        if self.frontier && c.stats.people < 3000 {
+            let n = c.buildings.len(); if n == 0 { return 0; }
+            let start = self.rng.below(n);
+            for k in 0..n {
+                let j = c.buildings[(start+k)%n] as usize;
+                let b = &self.buildings[j];
+                if b.alive && self.def(b).role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 && self.open_now(b) {return self.bh(j);}
+            }
             return 0;
         }
-        let start = self.rng.below(n);
-        for k in 0..n {
-            let i = c.buildings[(start + k) % n] as usize;
-            let b = &self.buildings[i];
-            if self.defs[b.kind as usize].role == role && self.def(b).style != crate::traffic::DEALER && b.progress >= 1.0 && b.fire <= 0.0 && self.open_now(b) {
-                return self.bh(i);
-            }
-        }
-        0
+        c.buildings.iter().filter_map(|&j| {
+            let b = self.buildings.get(j as usize)?;
+            let d = self.def(b);
+            if !b.alive || d.role != role || d.style == crate::traffic::DEALER || b.progress < 1.0 || b.fire > 0.0 || b.integrity() < 0.55 || !self.open_now(b) { return None; }
+            let distance = (p.x-b.door.0).hypot(p.z-b.door.1);
+            let crowd = b.occupants.saturating_sub(b.on_duty) as f32 / (b.w as f32 * b.d as f32 * b.floors.max(1) as f32).max(1.0);
+            let score = distance + crowd * 8.0 + (hash(p.seed ^ j) % 31) as f32 * 0.5;
+            Some((score, self.bh(j as usize)))
+        }).min_by(|a,b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map_or(0, |v|v.1)
     }
 
     /// Works that never stop: stations and services, and every third big plant.
@@ -976,7 +1037,7 @@ impl World {
             .filter(|&j| j != i)
             .filter(|&j| {
                 let p = &self.people[j];
-                p.alive && p.state != State::Corpse && p.city == c.city && p.home != c.home && (self.age(p) - age).abs() < 11.0
+                p.alive && p.state != State::Corpse && p.health > 0.0 && p.city == c.city && p.home != c.home && (self.age(p) - age).abs() < 11.0
             })
             .take(4)
             .map(|j| self.ph(j))
@@ -1022,7 +1083,7 @@ impl World {
         let age = self.age(&self.people[i]);
         let hour = self.hour();
         let alarm = self.cities.get(city.wrapping_sub(1) as usize).is_some_and(|c| c.alarm > self.tick);
-        if !alarm && self.visit_dealer(i) { return; }
+
         if self.b(self.people[i].home).is_none() {
             self.people[i].home = 0;
             self.find_home(i);
@@ -1039,7 +1100,7 @@ impl World {
         }
         let c = &self.people[i];
         let (hunger, energy, joy, health, meals, money) = (c.hunger, c.energy, c.joy, c.health, c.meals, c.money);
-        let shelter = if home != 0 { home } else { self.pick(city, Role::CityHall) };
+        let shelter = if home != 0 { home } else { self.pick(i, Role::CityHall) };
         let soldier = self.b(job).is_some_and(|b| matches!(self.def(b).role, Role::Barracks | Role::AirDefense | Role::DroneBase));
         if alarm && !soldier {
             if self.people[i].state == State::Inside {
@@ -1050,7 +1111,7 @@ impl World {
             return if self.people[i].goal == 0 { self.go(i, shelter, Act::Shelter) } else { () };
         }
         if health < 0.5 {
-            let to = self.pick(city, Role::Hospital);
+            let to = self.pick(i, Role::Hospital);
             if to != 0 {
                 return self.go(i, to, Act::Heal);
             }
@@ -1059,7 +1120,7 @@ impl World {
             if meals > 0 && home != 0 && (hunger < 1.0 || self.people[i].place == home) {
                 return self.go(i, home, Act::Eat);
             }
-            let to = self.pick(city, if money > 60.0 { Role::Meal } else { Role::Shop });
+            let to = self.pick(i, if money > 60.0 { Role::Meal } else { Role::Shop });
             if to != 0 && age >= 12.0 && money > 5.0 {
                 return self.go(i, to, if money > 60.0 { Act::Eat } else { Act::Shop });
             }
@@ -1074,9 +1135,11 @@ impl World {
                 if let Some(&j) = site { return self.go(i, self.bh(j as usize), Act::Build); }
             }
         }
+        if !self.frontier && home != 0 && energy < 0.12 { return self.go(i, home, Act::Sleep); }
         if self.on_shift(i) {
             return self.go(i, job, Act::Work);
         }
+        if !alarm && hunger < 0.75 && energy > 0.35 && health > 0.65 && self.visit_dealer(i) { return; }
         // Small children go wherever their parents go for a walk.
         if (2.0..13.0).contains(&age) {
             let kin = [self.people[i].mother, self.people[i].father];
@@ -1086,7 +1149,7 @@ impl World {
             }
         }
         if (6.0..18.0).contains(&age) && (7.0..13.0).contains(&hour) {
-            let to = self.pick(city, Role::School);
+            let to = self.pick(i, Role::School);
             if to != 0 {
                 return self.go(i, to, Act::Study);
             }
@@ -1095,7 +1158,7 @@ impl World {
             return self.go(i, home, Act::Sleep);
         }
         if (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
-            let to = self.pick(city, Role::Shop);
+            let to = self.pick(i, Role::Shop);
             if to != 0 {
                 return self.go(i, to, Act::Shop);
             }
@@ -1112,7 +1175,7 @@ impl World {
                 }
             }
             let role = if money > 150.0 && aim != "money" && self.rng.chance(0.5) { Role::Meal } else { Role::Park };
-            let to = self.pick(city, role);
+            let to = self.pick(i, role);
             if to != 0 {
                 return self.go(i, to, Act::Leisure);
             }
@@ -1120,7 +1183,7 @@ impl World {
         if home != 0 {
             self.go(i, home, Act::Home);
         } else if self.people[i].state != State::Inside {
-            let to = self.pick(city, Role::CityHall);
+            let to = self.pick(i, Role::CityHall);
             if to != 0 {
                 self.go(i, to, Act::Shelter);
             }
@@ -1140,7 +1203,7 @@ impl World {
                 break;
             }
             let Some(p) = self.p(h) else { continue };
-            if p.city == city && self.has_room(p.home) {
+            if p.state != State::Corpse && p.city == city && self.has_room(p.home) {
                 to = p.home;
                 break;
             }
@@ -1207,7 +1270,7 @@ impl World {
             return;
         }
         for h in [self.people[i].mother, self.people[i].father] {
-            if let Some(p) = self.p_mut(h).filter(|p| p.meals > 0) {
+            if let Some(p) = self.p_mut(h).filter(|p| p.meals > 0 && p.state != State::Corpse) {
                 let n = p.meals.min(3);
                 p.meals -= n;
                 self.people[i].meals = n;
@@ -1318,6 +1381,7 @@ impl World {
         }
         let i = slot(h);
         let inside = c.state == State::Inside;
+        self.part(i);
         self.cancel_drive(i);
         self.leave(i);
         self.release_lane(i);
@@ -1333,6 +1397,7 @@ impl World {
         true
     }
     pub fn unpossess(&mut self, h: Handle) {
+        if self.p(h).is_some() { self.part(slot(h)); }
         if let Some(c) = self.p_mut(h).filter(|c| c.state == State::Possessed) {
             c.state = State::Moving;
             c.ride = Ride::Foot;

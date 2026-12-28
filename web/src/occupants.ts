@@ -47,12 +47,14 @@ export class Occupants {
     const i = this.inside, rooms = new Map<string, number[]>(), out: [number, number, number][] = [];
     if (!i) return out;
     for (const [id, p] of this.people) {
-      if (p.path.length || p.act === Act.Sleep || p.act === Act.Leave) continue;
-      const key = `${p.spot.floor}:${i.room(p.spot.cell, p.spot.floor)?.id}`;
+      if (p.path.length || p.act === Act.Sleep || p.act === Act.Leave || p.act === Act.Shelter || p.act === Act.Heal) continue;
+      const room = i.room(p.spot.cell, p.spot.floor);
+      if (!room) continue;
+      const key = `${p.spot.floor}:${room.id}`;
       rooms.set(key, [...(rooms.get(key) ?? []), id]);
     }
     const turn = Math.floor(clock / 34);
-    for (const ids of rooms.values()) if (ids.length > 1 && hash(ids[0] + turn) % 3) { const a = hash(turn + ids[1]) % ids.length; out.push([ids[a], ids[(a + 1) % ids.length], turn * 34]); }
+    for (const ids of rooms.values()) if (ids.length > 1 && hash(ids[0] + turn) % 3) { const a = hash(turn + ids[1]) % ids.length; const b = ids[(a + 1) % ids.length], p = this.people.get(ids[a])!, q = this.people.get(b)!; if (Math.hypot(p.x-q.x,p.z-q.z) < 5.0) out.push([ids[a], b, turn * 34]); }
     return out;
   }
 

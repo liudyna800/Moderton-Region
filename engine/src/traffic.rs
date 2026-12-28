@@ -612,7 +612,9 @@ impl World {
         self.release_crossing(t.driver);
         let i = slot(t.driver);
         self.release_lane(i);
+        let exit = if t.stage != Stage::Walk && !needs_recovery { Some(self.door_side(id, point)) } else { None };
         let c = &mut self.people[i];
+        if let Some(exit) = exit { (c.x, c.z) = exit; }
         c.ride = Ride::Foot;
         c.path.clear();
         c.leg = 0;
@@ -625,7 +627,7 @@ impl World {
             if let Some(p) = self.p_mut(h) {
                 if p.state == State::Transit {
                     p.state = State::Moving;
-                    (p.x, p.z) = point;
+                    (p.x, p.z) = exit.unwrap_or(point);
                 }
                 p.ride = Ride::Foot;
                 p.leg = 0;
@@ -634,21 +636,129 @@ impl World {
         }
     }
 
-    fn walk_to_car(&mut self, i: usize, pickup: &[Point]) -> bool {
-        let c = &mut self.people[i];
-        while let Some(&point) = pickup.get(c.leg as usize) {
-            let (dx, dz) = (point.0 - c.x, point.1 - c.z);
-            let d = dx.hypot(dz);
-            if d < 0.35 {
-                c.leg += 1;
-            } else {
-                c.heading = dx.atan2(dz);
-                c.x += dx / d * 0.28;
-                c.z += dz / d * 0.28;
-                return false;
+    /// The body of the rendered civilian car, expanded by a pedestrian's shoulder radius.
+    pub fn car_clearance(point: Point, center: Point, heading: f32) -> f32 {
+        let (sin, cos) = heading.sin_cos();
+        let (dx, dz) = (point.0 - center.0, point.1 - center.1);
+        ((dx * cos - dz * sin).abs() - 1.20).max((dx * sin + dz * cos).abs() - 2.42)
+    }
+
+    /// Test a proposed walking step against actual oriented parked and moving cars in nearby cells.
+    /// If a person was already overlapping a car (old save, dismount), they may only move out.
+    pub fn pedestrian_clear(&self, from: Point, to: Point) -> bool {
+        let Some(cell) = self.map.at(to.0, to.1) else { return false };
+        if self.map.is_water(cell) && !self.map.road[cell] { return false; }
+        let (cx, cz) = self.map.xz(cell);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                for &id in self.map.idx(cx + dx, cz + dz).and_then(|k| self.traffic.locations.get(&k)).into_iter().flatten() {
+                    let Some(car) = self.traffic.vehicles.get(id) else { continue };
+                    let center = (car.x, car.z);
+                    if distance(to, center) > 3.5 { continue; }
+                    let end = Self::car_clearance(to, center, car.heading);
+                    let mid = ((from.0+to.0)*0.5,(from.1+to.1)*0.5);
+                    if end >= 0.0 && Self::car_clearance(from,center,car.heading) >= 0.0 && Self::car_clearance(mid,center,car.heading) < 0.0 { return false; }
+                    if end < 0.0 {
+                        let start = Self::car_clearance(from, center, car.heading);
+                        if start >= 0.0 || end <= start + 0.00001 { return false; }
+                    }
+                }
+                for &id in self.map.idx(cx + dx, cz + dz).and_then(|k| self.service_cells.get(&k)).into_iter().flatten() {
+                    let Some(car)=self.services.fleet.get(id) else { continue };
+                    let (s,c)=car.yaw.sin_cos();
+                    let gap=|p:Point| { let (x,z)=(p.0-car.x,p.1-car.z); ((x*c-z*s).abs()-1.55).max((x*s+z*c).abs()-Self::half(car.duty)-0.32) };
+                    let end=gap(to); let start=gap(from);
+                    if end<0.0 && (start>=0.0 || end<=start+0.00001) { return false; }
+                }
             }
         }
         true
+    }
+
+    /// Prefer the planned direction, then walk around the obstruction without cutting through it.
+    pub(crate) fn pedestrian_step(&self, i: usize, desired: Point, allow_lot: bool) -> Option<Point> {
+        if self.traffic.vehicles.is_empty() && self.service_cells.is_empty() { return Some(desired); }
+        let c = &self.people[i];
+        let from = (c.x, c.z);
+        let (dx, dz) = (desired.0 - c.x, desired.1 - c.z);
+        let len = dx.hypot(dz);
+        if len < 0.0001 { return Some(from); }
+        let own = self.map.at(c.x, c.z).map(|cell| self.map.building[cell]);
+        let legal = |p: Point| self.pedestrian_clear(from, p) && self.map.at(p.0, p.1).is_some_and(|cell| {
+            let lot=self.map.building[cell];
+            lot == 0 || own == Some(lot) || allow_lot && self.buildings.get(lot as usize-1).is_some_and(|b| self.def(b).style == PARKING || self.def(b).role == crate::catalog::Role::Park || c.goal != 0 && slot(c.goal) == lot as usize-1)
+        });
+        if legal(desired) { return Some(desired); }
+        let side = if c.seed & 1 == 0 { 1.0 } else { -1.0 };
+        for offset in [0.55f32, 1.05, 1.57, 2.1, 2.62, 3.14] {
+            for sign in [side, -side] {
+                let (s, q) = (offset * sign).sin_cos();
+                let p = (c.x + dx * q - dz * s, c.z + dx * s + dz * q);
+                if legal(p) { return Some(p); }
+            }
+        }
+        None
+    }
+
+    fn door_side(&self, id: usize, from: Point) -> Point {
+        let car = &self.traffic.vehicles[id];
+        let (sin, cos) = car.heading.sin_cos();
+        let sides = [(car.x + cos * 1.26, car.z - sin * 1.26), (car.x - cos * 1.26, car.z + sin * 1.26)];
+        sides.into_iter().filter(|&p| self.pedestrian_clear(p, p)).min_by(|&a, &b| distance(a, from).total_cmp(&distance(b, from))).unwrap_or(sides[0])
+    }
+
+    fn walk_to_car(&mut self, i: usize, pickup: &[Point], id: usize) -> bool {
+        loop {
+            let c = &self.people[i];
+            let leg = c.leg as usize;
+            let Some(&old_point) = pickup.get(leg) else { return true };
+            let point = if leg + 1 == pickup.len() { self.door_side(id, (c.x,c.z)) } else { old_point };
+            let (dx, dz) = (point.0 - c.x, point.1 - c.z);
+            let d = dx.hypot(dz);
+            if d < 0.35 { self.people[i].leg += 1; continue; }
+            let from = (c.x, c.z);
+            let desired = (c.x + dx / d * 0.28f32.min(d), c.z + dz / d * 0.28f32.min(d));
+            if let Some(next) = self.pedestrian_step(i, desired, true) {
+                let c = &mut self.people[i];
+                c.heading = (next.0-from.0).atan2(next.1-from.1);
+                (c.x, c.z) = next;
+            }
+            return false;
+        }
+    }
+
+    /// Index only people actually on foot, once per simulation tick. Cars look locally rather than scanning city population.
+    pub(crate) fn index_pedestrians(&mut self) {
+        self.pedestrian_cells.clear();
+        self.service_cells.clear();
+        for (id,car) in self.services.fleet.iter().enumerate().filter(|(_,car)|car.phase!=crate::services::Phase::Unload) {
+            if let Some(k)=self.map.at(car.x,car.z) { self.service_cells.entry(k).or_default().push(id); }
+        }
+        if self.traffic.vehicles.is_empty() { return; }
+        for &i in &self.movers {
+            let c = &self.people[i as usize];
+            if c.alive && c.ride == Ride::Foot && matches!(c.state, State::Moving | State::Possessed | State::Duty) {
+                if let Some(k) = self.map.at(c.x, c.z) { self.pedestrian_cells.entry(k).or_default().push(i); }
+            }
+        }
+    }
+
+    fn pedestrian_ahead(&self, driver: Handle, at: Point, heading: f32, next: Point, yaw: f32) -> bool {
+        let Some(cell) = self.map.at(next.0, next.1) else { return false };
+        let (cx, cz) = self.map.xz(cell);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                for &i in self.map.idx(cx + dx, cz + dz).and_then(|k| self.pedestrian_cells.get(&k)).into_iter().flatten() {
+                    let c = &self.people[i as usize];
+                    if self.ph(i as usize) == driver || !c.alive || c.ride != Ride::Foot || !matches!(c.state, State::Moving | State::Possessed | State::Duty) { continue; }
+                    let p = (c.x,c.z);
+                    if distance(p, next) > 4.0 { continue; }
+                    let end = Self::car_clearance(p, next, yaw);
+                    if end < 0.20 && end < Self::car_clearance(p, at, heading) - 0.0001 { return true; }
+                }
+            }
+        }
+        false
     }
 
     fn other_car_ahead(&self, id: usize, at: Point, heading: f32, next: Point, yaw: f32) -> bool {
@@ -755,7 +865,7 @@ impl World {
         if let Some(&id) = self.traffic.riders.get(&h) {
             let car = &mut self.traffic.vehicles[id];
             let trip = car.trip.take().expect("registered passenger");
-            let here = self.walk_to_car(i, &trip.pickup);
+            let here = self.walk_to_car(i, &trip.pickup, id);
             self.traffic.vehicles[id].trip = Some(trip);
             if !here {
                 return true;
@@ -782,7 +892,7 @@ impl World {
         }
 
         if t.stage == Stage::Walk {
-            let here = self.walk_to_car(i, &t.pickup);
+            let here = self.walk_to_car(i, &t.pickup, id);
             if !here
                 || t.passengers
                     .iter()
@@ -913,6 +1023,7 @@ impl World {
                         .is_some_and(|&other| other != h)
                 })
                 || self.other_car_ahead(id, at, heading, next, yaw)
+                || self.pedestrian_ahead(h, at, heading, next, yaw)
                 || self.blocked(at.0, at.1, (dx, dz))
                 || self.collides(at, heading, next, yaw)
                 || on_street && !self.claim_lane(i, next.0, next.1, dx, dz);
@@ -1225,5 +1336,29 @@ impl World {
         (0..14)
             .filter(|&j| self.traffic.bays.contains_key(&Bay { lot: h, stall: j }))
             .count()
+    }
+}
+
+#[cfg(test)]
+mod pedestrian_tests {
+    use super::*;
+
+    #[test]
+    fn a_walking_npc_steers_and_a_car_yields() {
+        let mut w=World::new(192,7);
+        w.populate(1,1,600);
+        let car=w.traffic.vehicles.first().unwrap();
+        let center=(car.x,car.z); let yaw=car.heading; let (s,c)=yaw.sin_cos();
+        let id=w.ph(5); assert!(w.possess(id));
+        let side=(center.0+1.32*c,center.1-1.32*s);
+        w.drive(id,side.0,side.1,yaw,false);
+        let blocked=(center.0+1.10*c,center.1-1.10*s);
+        assert!(!w.pedestrian_clear(side,blocked));
+        let step=w.pedestrian_step(slot(id),blocked,true).expect("walk around car");
+        assert_ne!(step,blocked); assert!(w.pedestrian_clear(side,step));
+        let ahead=(center.0+2.8*s,center.1+2.8*c);
+        w.drive(id,ahead.0,ahead.1,yaw,false); w.index_pedestrians();
+        assert!(w.pedestrian_ahead(0,center,yaw,(center.0+0.55*s,center.1+0.55*c),yaw));
+        assert!(!w.pedestrian_ahead(0,center,yaw,(center.0-0.55*s,center.1-0.55*c),yaw));
     }
 }

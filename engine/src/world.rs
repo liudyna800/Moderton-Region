@@ -27,6 +27,10 @@ pub struct World {
     /// People standing in conversation: the other one, first and last tick.
     #[serde(skip)]
     pub talks: BTreeMap<Handle, (Handle, u32, u32)>,
+    #[serde(skip)]
+    pub(crate) pedestrian_cells: BTreeMap<usize, Vec<u32>>,
+    #[serde(skip)]
+    pub(crate) service_cells: BTreeMap<usize, Vec<usize>>,
     pub cfg: Config,
     pub seed: u32,
     pub tick: u32,
@@ -88,6 +92,8 @@ impl World {
             flats: BTreeMap::new(),
             hosts: BTreeMap::new(),
             talks: BTreeMap::new(),
+            pedestrian_cells: BTreeMap::new(),
+            service_cells: BTreeMap::new(),
             cfg: Config::default(),
             seed,
             tick: START_TICK,
@@ -580,6 +586,7 @@ impl World {
                 w.map.kind[i] = terrain::RUBBLE;
             }
         }
+        w.prune_talks();
         w.restore_crews();
         w.map.touch_all();
         w.changed = (0..w.buildings.len() as u32).collect();

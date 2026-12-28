@@ -193,14 +193,23 @@ impl World {
                 let (ix, iz) = (gx.floor() as i32 + dx, gz.floor() as i32 + dz);
                 let Some(i) = self.map.idx(ix, iz) else { continue };
                 let d = ((ix as f32 + 0.5 - gx).powi(2) + (iz as f32 + 0.5 - gz).powi(2)).sqrt();
-                if d >= r || self.map.is_water(i) {
+                let bridge = self.map.is_bridge(i);
+                // Even a hit near the corner of the targeted span must count.
+                let direct = bridge && dx == 0 && dz == 0;
+                if (d >= r && !direct) || self.map.is_water(i) {
                     continue;
                 }
                 if self.map.road[i] {
                     if radius >= 12.0 {
                         self.set_road(i, false);
-                        self.map.kind[i] = terrain::SCORCHED;
-                        self.road_repairs.insert(i as u32, self.tick + self.hour_ticks() * 20);
+                        let delay = if bridge {
+                            // A replacement span takes longer than road resurfacing.
+                            self.cfg.day_ticks * 7
+                        } else {
+                            self.map.kind[i] = terrain::SCORCHED;
+                            self.hour_ticks() * 20
+                        };
+                        self.road_repairs.insert(i as u32, self.tick.saturating_add(delay));
                     }
                 } else if self.map.building[i] == 0 {
                     self.map.kind[i] = terrain::SCORCHED;

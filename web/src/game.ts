@@ -77,18 +77,27 @@ const TOOLS: Record<string, Tool> = {
     if (!await engine.build(actualKind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
     else if (id>=0) say('Стройплощадка готова. Жители достроят здание.');
   } },
-  road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {
+  road: { name: 'Дорога и мост', hint: 'Выбери начало и конец. Через воду пройдёт мост для снабжения.', use: async (h) => {
     if (!from) { from = h; return say('Теперь нажми на конец дороги'); }
     const a = from; from = null;
     if (!await engine.road(a.x, a.z, h.x, h.z)) say('Дорогу здесь не проложить');
   } },
-  remove: { name: 'Снести', hint: 'Нажми на здание или дорогу', use: async (h) => { const b = await building(h); if (b) await engine.demolish(b, true); else await engine.removeRoad(h.x, h.z); } },
+  remove: { name: 'Снести', hint: 'Нажми на здание, дорогу или мост', use: async (h) => {
+    const cell = await engine.describe(Subject.Cell, h.cell);
+    if (cell?.building) await engine.demolish(cell.building, true);
+    else if (await engine.removeRoad(h.x, h.z) && cell?.bridge) say('Мост разобран. Для поставок нужен другой путь или новый пролёт.');
+  } },
   raise: { name: 'Поднять', hint: 'Веди по земле, чтобы поднять её', drag: true, use: (h) => engine.sculpt(h.x, h.z, 30, 1.2) },
   lower: { name: 'Опустить', hint: 'Веди по земле, чтобы опустить её', drag: true, use: (h) => engine.sculpt(h.x, h.z, 30, -1.2) },
   grass: { name: 'Луг', hint: 'Веди по земле', drag: true, use: land(Terrain.Grass) },
   forest: { name: 'Лес', hint: 'Веди по земле', drag: true, use: land(Terrain.Forest) },
   sand: { name: 'Песок', hint: 'Веди по земле', drag: true, use: land(Terrain.Sand) },
-  blast: { name: 'Взрыв', hint: 'Нажми на цель', use: (h) => engine.explode(h.x, h.y + 4, h.z, 13, 480) },
+  blast: { name: 'Взрыв', hint: 'Нажми на цель', use: async (h) => {
+    const cell = await engine.describe(Subject.Cell, h.cell);
+    await engine.explode(h.x, h.y + 4, h.z, 13, 480);
+    if (cell?.bridge && !(await engine.describe(Subject.Cell, h.cell))?.road)
+      say('Пролёт разрушен. Ремонт займёт 7 дней. Восстановить сразу можно инструментом «Дорога и мост».');
+  } },
   drone: { name: 'Шахеды', hint: 'Нажми на цель: прилетят пять шахедов', use: async (h) => { for (let k = 0; k < 5; k++) await engine.launch(Shot.Drone, [h.x - 420, 70, h.z - 160 + k * 45], [h.x + k * 9 - 18, h.y + 4, h.z]); } },
   missile: { name: 'Ракета', hint: 'Нажми на цель', use: (h) => engine.launch(Shot.Missile, [h.x - 700, 160, h.z - 300], [h.x, h.y + 3, h.z]) },
   fire: { name: 'Пожар', hint: 'Нажми на здание', use: async (h) => { const b = await building(h); if (b) await engine.ignite(b, 60); else say('Здесь нет здания'); } },
@@ -269,6 +278,9 @@ async function town(id: number, market = false): Promise<void> {
   const country = await engine.describe(Subject.Country, c.country);
   if (token !== cardEpoch) return;
   const rows: Row[] = market ? cityMarket(c) : [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Зданий', num(c.buildings)], ['Строится', num(c.sites)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Зданий без света', num(c.dark)], ['Бюджет', num(c.cash)]];
+  rows.unshift(['Торговые пути', c.supplyLinks ? 'Городов на связи: ' + num(c.supplyLinks) : 'Нет связи с рынками']);
+  if (c.people > 0) rows.unshift(['Продукты', c.stock[0] < 1 ? 'Запасы исчерпаны' :
+    c.stock[0] < c.people ? 'Дефицит · меньше порции на жителя' : num(c.stock[0]) + ' порций']);
   card(market ? c.name+' · Рынок' : c.name, rows,
     [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
     { key: (market ? 'market:' : 'city:')+id, metrics: market ? [] : cityMetrics(c), refresh: () => town(id, market) });
@@ -280,7 +292,7 @@ async function state(id: number): Promise<void> {
   const others = (await Promise.all(w.countries.filter((k: number) => k !== id).map((k: number) => engine.describe(Subject.Country, k)))) as any[];
   if (token !== cardEpoch) return;
   const enemies = others.filter((o) => c.war.includes(o.id));
-  card(c.name, [['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
+  card(c.name, [['Городов с дефицитом еды', num(c.foodShortages)], ['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
     others.map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
 }
 const map = atlas(engine, look, town, state);
@@ -577,6 +589,7 @@ engine.controls.onTap = async (u, v) => {
   const cell = await engine.describe(Subject.Cell, h.cell);
   if (tapToken !== cardEpoch) return;
   if (cell?.building) return house(cell.building);
+  if (cell?.bridge) return say('Мост снабжения · проезд открыт');
   if (cell?.city >= 0) return town(cell.city);
   closeCard();
 };

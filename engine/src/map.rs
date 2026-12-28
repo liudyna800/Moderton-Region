@@ -155,7 +155,11 @@ impl Map {
         }
     }
     pub fn is_water(&self, i: usize) -> bool {
-        self.kind[i] <= SHALLOW
+        self.kind[i] <= SHALLOW && !self.road[i]
+    }
+    // A crossing retains its original bed in the existing save fields.
+    pub fn is_bridge(&self, i: usize) -> bool {
+        self.road[i] && self.kind[i] <= SHALLOW
     }
     pub fn buildable(&self, i: usize) -> bool {
         !self.is_water(i) && !self.road[i] && self.building[i] == 0 && !matches!(self.kind[i], ROCK | SNOW | RUBBLE)

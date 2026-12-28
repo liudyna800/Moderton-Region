@@ -78,6 +78,8 @@ vec3 kindCol(uint k,vec2 w,float big){
  return c*(.82+.36*fine);}
 void main(){
  vec2 w=v_p.xz;if(v_n.y<.01)w-=v_n.xz*.02;ivec2 c=ivec2(floor(w/${CELL}.));uvec4 d=cell(c);uint f=d.g;if(v_n.y<.01&&(f&16u)==0u){c=ivec2(floor((w+v_n.xz*.04)/${CELL}.));d=cell(c);f=d.g;}
+ // Only the water plane remains visible in a gap between raised decks.
+ if((f&144u)==128u)discard;
  float dist=length(v_p-u_eye);vec3 n=normalize(v_n);
  float big=ns(w*.045)*.6+ns(w*.013)*.4;
  // Jittered lookup gives natural borders between surfaces.
@@ -127,6 +129,11 @@ void main(){
   if(u_night>.02&&dist<700.)for(int k=0;k<5;k++){vec2 l;ivec2 o=k==0?ivec2(0):k==1?ivec2(1,0):k==2?ivec2(-1,0):k==3?ivec2(0,1):ivec2(0,-1);
    if(lampAt(c+o,l)){l-=w;glow+=alb*vec3(1.,.74,.42)*2.3*u_night/(1.+dot(l,l)*.07)*smoothstep(15.,9.,length(l));}}
  }else if((f&64u)!=0u&&k!=10u&&k!=8u){vec2 q=abs(w-(vec2(c)+.5)*${CELL}.);alb=mix(alb,vec3(.33,.32,.29)*(.9+.2*ns(w*3.)),.18);}
+ // Reflective yellow markings on the upper part of the bridge parapet.
+ if((f&144u)==144u && v_p.y-ground(w)>.92){
+  float band=step(.5,fract((w.x+w.y+v_p.y)*.65));
+  alb=mix(vec3(.095,.12,.14),vec3(.95,.62,.09),band);
+ }
  if(d.a>8u){float r=float(d.a)/255.;alb=mix(alb,vec3(.30,.33,.10),r*.6);glow+=vec3(.05,.16,.02)*r*u_night;}
  vec2 px=max(fwidth(w),vec2(.03));
  if(u_politics>0.&&d.b>0u){

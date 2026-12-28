@@ -344,8 +344,37 @@ impl World {
         }
     }
 
+    // Use the same junctions as join_roads. A crater at the junction
+    // itself should not isolate a city whose surrounding streets still work.
+    fn market_net(&self, k: usize) -> u16 {
+        let c = &self.cities[k];
+        let Some(i) = self.map.idx(c.cx, c.cz) else { return 0 };
+        std::iter::once(i).chain((0..4).filter_map(|d| self.map.step(i, d)))
+            .filter(|&j| self.map.road[j])
+            .filter_map(|j| self.roads.net.get(j).copied())
+            .find(|&net| net != 0).unwrap_or(0)
+    }
+
+    fn trade_route(&self, a: usize, b: usize) -> bool {
+        let (ca, cb) = (self.cities[a].country as usize, self.cities[b].country as usize);
+        if ca != cb && self.countries[ca].war[cb] { return false; }
+        let net = self.market_net(a);
+        net != 0 && net == self.market_net(b)
+    }
+
+    // The trade loop considers three successors per city, in both directions.
+    pub(crate) fn supply_links(&self, k: usize) -> usize {
+        let n = self.cities.len();
+        (0..n).filter(|&j| {
+            let d = j.abs_diff(k);
+            d > 0 && d.min(n - d) <= 3 && self.cities[j].alive && self.trade_route(k, j)
+        }).count()
+    }
+
     /// Goods flow from cheap to expensive cities, except across a front line.
     pub fn trade_day(&mut self) {
+        // Repairs and city growth may have changed the graph on this tick.
+        if self.roads.dirty { self.roads.rebuild(&self.map); }
         let n = self.cities.len();
         for a in 0..n {
             for step in 1..=3.min(n.saturating_sub(1)) {
@@ -353,8 +382,7 @@ impl World {
                 if !self.cities[a].alive || !self.cities[b].alive {
                     continue;
                 }
-                let (ca, cb) = (self.cities[a].country as usize, self.cities[b].country as usize);
-                if ca != cb && self.countries[ca].war[cb] {
+                if !self.trade_route(a, b) {
                     continue;
                 }
                 for g in 0..SERVICE {

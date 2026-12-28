@@ -252,7 +252,10 @@ impl World {
                     let country = self.country_of(self.map.city[i]).map_or(0, |c| c as u32 + 1);
                     let flags = if road { self.map.road_mask(i) as u32 | 16 } else { 0 }
                         | (self.map.powered[i] as u32) << 5
-                        | ((self.map.building[i] != 0) as u32) << 6;
+                        | ((self.map.building[i] != 0) as u32) << 6
+                        // Shared vertices stay raised for neighbouring spans. Bit 7 with
+                        // no road marks exposed water where the deck used to be.
+                        | ((self.map.kind[i] <= terrain::SHALLOW && (road || self.map.cell_height(i) >= 0.7)) as u32) << 7;
                     let kind = self.map.kind[i].min(terrain::COUNT - 1) as u32;
                     out.push(kind | flags << 8 | (country & 255) << 16 | (self.map.radiation[i] as u32) << 24);
                 }
@@ -473,7 +476,7 @@ impl World {
                     let list = |v: &[f32; GOOD_COUNT]| v.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(",");
                     write!(
                         s,
-                        r#"{{"id":{id},"blocks":{},"sites":{},"name":"{}","country":{},"x":{},"z":{},"mayor":{},"mayorName":"{}","people":{},"adults":{},"jobless":{},"homeless":{},"mood":{:.3},"housing":{},"jobs":{},"demand":{:.0},"supply":{:.0},"dark":{},"buildings":{},"cash":{:.2},"market":{:.2},"stock":[{}],"price":[{}],"alarm":{},"capture":{:.2}}}"#,
+                        r#"{{"id":{id},"blocks":{},"sites":{},"name":"{}","country":{},"x":{},"z":{},"mayor":{},"mayorName":"{}","people":{},"adults":{},"jobless":{},"homeless":{},"mood":{:.3},"housing":{},"jobs":{},"demand":{:.0},"supply":{:.0},"dark":{},"buildings":{},"cash":{:.2},"market":{:.2},"supplyLinks":{},"stock":[{}],"price":[{}],"alarm":{},"capture":{:.2}}}"#,
                         c.blocks.len(),
                         c.buildings.iter().filter(|&&j| self.buildings[j as usize].progress < 1.0).count(),
                         names::city(c.seed),
@@ -495,6 +498,7 @@ impl World {
                         c.buildings.len(),
                         c.cash,
                         c.market,
+                        self.supply_links(k),
                         list(&c.stock),
                         list(&c.price),
                         c.alarm > self.tick,
@@ -506,9 +510,11 @@ impl World {
             4 => match self.countries.get(k) {
                 Some(c) => write!(
                     s,
-                    r#"{{"id":{id},"alive":{},"name":"{}","president":{},"presidentName":"{}","capital":{},"cash":{:.2},"tax":{:.3},"aggression":{:.2},"exhaustion":{:.2},"relations":[{}],"war":[{}]}}"#,
+                    r#"{{"id":{id},"alive":{},"name":"{}","foodShortages":{},"president":{},"presidentName":"{}","capital":{},"cash":{:.2},"tax":{:.3},"aggression":{:.2},"exhaustion":{:.2},"relations":[{}],"war":[{}]}}"#,
                     c.alive,
                     names::country(c.seed),
+                    self.cities.iter().filter(|city| city.alive && city.country as usize == k
+                        && city.stock[crate::catalog::FOOD] < city.stats.people as f32).count(),
                     c.president,
                     self.person_name(c.president),
                     c.capital as i32 - 1,
@@ -546,8 +552,9 @@ impl World {
             6 => match self.map.kind.get(k) {
                 Some(kind) => write!(
                     s,
-                    r#"{{"kind":{kind},"height":{:.2},"road":{},"building":{},"city":{},"radiation":{}}}"#,
+                    r#"{{"kind":{kind},"height":{:.2},"bridge":{},"road":{},"building":{},"city":{},"radiation":{}}}"#,
                     self.map.cell_height(k),
+                    self.map.is_bridge(k),
                     self.map.road[k],
                     self.map.building[k].checked_sub(1).map_or(0, |b| self.bh(b as usize)),
                     self.map.city[k] as i32 - 1,

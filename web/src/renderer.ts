@@ -15,7 +15,9 @@ import type { Camera } from './camera';
 import { Program, texture, type GL } from './gl';
 import { clamp, hash, lerp, lookTo, mul, ortho, rand, visible, type Mat4, type Vec3 } from './math';
 import { MeshWriter } from './mesh';
+import { DoorMesh } from './door-mesh';
 import { meshSpans, visibleSpans,visibleStatic } from './render-spans';
+import { modelRadius, propSpans, streetSpans, visibleProps, visibleStreets } from './static-culling';
 import * as models from './models';
 import { P, Particles } from './particles';
 import { AGENT_WORDS, OCCUPANT_WORDS, CELL, CHUNK, DEBRIS_WORDS, EVENT_WORDS, EventKind, HEADER, PROJECTILE_WORDS, type Frame, type GameEvent } from './protocol';
@@ -35,9 +37,9 @@ interface BuildingRange {slot:number; nearAt:number; nearCount:number; farAt:num
 interface Chunk {
   x: number; z: number; lo: number; hi: number;
   vao: WebGLVertexArrayObject | null; vbo: WebGLBuffer | null; count: number; farAt: number; farCount: number;
-  street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number } | null;
+  street: { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; count: number; spans:Float32Array } | null;
   dirty: boolean; slots: Set<number>; ranges: BuildingRange[]; uploaded: Map<number,NonNullable<Building['mesh']>>; propsDirty: boolean; streetDirty: boolean; received: boolean;
-  props: { model: Model; count: number; data: Float32Array; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; far?: { model: Model; vao: WebGLVertexArrayObject } }[];
+  props: { model: Model; count: number; data: Float32Array; spans:Float32Array; vbo: WebGLBuffer; vao: WebGLVertexArrayObject; at:number; far?: { model: Model; vao: WebGLVertexArrayObject; at:number } }[];
 }
 export interface Hud { fps: number; draws: number; triangles: number; scale: number }
 
@@ -98,7 +100,7 @@ export class Renderer {
   private alpha = 0;
   private clock = 0;
   private readonly programs: Record<string, Program> = {};
-  private readonly models: Record<string, Model & { data: Float32Array; vbo: WebGLBuffer; ibo?: WebGLBuffer }> = {};
+  private readonly models: Record<string, Model & { data: Float32Array; vbo: WebGLBuffer; ibo?: WebGLBuffer; radius:number }> = {};
   private chunks: Chunk[] = [];
   private per = 0;
   private cellTex!: WebGLTexture; private heightTex!: WebGLTexture; private flagTex!: WebGLTexture;
@@ -160,7 +162,7 @@ export class Renderer {
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indexed.indices, gl.STATIC_DRAW);
       }
-      this.models[name] = { vao: this.empty, count: m.count, data, vbo, ibo };
+      this.models[name] = { vao: this.empty, count: m.count, data, vbo, ibo, radius:modelRadius(data) };
     }
     this.agentVbo = gl.createBuffer()!;
     this.motionVbo=gl.createBuffer()!;
@@ -238,7 +240,7 @@ export class Renderer {
     this.waiting.clear(); this.baking.clear(); this.bakingSlots.clear();
     this.occupantGroups.clear(); this.noOccupants.clear(); this.focusSlot=-1;
     for (const r of this.rooms.values()) { gl.deleteBuffer(r.vbo); gl.deleteVertexArray(r.vao); }
-    this.rooms.clear();
+    this.rooms.clear();this.doorMesh.clear();
     this.smokers.clear();
     this.falling.length=0;
     this.territory = texture(gl, gl.R16UI, size, size, gl.NEAREST);
@@ -639,27 +641,43 @@ export class Renderer {
   readonly shut = new Set<Leaf>();
   private leafVbo: WebGLBuffer | null = null;
   private leafVao: WebGLVertexArrayObject | null = null;
+  private readonly doorMesh=new DoorMesh();
+  private taskPropVbo:WebGLBuffer|null=null;
+  private taskPropVao:WebGLVertexArrayObject|null=null;
   private drawLeaves(cam: Camera): void {
     const gl = this.gl, m = this.writer;
-    if (!this.rooms.size) return;
-    this.leafVbo ??= gl.createBuffer()!;
-    this.leafVao ??= this.buildingVao(this.leafVbo);
+    if (!this.rooms.size) {this.doorMesh.clear();return;}
+    const sources:{interior:Interior;leaves:Leaf[]}[]=[];
     m.reset();
     for (const { b, from } of this.rooms.values()) {
       const i = Interior.of(b);
       if (!i) continue;
       const leaves = i.leaves(from, from + 2);
       (this.occupantGroups.get(b.slot)??this.noOccupants).swing(leaves, this.lapse, cam.mode === 'person' ? cam.eye : null, this.shut, b.y);
-      i.writeLeaves(m, leaves);
+      sources.push({interior:i,leaves});
       this.occupantGroups.get(b.slot)?.writeTaskProps(m,from,from+2,cam.eye,this.clock);
     }
-    if (!m.count) return;
+    const picture=this.doorMesh.update(sources),count=picture.bytes.length/MeshWriter.STRIDE;
+    if(count){
+      this.leafVbo ??= gl.createBuffer()!;
+      this.leafVao ??= this.buildingVao(this.leafVbo);
+      this.programs.building.use();
+      gl.bindVertexArray(this.leafVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER,this.leafVbo);
+      if(picture.full)gl.bufferData(gl.ARRAY_BUFFER,picture.bytes,gl.DYNAMIC_DRAW);
+      else for(const range of picture.ranges)gl.bufferSubData(gl.ARRAY_BUFFER,range.at,picture.bytes,range.at,range.length);
+      gl.drawArrays(gl.TRIANGLES,0,count);
+      this.hud.draws++;this.hud.triangles+=count/3;
+    }
+    if(!m.count)return;
+    this.taskPropVbo ??= gl.createBuffer()!;
+    this.taskPropVao ??= this.buildingVao(this.taskPropVbo);
     this.programs.building.use();
-    gl.bindVertexArray(this.leafVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.leafVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, m.data(), gl.STREAM_DRAW);
-    gl.drawArrays(gl.TRIANGLES, 0, m.count);
-    this.hud.draws++; this.hud.triangles += m.count / 3;
+    gl.bindVertexArray(this.taskPropVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,this.taskPropVbo);
+    gl.bufferData(gl.ARRAY_BUFFER,m.data(),gl.STREAM_DRAW);
+    gl.drawArrays(gl.TRIANGLES,0,m.count);
+    this.hud.draws++;this.hud.triangles+=m.count/3;
   }
 
   /** People at home and crews keep their original instance data, lighting and
@@ -933,7 +951,7 @@ export class Renderer {
     c.props = [];
     for (const [name, list] of Object.entries(lists)) {
       if (!list.length) continue;
-      const model = this.models[name], old = previous.get(model);
+      const model = this.models[name], old = previous.get(model), low = this.models[`${name}Far`];
       const data = new Float32Array(list);
       if (old) {
         previous.delete(model);
@@ -942,14 +960,14 @@ export class Renderer {
           gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
           old.data = data;
           old.count = data.length / 12;
+          old.spans=propSpans(data,Math.max(model.radius,low?.radius??0));
         }
         c.props.push(old);
       } else {
         const vbo = gl.createBuffer()!;
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
         gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-        const low = this.models[`${name}Far`];
-        c.props.push({ model, data, count: data.length / 12, vbo, vao: this.propVao(model, vbo, 0), far: low && { model: low, vao: this.propVao(low, vbo, 0) } });
+        c.props.push({ model, data, count: data.length / 12,spans:propSpans(data,Math.max(model.radius,low?.radius??0)),vbo, vao: this.propVao(model, vbo, 0),at:0,far: low && { model: low, vao: this.propVao(low, vbo, 0),at:0 } });
       }
     }
     for (const p of previous.values()) { gl.deleteBuffer(p.vbo); gl.deleteVertexArray(p.vao); if (p.far) gl.deleteVertexArray(p.far.vao); }
@@ -969,11 +987,12 @@ export class Renderer {
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       for (const k of [0, 1]) { gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k, 3, gl.FLOAT, false, 24, k * 12); }
       gl.bindVertexArray(null);
-      c.street = { vao, vbo, count: 0 };
+      c.street = { vao, vbo, count: 0,spans:new Float32Array(0) };
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, c.street.vbo);
     gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
     c.street.count = mesh.length / 6;
+    c.street.spans=streetSpans(mesh);
   }
 
   private modelAttribs(vbo: WebGLBuffer): void {
@@ -1185,9 +1204,11 @@ export class Renderer {
         if(closeView){
           // Coarse chunk bounds cover hundreds of houses. Cull individual ranges and merge adjacent draw calls.
           const runs:{at:number,count:number}[]=[];
-          for(const r of c.ranges){if(!visible(vp,r.x0,r.y0,r.z0,r.x1,r.y1,r.z1))continue;
+          for(const r of c.ranges){
             const d=Math.hypot(Math.max(r.x0-cam.eye[0],0,cam.eye[0]-r.x1),Math.max(r.z0-cam.eye[2],0,cam.eye[2]-r.z1),Math.max(0,cam.eye[1]-r.y1)*0.8);
             const lod=d>(this.quality==='low'?105:this.quality==='medium'?165:profile.detail);
+            const b=lod?r.farClip:r.nearClip;
+            if(b?!visible(vp,b[0],b[1],b[2],b[3],b[4],b[5]):!visible(vp,r.x0,r.y0,r.z0,r.x1,r.y1,r.z1))continue;
             runs.push({at:lod?r.farAt:r.nearAt,count:lod?r.farCount:r.nearCount});
           }
           runs.sort((a,b)=>a.at-b.at);let at=-1,count=0;
@@ -1214,10 +1235,20 @@ export class Renderer {
         for (const q of c.props) {
           if ((q.model===this.models.lamp||q.model===this.models.signal)&&dist>260)continue;
           p.i('u_wind', q.model===this.models.lamp||q.model===this.models.signal?0:1);
-          const { model, vao } = q.far && dist >= full ? q.far : q;
+          const render=q.far && dist >= full ? q.far : q;
+          const runs=visibleProps(vp,q.spans,q.count);
+          if(!runs.length)continue;
+          const {model,vao}=render;
           gl.bindVertexArray(vao);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, q.count);
-          this.hud.draws++; this.hud.triangles += (model.count / 3) * q.count;
+          for(const run of runs){
+            if(render.at!==run.at){
+              gl.bindBuffer(gl.ARRAY_BUFFER,q.vbo);
+              for(let k=0;k<3;k++)gl.vertexAttribPointer(3+k,4,gl.FLOAT,false,48,run.at*48+k*16);
+              render.at=run.at;
+            }
+            gl.drawArraysInstanced(gl.TRIANGLES,0,model.count,run.count);
+            this.hud.draws++;this.hud.triangles+=(model.count/3)*run.count;
+          }
         }
       }
     };
@@ -1268,9 +1299,13 @@ export class Renderer {
     this.bindWorld(street); street.i('u_city', 7);
     gl.uniform3fv(street.loc('u_country'), this.countries);
     for (const { c, dist } of seen) if (c.street && dist < 300) {
+      const runs=visibleStreets(cam.vp,c.street.spans,c.street.count);
+      if(!runs.length)continue;
       gl.bindVertexArray(c.street.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, c.street.count);
-      this.hud.draws++; this.hud.triangles += c.street.count / 3;
+      for(const run of runs){
+        gl.drawArrays(gl.TRIANGLES,run.at,run.count);
+        this.hud.draws++;this.hud.triangles+=run.count/3;
+      }
     }
     const terrain = common(this.programs.terrain).m('u_vp', cam.vp).f('u_politics', this.politics);
     this.bindWorld(terrain); terrain.i('u_city', 7);

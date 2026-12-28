@@ -235,7 +235,7 @@ export class ModertonEngine {
     const r = this.renderer, shut = r.shut, slot = (h: number): number => h ? h & 0xfffff : -1;
     shut.clear();
     for (const i of near) {
-      const own = slot(this.keys.home) === i.b.slot, flats = i.flats(), mine = own && this.keys.flat && flats.length ? flats[(this.keys.flat - 1) % flats.length] : null;
+      const own = slot(this.keys.home) === i.b.slot, mine = own ? i.flatUnit(this.keys.flat) : null;
       const level = Math.round((this.body!.y - i.b.y) / 3), closed = ((r.flags[i.b.slot] ?? 0) & 8) !== 0 && slot(this.keys.job) !== i.b.slot;
       for (const l of i.leaves(level, level)) {
         const locked = l.front ? closed : l.unit > 0 && !(mine && mine[0] === l.floor && mine[1] === l.unit) && !(r.occupants.place === i.b.slot && r.occupants.answers(l));

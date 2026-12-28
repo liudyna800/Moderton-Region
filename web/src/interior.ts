@@ -1313,13 +1313,31 @@ export class Interior {
 
   private homes(): boolean { return !!(LAYOUTS[this.b.style] ?? LAYOUTS[this.b.kind])?.homes; }
   private units: [number, number][] | null = null;
-  /** Flats of the house, floor by floor; a small house is a single one. */
+  private readonly unitsByFloor: (number[] | undefined)[] = [];
+  private floorUnits(y: number): number[] {
+    if (!this.homes() || y < 0 || y >= this.b.floors || y > (this.stairs >= 0 ? this.top : 0)) return [];
+    return this.unitsByFloor[y] ??= [...new Set(this.outline(y).rooms.map(r => r.unit))].filter(u => u > 0 && u < 900);
+  }
+  /** Actual planned flats, floor by floor; a small house is a single home. */
   flats(): [number, number][] {
     if (!this.units) {
       this.units = [];
-      if (this.homes()) for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) for (const u of new Set(this.outline(y).rooms.map((r) => r.unit))) if (u > 0 && u < 900) this.units.push([y, u]);
+      if (this.homes()) for (let y = 0; y <= (this.stairs >= 0 ? this.top : 0); y++) for (const u of this.floorUnits(y)) this.units.push([y, u]);
     }
     return this.units;
+  }
+  /** Native flat IDs use a fixed w*d slots per storey, but not every
+   * procedural floor has that many apartments. Resolve the nominal slot
+   * inside its authoritative roster storey, never modulo the entire visible
+   * building (which could map an upper resident into another flat/floor). */
+  flatUnit(flat: number, floor?: number): [number, number] | null {
+    if (!Number.isInteger(flat) || flat <= 0 || !this.homes()) return null;
+    if (this.b.style === 0) return this.flats()[0] ?? null;
+    const per = Math.max(1, this.b.w * this.b.d);
+    const index = flat - 1, y = floor ?? Math.floor(index / per);
+    if (!Number.isInteger(y)) return null;
+    const units = this.floorUnits(y);
+    return units.length ? [y, units[(index % per) % units.length]] : null;
   }
   room(c: number, y: number): { id: number; kind: RoomKind; unit: number; cells: number[] } | null {
     if (c < 0 || y < 0 || y >= this.b.floors) return null;
@@ -1333,7 +1351,8 @@ export class Interior {
     const key = flat+":"+floor+":"+act;
     let candidates = this.destinations.get(key);
     if (!candidates) {
-      const flats=this.flats(), own=flat&&flats.length?flats[(flat-1)%flats.length]:null;
+      const own=this.flatUnit(flat,floor);
+      if (flat && this.b.style >= 1 && this.b.style <= 2 && !own) return null;
       const top=this.stairs>=0?this.top:0;
       const levels=own?[own[0]]:this.b.style===0&&flat?Array.from({length:top+1},(_,y)=>y):[clamp(floor,0,top)];
       const wanted:Partial<Record<number,RoomKind[]>>={

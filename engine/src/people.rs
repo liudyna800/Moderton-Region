@@ -465,7 +465,9 @@ impl World {
                 // remaining route its usual duration before door admission.
                 let duration=((self.indoor_time(h,j.floor)as f32*j.from/if j.phase==3{1.5}else{1.0}).ceil()as u32).max(4);
                 let end=self.reserve_exit(i,self.tick.saturating_add(duration));
-                j.start=self.tick;j.end=end;
+                // If a later crossing was reserved, keep waiting at the
+                // current route fraction until its real travel slot begins.
+                j.start=self.tick.max(end.saturating_sub(duration));j.end=end;
                 self.indoor_journeys.insert(id,j);
                 self.schedule(i,end);
                 return false;
@@ -716,7 +718,11 @@ impl World {
         let from=old.map_or(1.0,|j|if blocked&&matches!(j.phase,2|3){j.from.max(j.progress(self.tick))}else{j.progress(self.tick)});
         let duration=((self.indoor_time(h,floor) as f32 * from / if evac {1.5} else {1.0}).ceil() as u32).max(4);
         let end=self.reserve_exit(i,self.tick.saturating_add(if blocked{30}else{duration}).max(after));
-        self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start:if blocked{end}else{self.tick},end,from,floor});
+        // A later reservation should delay starting the descent, not
+        // stretch its nominal travel time. This preserves the original
+        // position/fraction until the slot without crowding the stairway.
+        let start=if blocked{end}else{self.tick.max(end.saturating_sub(duration))};
+        self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start,end,from,floor});
         self.people[i].goal=to; self.people[i].leg=act as u16;
         self.schedule(i,end); end
     }

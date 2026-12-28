@@ -1038,8 +1038,8 @@ impl World {
         target
     }
 
-    /// Nearby living pedestrians, including stationary conversations and
-    /// waiting citizens. Reuse the coarse map-cell index built for cars,
+    /// Nearby outdoor bodies, including stationary conversations, waiting
+    /// citizens and people who cannot walk. Reuse the coarse map-cell index built for cars,
     /// scanning only cells within a few metres; no population-wide loops
     /// in hot walking updates. Read their *current* positions because earlier
     /// citizens in the same tick may already have moved.
@@ -1049,7 +1049,7 @@ impl World {
         let mut include=|j:usize|{
             if j==i{return;}
             let Some(p)=self.people.get(j)else{return};
-            if !p.alive||p.ride!=Ride::Foot||!matches!(p.state,State::Moving|State::Possessed|State::Duty){return;}
+            if !p.alive||p.ride!=Ride::Foot||!matches!(p.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse){return;}
             if gap2(from,(p.x,p.z))<limit{near.push(LocalPerson{id:j,p:(p.x,p.z),heading:p.heading,mobile:p.state==State::Moving&&!self.talks.contains_key(&self.ph(j))});}
         };
         if self.pedestrian_obstacles.tick==Some(self.tick){
@@ -1424,7 +1424,9 @@ impl World {
         }
     }
 
-    /// Index only people actually on foot, once per simulation tick. Cars look locally rather than scanning city population.
+    /// Index outdoor foot occupants, including people lying down, once per
+    /// simulation tick. Local walkers and doorway admission use the same
+    /// authoritative positions. Vehicle tests keep their own state filters.
     pub(crate) fn index_pedestrians(&mut self) {
         self.pedestrian_cells.reset(self.map.n*self.map.n);
         self.service_cells.clear();
@@ -1440,7 +1442,7 @@ impl World {
         }
         for &i in &self.movers {
             let c = &self.people[i as usize];
-            if c.alive && c.ride == Ride::Foot && matches!(c.state, State::Moving | State::Possessed | State::Duty) {
+            if c.alive && c.ride == Ride::Foot && matches!(c.state, State::Moving | State::Possessed | State::Duty | State::Hurt | State::Corpse) {
                 if let Some(k) = self.map.at(c.x, c.z) { self.pedestrian_cells.cell_mut(k).push(i); }
             }
         }

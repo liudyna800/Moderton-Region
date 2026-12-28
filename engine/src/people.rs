@@ -267,6 +267,7 @@ impl World {
             c.state = State::Corpse;
             c.ride = Ride::Foot;
             c.wake = self.tick + 6000;
+            self.settle_prone_person(i);
         } else {
             self.bury(i);
         }
@@ -276,6 +277,17 @@ impl World {
         self.people[i].alive = false;
         self.people[i].path = vec![];
         self.free_people.push(i as u32);
+    }
+
+    /// The real body disappears only when that exact handle is collected.
+    /// The dispatch record remains until the transport reaches its destination.
+    pub(crate) fn collected_body(&mut self,h:Handle) {
+        if self.p(h).is_some_and(|c|c.state==State::Corpse) {
+            self.bury(slot(h));
+            // Collection runs after the mover update; remove the old slot
+            // before another resident can reuse it.
+            self.movers.retain(|&i|i as usize!=slot(h));
+        }
     }
 
     /// The flat index and building size determine a stable destination floor; the web plan resolves the exact room.
@@ -387,7 +399,7 @@ impl World {
             if self.pedestrian_cells.get(&k).is_some_and(|people|people.iter().any(|&j|{
                 let p=&self.people[j as usize];
                 j as usize!=i && p.alive && p.ride==Ride::Foot
-                    && matches!(p.state,State::Moving|State::Possessed|State::Duty)
+                    && matches!(p.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse)
                     && (p.x-point.0).hypot(p.z-point.1)<DOOR_BODY_GAP
             })){return true;}
         }}
@@ -395,8 +407,10 @@ impl World {
     }
     fn index_departure(&mut self,i:usize){
         let c=&self.people[i];
-        if c.alive&&c.ride==Ride::Foot&&matches!(c.state,State::Moving|State::Possessed|State::Duty){
-            if let Some(k)=self.map.at(c.x,c.z){self.pedestrian_cells.cell_mut(k).push(i as u32);}
+        if c.alive&&c.ride==Ride::Foot&&matches!(c.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse){
+            // A resident can become unable to walk as they leave. Their
+            // position is still occupied, including for later same-tick exits.
+            self.register_foot_exit(i);
         }
     }
     fn prepare_crowd(&mut self) {
@@ -617,7 +631,10 @@ impl World {
         // Before the first scheduled exit: test the actual exterior occupancy,
         // and register each new body so adjacent buildings cannot overlap it.
         self.index_pedestrians();
-        if self.tick%30==0 {self.leave_closed_venues();}
+        if self.tick%30==0 {
+            self.settle_legacy_prone_people();
+            self.leave_closed_venues();
+        }
         let mut due = std::mem::take(&mut self.wheel[self.tick as usize % WHEEL]);
         due.sort_unstable();
         due.dedup();
@@ -666,11 +683,11 @@ impl World {
                     if self.people[i].alive && self.people[i].state == State::Moving { self.advance(i); }
                     matches!(self.people[i].state, State::Moving) || self.people[i].alive && self.people[i].state != State::Inside
                 }
-                (true, State::Corpse) if self.people[i].wake <= self.tick => {
+                (true, State::Corpse) if self.people[i].wake <= self.tick && !self.has_pending_body(i) => {
                     self.bury(i);
                     false
                 }
-                (true, State::Hurt) if self.people[i].wake <= self.tick => {
+                (true, State::Hurt) if self.people[i].wake <= self.tick && self.people[i].health >= 0.55 => {
                     self.people[i].state = State::Moving;
                     true
                 }

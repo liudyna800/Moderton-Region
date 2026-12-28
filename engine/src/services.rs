@@ -803,6 +803,148 @@ impl World {
         })
     }
 
+    /// Real, stationary people need their own ground space. This small
+    /// local placement search is used only at a health-state transition
+    /// (or for an overlapping legacy save), never for normal walking.
+    fn prone_person(&self, i: usize) -> bool {
+        let c = &self.people[i];
+        c.alive && c.ride == Ride::Foot && matches!(c.state, State::Hurt | State::Corpse)
+    }
+
+    fn held_prone_person(&self, i: usize) -> bool {
+        self.services.poses.get(&(i as u32)).is_some_and(|p| p.0 == pose::CARRIED)
+            || self.services.fleet.iter().any(|t| {
+                ((matches!(t.duty, Medic | Morgue | Funeral) && t.target == self.ph(i))
+                    || (t.duty == Fire && t.load == self.ph(i)))
+                    && t.crew.iter().any(|w| w.carry == STRETCHER)
+            })
+    }
+
+    pub(crate) fn has_pending_body(&self, i: usize) -> bool {
+        self.held_prone_person(i) || self.services.bodies.get(&self.ph(i)).is_some_and(|b|
+            self.tick.saturating_sub(b.tick) < DAY*2
+            && self.served(self.people[i].city, &[FUNERAL, HOSPITAL]))
+    }
+
+    /// Entrance passage and adjacent wall need room for the entire lying
+    /// shape, not only its centre. The body rig is approximately 1.8m long.
+    fn prone_doorways(&self, at: (f32, f32)) -> Vec<(f32, f32)> {
+        let Some(cell) = self.map.at(at.0, at.1) else {return vec![];};
+        let (cx, cz) = self.map.xz(cell);
+        let mut lots = BTreeSet::new();
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(k) = self.map.idx(cx + dx, cz + dz) {
+                    let lot = self.map.building[k];
+                    if lot != 0 { lots.insert(lot as usize - 1); }
+                }
+            }
+        }
+        lots.into_iter().filter_map(|i| self.buildings.get(i))
+            .filter(|b| b.alive && b.floors > 0)
+            .map(|b| self.door_approach(b))
+            .filter(|q| (q.0 - at.0).hypot(q.1 - at.1) < 8.0)
+            .collect()
+    }
+
+    fn prone_samples(at: (f32,f32), heading: f32) -> [(f32,f32); 3] {
+        let (s,c) = heading.sin_cos();
+        [(at.0-s*0.9,at.1-c*0.9), at, (at.0+s*0.9,at.1+c*0.9)]
+    }
+
+    fn prone_blocks_door(at: (f32,f32), heading: f32, doors: &[(f32,f32)]) -> bool {
+        Self::prone_samples(at, heading).iter().any(|p|
+            doors.iter().any(|q| (p.0-q.0).hypot(p.1-q.1) < 1.1))
+    }
+
+    fn prone_overlap(a: (f32,f32), ah:f32, b:(f32,f32), bh:f32) -> bool {
+        Self::prone_samples(a,ah).iter().any(|p| Self::prone_samples(b,bh).iter()
+            .any(|q| (p.0-q.0).hypot(p.1-q.1) < 0.65))
+    }
+
+    /// Keep a casualty's physical position, body dispatch record and
+    /// render heading in agreement. Do not move somebody being carried.
+    pub(crate) fn settle_prone_person(&mut self, i: usize) {
+        if !self.prone_person(i) || self.held_prone_person(i) { return; }
+        let c = &self.people[i];
+        let at = (c.x,c.z);
+        let heading = c.heading;
+        let doors = self.prone_doorways(at);
+        // Rare transition. Cache neighbours only once; subsequent local
+        // candidates need no city-wide scan or allocation.
+        let nearby: Vec<_> = self.people.iter().enumerate().filter(|&(j,p)| {
+            j != i && p.alive && p.ride == Ride::Foot &&
+            matches!(p.state, State::Moving | State::Possessed | State::Duty | State::Hurt | State::Corpse) &&
+            (p.x-at.0).abs() < 7.0 && (p.z-at.1).abs() < 7.0
+        }).map(|(j,p)| ((p.x,p.z),p.heading,self.prone_person(j))).collect();
+        let overlap = nearby.iter().any(|&(p,h,prone)| prone && Self::prone_overlap(at,heading,p,h));
+        if !overlap && !Self::prone_blocks_door(at,heading,&doors) { return; }
+        let clear = |point:(f32,f32), angle:f32| {
+            if Self::prone_blocks_door(point,angle,&doors) { return false; }
+            let samples = Self::prone_samples(point,angle);
+            if samples.iter().any(|&p| !self.pedestrian_surface(i,p,false)
+                || !self.pedestrian_clear(p,p) || self.pedestrian_roadway(p)) { return false; }
+            // Reject candidates on the far side of a solid wall or across water.
+            let mid=((at.0+point.0)*0.5,(at.1+point.1)*0.5);
+            if !self.pedestrian_surface(i,mid,false) || !self.pedestrian_clear(mid,mid) {return false;}
+            nearby.iter().all(|&(p,h,prone)| if prone { !Self::prone_overlap(point,angle,p,h) }
+                else {samples.iter().all(|q| (p.0-q.0).hypot(p.1-q.1)>=0.65)})
+        };
+        let mut chosen = None;
+        // Small, deterministic displacements; first prefer the original
+        // direction, then a quarter turn on a narrow sidewalk.
+        'rings: for radius in [0.0,0.75,1.2,1.65,2.1,2.6,3.2,4.0] {
+            for k in 0..16 {
+                let angle = heading + k as f32 * std::f32::consts::TAU / 16.0;
+                let p=(at.0+radius*angle.sin(),at.1+radius*angle.cos());
+                for h in [heading,heading+std::f32::consts::FRAC_PI_2] {
+                    if clear(p,h) { chosen=Some((p,h)); break 'rings; }
+                }
+            }
+        }
+        if let Some((p,h))=chosen {
+            let who=self.ph(i);
+            let road=self.nearest_road(p.0,p.1).map(|r|r as u32);
+            let c=&mut self.people[i];(c.x,c.z)=p;c.heading=h;
+            if let Some(b)=self.services.bodies.get_mut(&who) {
+                b.at=p;
+                if let Some(road)=road { b.road=road; }
+            }
+            // Any next doorway user sees the adjusted position this tick.
+            let old=self.map.at(at.0,at.1); if old!=self.map.at(p.0,p.1){ if let Some(k)=old { self.pedestrian_cells.cell_mut(k).retain(|&j| j as usize!=i); } }
+            self.register_foot_exit(i);
+        }
+    }
+
+    /// Repair stationary duplicates already present in a saved city. The
+    /// candidate set is built once per 30 ticks; normal movement is untouched.
+    pub(crate) fn settle_legacy_prone_people(&mut self) {
+        let mut cells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut prone:Vec<_>=self.movers.iter().map(|&i|i as usize)
+            .filter(|&i| self.prone_person(i) && !self.held_prone_person(i)).collect();
+        prone.sort_unstable();
+        prone.dedup();
+        for i in prone {
+            let p=&self.people[i];let at=(p.x,p.z);let heading=p.heading;
+            let Some(cell)=self.map.at(at.0,at.1) else {continue;};
+            let (cx,cz)=self.map.xz(cell);
+            let mut overlap=false;
+            for dz in -1..=1 { for dx in -1..=1 {
+                if let Some(ids)=self.map.idx(cx+dx,cz+dz).and_then(|k|cells.get(&k)){
+                    overlap|=ids.iter().any(|&j| {
+                        let q=&self.people[j];
+                        Self::prone_overlap(at,heading,(q.x,q.z),q.heading)
+                    });
+                }
+            }}
+            if overlap || Self::prone_blocks_door(at,heading,&self.prone_doorways(at)) {
+                self.settle_prone_person(i);
+            }
+            let p=&self.people[i];
+            if let Some(k)=self.map.at(p.x,p.z) {cells.entry(k).or_default().push(i);}
+        }
+    }
+
     /// Too weak to walk: lies on the ground until help comes.
     pub fn collapse_person(&mut self, i: usize) {
         let c = &self.people[i];
@@ -810,6 +952,7 @@ impl World {
             return;
         }
         if !self.cancel_drive(i) { return; }
+        self.part(i);
         self.release_lane(i);
         let wake = self.tick + 4000;
         let c = &mut self.people[i];
@@ -818,6 +961,7 @@ impl World {
         c.path.clear();
         c.ride = Ride::Foot;
         c.wake = wake;
+        self.settle_prone_person(i);
     }
 
     pub fn report_death(&mut self, i: usize) {
@@ -841,6 +985,40 @@ impl World {
     }
 
     // ---- dispatch --------------------------------------------------------------------------
+
+    /// A patient can be assigned again once an empty failed trip is boarding
+    /// or driving home. An active load/scene still has exclusive ownership.
+    fn claims_patient(t:&Trip)->bool {
+        t.load>0||matches!(t.phase,Out|Work)
+    }
+
+    fn countries_of_city(&self,city:u16)->Option<u16>{
+        self.cities.get(city.wrapping_sub(1) as usize).filter(|c|c.alive).map(|c|c.country)
+    }
+
+    /// If the nearest street is a disconnected side road, choose another
+    /// connected kerb within a short pedestrian approach of the same patient.
+    /// Never dispatch along an invalid road cell or a foreign network.
+    fn medical_road(&self,city:u16,at:(f32,f32),preferred:Option<u32>,nets:&BTreeSet<(u16,u16)>)->Option<u32>{
+        let usable=|r:u32| self.roads.net.get(r as usize).is_some_and(|&n|n!=0);
+        let nearest=preferred.filter(|&r|usable(r)).or_else(||self.nearest_road(at.0,at.1).map(|r|r as u32).filter(|&r|usable(r)));
+        let Some(country)=self.countries_of_city(city)else{return nearest;};
+        if nearest.is_some_and(|r|nets.contains(&(country,self.roads.net[r as usize])))
+            || nets.range((country,0)..=(country,u16::MAX)).next().is_none() {return nearest;}
+        // Only retry nearby streets. A far away connected road is no help to
+        // a patient the crew cannot physically walk to.
+        let cell=self.map.at(at.0,at.1)?;
+        let (x,z)=self.map.xz(cell);
+        let mut best=None::<(f32,u32)>;
+        for dz in -4..=4{for dx in -4..=4{
+            let Some(r)=self.map.idx(x+dx,z+dz)else{continue;};
+            if !nets.contains(&(country,self.roads.net[r])) {continue;}
+            let q=self.map.center(r);
+            let d=(q.0-at.0).hypot(q.1-at.1);
+            if d<=48.0&&best.is_none_or(|(old,_)|d<old){best=Some((d,r as u32));}
+        }}
+        best.map(|(_,r)|r).or(nearest)
+    }
 
     fn dispatch(&mut self) {
         let day = (7.0..18.0).contains(&self.hour());
@@ -902,12 +1080,39 @@ impl World {
                 }
             }
         }
-        // One vehicle takes everybody who lies in the same place.
-        let mut places: BTreeSet<(Duty, u32)> = self.services.fleet.iter().filter(|t| matches!(t.duty, Morgue | Funeral)).map(|t| (t.duty, t.road)).collect();
+        // A road cell may serve several doors. A trip claims its own
+        // patient, not every person near that road. Empty vehicles on the
+        // way home must not keep their failed call reserved.
+        let mut body_claims: BTreeSet<Handle> = self.services.fleet.iter()
+            .filter(|t| matches!(t.duty, Morgue | Funeral) && Self::claims_patient(t))
+            .map(|t| t.target).collect();
+        // Emergency medical crews may help a neighbouring city on the same
+        // road network within the same country.
+        let mut hospitals = Vec::<(u16, Handle, u16, u16)>::new();
+        for (&(city,kind),hs) in &bases {
+            if kind!=HOSPITAL {continue;}
+            let Some(country)=self.countries_of_city(city) else{continue;};
+            for &h in hs {
+                if let Some(net)=self.roads.net.get(self.buildings[slot(h)].access as usize).copied().filter(|&n|n!=0){
+                    hospitals.push((city,h,country,net));
+                }
+            }
+        }
+        let medical_nets: BTreeSet<(u16,u16)> = hospitals.iter().map(|&(_,_,country,net)|(country,net)).collect();
         for (&h, b) in &self.services.bodies {
-            let duty = if b.violent && bases.contains_key(&(b.city, HOSPITAL)) { Morgue } else { Funeral };
-            if places.insert((duty, b.road)) {
-                calls.push((duty, b.city, h, b.road, b.at));
+            if body_claims.contains(&h) { continue; }
+            let at = self.p(h).filter(|p|p.state==State::Corpse).map_or(b.at,|p|(p.x,p.z));
+            let road = if b.violent {
+                self.medical_road(b.city,at,Some(b.road),&medical_nets)
+            }else{
+                Some(b.road).filter(|&r|self.roads.net.get(r as usize).is_some_and(|&n|n!=0))
+                    .or_else(||self.nearest_road(at.0,at.1).map(|r|r as u32))
+            };
+            let hospital = self.countries_of_city(b.city).zip(road)
+                .is_some_and(|(country,r)|medical_nets.contains(&(country,self.roads.net[r as usize])));
+            let duty = if b.violent && hospital { Morgue } else { Funeral };
+            if let Some(road)=road {
+                calls.push((duty,b.city,h,road,at));
             }
         }
         let mut staff: BTreeMap<Handle, Vec<Handle>> = BTreeMap::new();
@@ -922,28 +1127,41 @@ impl World {
                     }
                 }
             }
-            if c.state == State::Hurt {
-                if let Some(r) = self.nearest_road(c.x, c.z) {
-                    calls.push((Medic, c.city, self.ph(i), r as u32, (c.x, c.z)));
+            if c.state == State::Hurt && c.health>0.0 {
+                if let Some(r) = self.medical_road(c.city,(c.x,c.z),None,&medical_nets) {
+                    calls.push((Medic, c.city, self.ph(i), r, (c.x, c.z)));
                 }
             } else if c.state == State::Inside && c.health < 0.45 {
                 if let Some(b) = self.b(c.place).filter(|b| b.kind != HOSPITAL) {
                     // Firefighters bring people out of ruins, the ambulance waits outside.
                     let trapped = b.damage.is_some() && b.integrity() < 0.97;
                     let (duty, target) = if trapped { (Fire, c.place) } else { (Medic, self.ph(i)) };
-                    calls.push((duty, c.city, target, b.access, b.door));
+                    if trapped {
+                        calls.push((duty,c.city,target,b.access,b.door));
+                    } else if let Some(road)=self.medical_road(c.city,b.door,Some(b.access),&medical_nets) {
+                        calls.push((duty,c.city,target,road,b.door));
+                    }
                 }
             }
         }
-        // Do not alter emergency or other service ordering. Within the
-        // builders' queue, weatherproofing essential civilian buildings wins
-        // over commercial and routine renovation requests regardless of slot.
-        calls.sort_by_cached_key(|c| (c.0, if c.0 == Repair && self.repair_state(slot(c.2)) == 4
-            && self.urgent_boarding(slot(c.2)) { 0 } else { 1 }));
+        // Live patients take priority over transport of bodies. Within the
+        // medical queue select by severity, then waiting age, not person slot.
+        // Keep essential-building weatherproofing priority and other duties.
+        calls.sort_by_cached_key(|c| {
+            let (priority,age)=match c.0 {
+                Medic => self.p(c.2).map_or((100, u32::MAX),|p|((p.health.clamp(0.0,1.0)*100.0) as u32,p.wake)),
+                Morgue | Funeral => (0,self.services.bodies.get(&c.2).map_or(u32::MAX,|b|b.tick)),
+                Repair if self.repair_state(slot(c.2))==4&&self.urgent_boarding(slot(c.2)) => (0,0),
+                _ => (1,0),
+            };
+            (c.0,priority,age)
+        });
         let mut running: BTreeMap<(Duty, Handle), usize> = BTreeMap::new();
         let mut streets: BTreeMap<(Duty, u16), usize> = BTreeMap::new();
         for t in &self.services.fleet {
-            *running.entry((t.duty, t.target)).or_default() += 1;
+            if !matches!(t.duty,Medic|Morgue|Funeral)||Self::claims_patient(t){
+                *running.entry((t.duty, t.target)).or_default() += 1;
+            }
             *streets.entry((t.duty, self.b(t.base).map_or(0, |b| b.city))).or_default() += 1;
         }
         let mut sent = 0;
@@ -968,8 +1186,8 @@ impl World {
             if *now >= most {
                 continue;
             }
-            let net = self.roads.net[road as usize];
-            if net == 0 || duty == Funeral && !bases.contains_key(&(city, CEMETERY)) {
+            let Some(net) = self.roads.net.get(road as usize).copied().filter(|&n| n!=0) else{continue;};
+            if matches!(duty,Morgue|Funeral) && body_claims.contains(&target) || duty == Funeral && !bases.contains_key(&(city, CEMETERY)) {
                 continue;
             }
             let (kinds, wanted): (&[u8], usize) = match duty {
@@ -984,29 +1202,43 @@ impl World {
                 Funeral => (&[FUNERAL], 2),
             };
             let (rx, rz) = self.map.xz(road as usize);
-            let base = kinds.iter().find_map(|&kind| {
-                bases.get(&(city, kind))?.iter().copied().filter(|&h| {
-                    h != target && !gates.contains(&h) && staff.get(&h).is_some_and(|s| !s.is_empty()) && self.roads.net[self.buildings[slot(h)].access as usize] == net
-                }).min_by_key(|&h| {
-                    let (x, z) = self.map.xz(self.buildings[slot(h)].access as usize);
-                    (x - rx).abs() + (z - rz).abs()
-                })
-            });
-            let Some(base) = base else { continue };
-            // More vehicles than this only jam the streets.
-            let limit = match duty {
+            // More vehicles than this only jam the streets. Account to the
+            // city that actually sends the crew, including mutual aid.
+            let limit = |city| match duty {
                 Fire | Haul | Repair => 5,
                 Medic | Supply => 4,
                 Loader => 3,
                 Funeral => 1,
                 _ => 2,
-            } * kinds.iter().filter_map(|&k| bases.get(&(city, k))).map(Vec::len).max().unwrap_or(1);
-            let out = streets.entry((duty, city)).or_default();
-            if *out >= limit {
-                continue;
-            }
+            } * kinds.iter().filter_map(|&k| bases.get(&(city,k))).map(Vec::len).max().unwrap_or(1);
+            let available = |h:Handle| {
+                let b=&self.buildings[slot(h)];
+                // Person and building handles live in separate arenas. Their
+                // numbers can match without the patient being the hospital.
+                (matches!(duty,Medic|Morgue|Funeral)||h!=target)
+                    && !gates.contains(&h) && staff.get(&h).is_some_and(|s|!s.is_empty())
+                    && self.roads.net.get(b.access as usize)==Some(&net)
+                    && streets.get(&(duty,b.city)).copied().unwrap_or(0)<limit(b.city)
+            };
+            let distance = |h:Handle| {
+                let (x,z)=self.map.xz(self.buildings[slot(h)].access as usize);
+                (x-rx).abs()+(z-rz).abs()
+            };
+            let base = if matches!(duty,Medic|Morgue) {
+                let country=self.countries_of_city(city);
+                hospitals.iter().copied()
+                    .filter(|&(_,h,c,n)|Some(c)==country&&n==net&&available(h))
+                    .min_by_key(|&(bc,h,_,_)|(bc!=city,distance(h)))
+                    .map(|(_,h,_,_)|h)
+            }else{
+                kinds.iter().find_map(|&kind|bases.get(&(city,kind))?.iter().copied()
+                    .filter(|&h|available(h)).min_by_key(|&h|distance(h)))
+            };
+            let Some(base)=base else{continue;};
+            let out=streets.entry((duty,self.buildings[slot(base)].city)).or_default();
             *out += 1;
             *now += 1;
+            if matches!(duty,Morgue|Funeral){body_claims.insert(target);}
             gates.insert(base);
             let team = staff.get_mut(&base).expect("staffed");
             let team = team.split_off(team.len().saturating_sub(wanted));
@@ -2042,89 +2274,236 @@ impl World {
         done
     }
 
+    /// A patient who is still weak is not a cancelled call just because
+    /// they are leaving a building or have briefly stood up.
+    fn medic_needed(&self, h: Handle) -> bool {
+        self.p(h).is_some_and(|p| p.health > 0.0 && p.health < 0.55
+            && matches!(p.state, State::Hurt | State::Inside | State::Moving)
+            && !(p.state == State::Inside && self.b(p.place).is_some_and(|b| b.kind == HOSPITAL)))
+    }
+
+    /// Select two real, adjacent spaces around the casualty. Door stairs,
+    /// building walls and parked cars can obstruct one of the sides. Do
+    /// not count a distant replacement sidewalk waypoint as patient contact.
+    fn bearer_points(&self, crew: &[Hand], at: (f32, f32), yaw: f32) -> Option<Vec<(f32, f32)>> {
+        if crew.is_empty() { return None; }
+        for r in [0.78_f32, 1.02, 1.24] {
+            for k in [0.0_f32, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0] {
+                let a = yaw + k * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = a.sin_cos();
+                let positions: Vec<_> = crew.iter().enumerate().map(|(j, _)| {
+                    let sign = if j == 0 { 1.0 } else { -1.0 };
+                    (at.0 + cos * r * sign, at.1 - sin * r * sign)
+                }).collect();
+                if crew.iter().zip(&positions).all(|(w, &q)| self.people.get(slot(w.who)).is_some()
+                    && self.pedestrian_surface(slot(w.who), q, false) && self.pedestrian_clear(q, q)) {
+                    return Some(positions);
+                }
+            }
+        }
+        None
+    }
+
+    /// Exact contact is required for fetching or loading. The ordinary
+    /// worker walker can legitimately stop at a replacement waypoint.
+    fn walk_bearer(&mut self, who: Handle, to: (f32, f32)) -> bool {
+        let Some(p) = self.p(who) else { return false; };
+        let i = slot(who);
+        let from = (p.x, p.z);
+        let remaining = (to.0 - from.0).hypot(to.1 - from.1);
+        if remaining < 0.16 { return true; }
+        let aim = self.service_walk_detour(i, to, false).unwrap_or(to);
+        let (dx, dz) = (aim.0 - from.0, aim.1 - from.1);
+        let d = dx.hypot(dz);
+        if d < 0.001 { return false; }
+        let desired = (from.0 + dx / d * WALK.min(d), from.1 + dz / d * WALK.min(d));
+        if let Some(next) = self.pedestrian_step(i, desired, false).filter(|&q|q != from) {
+            let p = &mut self.people[i];
+            p.heading = (next.0 - from.0).atan2(next.1 - from.1);
+            (p.x, p.z) = next;
+        }
+        let p = &self.people[i];
+        (p.x - to.0).hypot(p.z - to.1) < 0.16
+    }
+
+    /// Two workers can avoid a stationary person on opposite sides yet
+    /// sweep the stretcher between them directly over that person. Plan
+    /// the shared midpoint around nearby prone bodies before either bearer
+    /// approaches them. Save the chosen detour in the trip's existing
+    /// way vector during Work, so neither bearer oscillates after reload.
+    fn stretcher_detour(&self, t: &Trip, crew: &[Hand], rear: (f32, f32)) -> Option<(f32, f32)> {
+        let from = self.p(t.target).map(|p| (p.x,p.z))
+            .or_else(||self.services.bodies.get(&t.target).map(|b|b.at))?;
+        let (dx,dz) = (rear.0-from.0,rear.1-from.1);
+        let length = dx.hypot(dz);
+        if length < 0.5 { return None; }
+        let dir = (dx/length,dz/length);
+        let tangent = (-dir.1,dir.0);
+        let cell = self.map.at(from.0,from.1)?;
+        let (cx,cz) = self.map.xz(cell);
+        let mut obstacles = Vec::new();
+        for z in cz-1..=cz+1 { for x in cx-1..=cx+1 {
+            if let Some(ids) = self.map.idx(x,z).and_then(|cell| self.pedestrian_cells.get(&cell)) {
+                for &i in ids {
+                    let i=i as usize;
+                    let p=&self.people[i];
+                    if self.ph(i)!=t.target && p.alive && p.ride==Ride::Foot
+                        && matches!(p.state, State::Hurt|State::Corpse)
+                        && (p.x-from.0).hypot(p.z-from.1)<5.0 {
+                        obstacles.push((p.x,p.z));
+                    }
+                }
+            }
+        }}
+        let blocked = |q:(f32,f32)| {
+            let (a,b)=(q.0-from.0,q.1-from.1);
+            let ahead=a*dir.0+b*dir.1;
+            ahead>0.1 && ahead<length && (a*tangent.0+b*tangent.1).abs()<1.05
+        };
+        let near=obstacles.iter().copied().filter(|&p|blocked(p))
+            .min_by(|a,b| (a.0-from.0).hypot(a.1-from.1).total_cmp(&(b.0-from.0).hypot(b.1-from.1)))?;
+        let dsegment=|obstacle:(f32,f32),to:(f32,f32)| {
+            let (u,v)=(to.0-from.0,to.1-from.1);
+            let along=(((obstacle.0-from.0)*u+(obstacle.1-from.1)*v)/(u*u+v*v).max(0.001)).clamp(0.0,1.0);
+            (obstacle.0-from.0-u*along).hypot(obstacle.1-from.1-v*along)
+        };
+        let mut best=None::<(f32,(f32,f32))>;
+        for along in [-0.5_f32,0.5,1.25] {
+            for width in [1.65_f32,2.1] {
+                for sign in [1.0_f32,-1.0] {
+                    let q=(near.0+dir.0*along+tangent.0*width*sign,
+                           near.1+dir.1*along+tangent.1*width*sign);
+                    if obstacles.iter().any(|&o|dsegment(o,q)<0.82_f32.min((o.0-from.0).hypot(o.1-from.1)*0.97))
+                        || self.bearer_points(crew,q,t.yaw).is_none() {continue;}
+                    let score=(q.0-from.0).hypot(q.1-from.1)+(rear.0-q.0).hypot(rear.1-q.1);
+                    if best.is_none_or(|b|score<b.0){best=Some((score,q));}
+                }
+            }
+        }
+        best.map(|(_,q)|q)
+    }
+
     /// Two people fetch a casualty or a body on a stretcher.
-    fn bearers(&mut self, t: &mut Trip, crew: &mut [Hand], s: &Site, rear: (f32, f32)) -> bool {
+    fn bearers(&mut self, t: &mut Trip, crew: &mut [Hand], _s: &Site, _rear: (f32, f32)) -> bool {
         let h = t.target;
         let medic = t.duty == Medic;
-        let state = self.p(h).map(|c| c.state);
-        if medic && !matches!(state, Some(State::Hurt | State::Inside)) && t.step != 2 {
-            return true;
-        }
-        if !medic && !self.services.bodies.contains_key(&h) {
-            return true;
-        }
-        let indoors = medic && state == Some(State::Inside);
-        let to = if indoors || medic && t.step == 0 && state != Some(State::Hurt) {
-            s.at(6.2, 0.0)
-        } else if t.step == 0 {
-            if medic { self.p(h).map_or(t.aim, |c| (c.x, c.z)) } else { t.aim }
-        } else {
-            rear
-        };
-        let ahead = (to.0 - rear.0, to.1 - rear.1);
-        let l = ahead.0.hypot(ahead.1).max(0.1);
-        let axis = (ahead.0 / l, ahead.1 / l);
-        let mut there = true;
-        for (k, w) in crew.iter_mut().enumerate() {
-            let o = if k == 0 { 0.95 } else { -0.95 };
-            let p = if t.step == 0 { (to.0 - axis.1 * o * 0.6, to.1 + axis.0 * o * 0.6) } else { (to.0 + s.d.0 * o, to.1 + s.d.1 * o) };
-            there &= self.walk(w.who, p);
-            w.t += 1;
-        }
+        if medic && t.step == 2 { return true; }
+        if medic && !self.medic_needed(h) { return true; }
+        if !medic && !self.services.bodies.contains_key(&h) { return true; }
+        // Crew clocks count scene search even when the treatment clock is
+        // reset while walking. A genuinely inaccessible pickup is retried,
+        // rather than tying up the only ambulance indefinitely.
+        for w in crew.iter_mut() { w.t = w.t.saturating_add(1); }
+        if crew.iter().all(|w| w.t > 3000) && t.step == 0 { return true; }
+
+        let (sin, cos) = t.yaw.sin_cos();
+        // Use the *actual* parked vehicle and the space behind its bumper.
+        // Former longitudinal offsets put one bearer inside the solid van.
+        let distance = Self::half(t.duty) + 1.25;
+        let rear = (t.x - sin * distance, t.z - cos * distance);
+        let indoor = medic && self.p(h).is_some_and(|c| c.state == State::Inside);
         if t.step == 0 {
-            if !there {
+            let to = if indoor {
+                let i = slot(h);
+                let Some(b) = self.b(self.people[i].place) else {return true;};
+                self.door_approach(b)
+            } else if medic {
+                let c = self.p(h).expect("eligible patient");
+                (c.x, c.z)
+            } else {
+                self.p(h).filter(|c| c.state == State::Corpse).map(|c| (c.x, c.z))
+                    .unwrap_or(self.services.bodies[&h].at)
+            };
+            let Some(points) = self.bearer_points(crew, to, t.yaw) else {
                 t.timer = 0;
                 return false;
+            };
+            let mut there = true;
+            for (w, q) in crew.iter_mut().zip(points) {
+                let arrived = self.walk_bearer(w.who, q);
+                if !arrived { w.step = 0; }
+                there &= arrived;
             }
-            for w in crew.iter_mut() {
-                self.face(w.who, to);
-                w.step = 5;
-            }
-            if t.timer < 30 {
+            if !there { t.timer = 0; return false; }
+            for w in crew.iter_mut() { self.face(w.who, to); w.step = 5; }
+            if indoor {
+                // start_exit is idempotent once this resident is exiting.
+                // Keep waiting at the real door until they are outdoors,
+                // then reacquire their actual location.
+                self.start_exit(slot(h), 0, Act::Shelter, true, 0);
+                t.timer = 0;
+                // A tall building may take a while; this is real progress.
+                for w in crew.iter_mut() { w.t = 0; }
                 return false;
             }
+            if t.timer < 30 { return false; }
             if medic {
-                let i = slot(h);
-                if indoors {
-                    self.start_exit(i,0,Act::Shelter,true,0);
-                    return false;
-                }
-                let c = &mut self.people[i];
+                let c = &mut self.people[slot(h)];
                 c.health = (c.health + 0.2).min(1.0);
                 if c.health >= 0.55 {
                     self.services.treated += 1;
                     self.set_free(h);
                     return true;
                 }
+                // A weak patient could have briefly stood when their
+                // original wake expired. Keep them still while carried.
+                c.state = State::Hurt;
+                c.ride = Ride::Foot;
+                c.wake = self.tick.saturating_add(4000);
             }
-            for w in crew.iter_mut() {
-                (w.step, w.carry) = (6, STRETCHER);
-            }
+            for w in crew.iter_mut() { (w.step, w.carry, w.t) = (6, STRETCHER, 0); }
             t.step = 1;
             return false;
         }
-        // The patient lies between the two.
+
+        // Both bearers approach the rear across the van's width, never
+        // through the solid vehicle. A clear alternate side next to the
+        // same bumper is allowed when an adjacent vehicle blocks it.
+        if t.step == 1 {
+            if let Some(via) = self.stretcher_detour(t,crew,rear) {
+                t.way = vec![via];
+                t.step = 3;
+            }
+        }
+        let centre = if t.step == 3 { t.way.first().copied().unwrap_or(rear) } else { rear };
+        let Some(points) = self.bearer_points(crew, centre, t.yaw) else {
+            if crew.iter().all(|w| w.t > 3000) {
+                for w in crew { (w.step, w.carry) = (0, 0); }
+                return true;
+            }
+            return false;
+        };
+        let mut there = true;
+        for (w, q) in crew.iter_mut().zip(points) { there &= self.walk_bearer(w.who, q); }
         let n = crew.len().max(1) as f32;
         let mid = crew.iter().filter_map(|w| self.p(w.who)).fold((0.0, 0.0), |a, c| (a.0 + c.x / n, a.1 + c.z / n));
         let now = self.tick;
         if let Some(c) = self.p_mut(h).filter(|c| matches!(c.state, State::Hurt | State::Corpse)) {
             (c.x, c.z) = mid;
-            c.wake = now + 4000;
+            c.wake = now.saturating_add(4000);
+        }
+        if !medic {
+            if let Some(b) = self.services.bodies.get_mut(&h) { b.at = mid; }
         }
         if !there {
+            if crew.iter().all(|w| w.t > 3000) {
+                for w in crew { (w.step, w.carry) = (0, 0); }
+                return true;
+            }
+            return false;
+        }
+        if t.step == 3 {
+            t.step = 1;
+            t.way.clear();
             return false;
         }
         t.load = 1;
-        for w in crew.iter_mut() {
-            (w.step, w.carry) = (0, 0);
-        }
+        for w in crew.iter_mut() { (w.step, w.carry) = (0, 0); }
         if medic {
-            if let Some(c) = self.p_mut(h) {
-                c.state = State::Transit;
-            }
+            if let Some(c) = self.p_mut(h) { c.state = State::Transit; }
             t.step = 2;
-        } else if let Some(c) = self.p_mut(h).filter(|c| c.state == State::Corpse) {
-            c.wake = now;
+        } else {
+            self.collected_body(h);
         }
         true
     }
@@ -2165,7 +2544,7 @@ impl World {
                 let gone = match t.duty {
                     Fire | Supply | Repair | Police | Demolish | Crane => self.b(t.target).is_none(),
                     Haul | Loader => self.services.waste.get(&t.target).is_none_or(|w| w.left == 0),
-                    Medic => self.p(t.target).is_none_or(|c| !matches!(c.state, State::Hurt | State::Inside)),
+                    Medic => !self.medic_needed(t.target),
                     Morgue | Funeral => !self.services.bodies.contains_key(&t.target),
                 };
                 if gone && t.next > 0 {
@@ -2275,10 +2654,10 @@ impl World {
         true
     }
 
-    /// Up to four of those who lay where the vehicle stopped.
+    /// A stretcher carries the actual target only. Other bodies on the
+    /// same road must have their own physical pickup.
     fn aboard(&self, t: &Trip) -> Vec<Handle> {
-        let rest = self.services.bodies.iter().filter(|(&h, b)| h != t.target && b.road == t.road && b.violent == (t.duty == Morgue)).map(|(&h, _)| h);
-        self.services.bodies.contains_key(&t.target).then_some(t.target).into_iter().chain(rest).take(4).collect()
+        (t.load > 0 && self.services.bodies.contains_key(&t.target)).then_some(t.target).into_iter().collect()
     }
     fn finish_trip(&mut self, t: &mut Trip) -> bool {
         let base = slot(t.base);
@@ -2434,7 +2813,9 @@ impl World {
             let held = t.crew.iter().any(|w| w.carry == STRETCHER);
             if held {
                 let who = if t.duty == Fire { t.load } else { t.target };
-                self.services.poses.insert(slot(who) as u32, (pose::CARRIED, 0));
+                if self.p(who).is_some_and(|c| matches!(c.state,State::Hurt | State::Corpse)) {
+                    self.services.poses.insert(slot(who) as u32, (pose::CARRIED, 0));
+                }
             }
         }
         self.services.fleet = fleet;
@@ -2444,7 +2825,16 @@ impl World {
         }
         if self.tick % 30 == 0 && !self.roads.dirty && !self.cities.is_empty() {
             let old = self.tick.saturating_sub(DAY);
-            self.services.bodies.retain(|_, b| b.tick >= old);
+            // Never expire a body that remains physically visible or is in
+            // the custody of a crew; otherwise the active scene can vanish
+            // before pickup completes. Stale invisible records still age out.
+            let keep: BTreeSet<Handle> = self.services.bodies.iter()
+                .filter(|(_,b)|b.tick<old)
+                .filter(|(h,_)|self.p(**h).is_some_and(|p|p.state==State::Corpse))
+                .map(|(&h,_)|h)
+                .chain(self.services.fleet.iter().filter(|t|matches!(t.duty,Morgue|Funeral)&&Self::claims_patient(t)).map(|t|t.target))
+                .collect();
+            self.services.bodies.retain(|h,b|b.tick>=old||keep.contains(h));
             self.dispatch();
         }
     }
@@ -2646,6 +3036,60 @@ mod sidewalk_tests {
         assert!((p.x-q.x).hypot(p.z-q.z)>=0.499);
         assert!((p.x-x).hypot(p.z-z)>1.65&&(q.x-x).hypot(q.z-z)>1.65);
         assert_eq!(w.population,2);
+    }
+    #[test]
+    fn medics_pick_up_weak_resident_at_door_and_load_behind_real_van(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let base=w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let home=w.place(HOUSE,30,21,1,1.).unwrap();
+        let at=w.door_approach(w.b(home).unwrap());
+        let road=w.b(home).unwrap().access;
+        let s=w.site(road,at);
+        let (x,z)=s.at(KERB,14.);
+        let mut crew=Vec::new();
+        for j in 0..2 {
+            let i=w.spawn(1,25.,true,j+1).unwrap();
+            let h=w.ph(i);
+            let q=s.at(6.5,12.+j as f32);
+            let p=&mut w.people[i];(p.x,p.z)=q;p.state=State::Duty;p.ride=Ride::Foot;
+            crew.push(Hand{who:h,..Hand::default()});
+        }
+        let patient=w.spawn(1,25.,true,7).unwrap();let target=w.ph(patient);
+        {let p=&mut w.people[patient];(p.x,p.z)=at;p.state=State::Hurt;p.health=0.2;p.ride=Ride::Foot;p.wake=w.tick+4000;}
+        w.services.fleet.push(Trip{id:99,duty:Medic,phase:Work,base,target,crew,road,aim:at,way:vec![],next:0,x,z,yaw:angle(s.d),bay:2,load:0,timer:0,step:0,rounds:0,v:0.,wait:0});
+        let mut lifted=false;
+        for _ in 0..1000 {
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            let t=w.services.fleet.iter().find(|t|t.id==99).unwrap();
+            if t.step==1&&t.phase==Work {
+                lifted=true;
+                assert!(t.crew.iter().all(|h|h.carry==STRETCHER));
+            }
+            if t.load==1 {
+                assert!(lifted);
+                assert_eq!(w.people[patient].state,State::Transit);
+                assert!(t.crew.iter().all(|h| w.p(h.who).is_some_and(|p| (p.x-x).hypot(p.z-z)>3.0)));
+                return;
+            }
+        }
+        let t=&w.services.fleet[0];
+        panic!("not picked up: step={} phase={:?} timer={} crew={:?}",t.step,t.phase,t.timer,t.crew.iter().map(|h|w.p(h.who).map(|p|(p.x,p.z,h.step,h.t))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn actual_pickup_load_does_not_claim_other_deceased_residents_on_the_same_road(){
+        let mut w=World::new(64,7);
+        for h in [1,2] {
+            w.services.bodies.insert(h,Body{city:1,at:(1.,h as f32),road:1,violent:false,tick:0});
+        }
+        let mut t=Trip{id:1,duty:Funeral,phase:Work,base:0,target:1,crew:vec![],road:1,aim:(1.,1.),way:vec![],next:0,x:0.,z:0.,yaw:0.,bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        assert!(w.aboard(&t).is_empty());
+        t.load=1;
+        assert_eq!(w.aboard(&t),vec![1]);
+        assert!(w.services.bodies.contains_key(&2));
     }
     #[test]
     fn maintenance_truck_obeys_red_then_proceeds_without_abandoning_trip(){
@@ -2911,5 +3355,211 @@ mod civilian_weatherproofing54_tests {
             assert!(restored.urgent_boarding(site));
             assert_eq!(restored.repair_state(site),4);
         }
+    }
+}
+
+#[cfg(test)]
+mod prone_placement55_tests {
+    use super::*;
+
+    fn fixture() -> (World, Handle, (f32,f32)) {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS); w.map.height.fill(4.);
+        let country=w.add_country().unwrap(); w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20); w.roads.rebuild(&w.map);
+        w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let home=w.place(HOUSE,27,21,1,1.).unwrap();
+        let door=w.door_approach(w.b(home).unwrap());
+        (w,home,door)
+    }
+
+    fn at(w:&mut World, door:(f32,f32), health:f32)->usize {
+        let i=w.spawn(1,25.,true,1).unwrap();
+        let p=&mut w.people[i];(p.x,p.z)=door;p.health=health;p.heading=0.;p.has_car=false;
+        p.ride=Ride::Foot;i
+    }
+
+    fn assert_separate(w:&World, ids:&[usize], door:(f32,f32)) {
+        for (n,&i) in ids.iter().enumerate() {
+            let a=&w.people[i];let p=(a.x,a.z);
+            assert!(!World::prone_blocks_door(p,a.heading,&[door]),"body {:?} blocks {:?}",p,door);
+            for &j in &ids[..n] {
+                let b=&w.people[j];
+                assert!(!World::prone_overlap(p,a.heading,(b.x,b.z),b.heading),
+                    "bodies {:?} and {:?} overlap",p,(b.x,b.z));
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_downing_at_door_keeps_exit_open_and_body_targets_distinct() {
+        let (mut w,_,door)=fixture();
+        let a=at(&mut w,door,0.2); let b=at(&mut w,door,0.2);
+        w.index_pedestrians();
+        w.collapse_person(a); w.collapse_person(b);
+        assert_eq!(w.people[a].state,State::Hurt);
+        assert_eq!(w.people[b].state,State::Hurt);
+        assert_separate(&w,&[a,b],door);
+        w.kill(b);
+        let body=w.services.bodies.get(&w.ph(b)).unwrap();
+        assert_eq!(body.at,(w.people[b].x,w.people[b].z));
+        assert_separate(&w,&[a,b],door);
+        assert_eq!(w.population,1);
+        w.collected_body(w.ph(b));
+        assert_eq!(w.people[a].state,State::Hurt);
+        assert!(!w.people[b].alive && !w.movers.contains(&(b as u32)));
+    }
+
+    #[test]
+    fn restores_overlapping_legacy_saved_people_without_moving_healthy_resident() {
+        let (mut w,_,door)=fixture();
+        let a=at(&mut w,door,0.2); let b=at(&mut w,door,0.2);
+        w.people[a].state=State::Hurt;w.people[b].state=State::Hurt;
+        w.people[a].wake=w.tick+4000;w.people[b].wake=w.tick+4000;
+        let c=at(&mut w,(door.0+15.,door.1),1.);
+        let before=(w.people[c].x,w.people[c].z);
+        let save=w.save();let mut w=World::load(&save).unwrap();
+        w.index_pedestrians();w.settle_legacy_prone_people();
+        assert_separate(&w,&[a,b],door);
+        assert_eq!((w.people[c].x,w.people[c].z),before);
+        let snapshot=[(w.people[a].x,w.people[a].z),(w.people[b].x,w.people[b].z)];
+        w.settle_legacy_prone_people();
+        assert_eq!(snapshot,[(w.people[a].x,w.people[a].z),(w.people[b].x,w.people[b].z)]);
+    }
+
+    #[test]
+    fn hurt_does_not_walk_away_on_timeout_and_pending_body_expires_when_unserved() {
+        let (mut w,_,door)=fixture();
+        let patient=at(&mut w,door,0.2);w.collapse_person(patient);
+        let corpse=at(&mut w,door,0.2);w.kill(corpse);
+        w.people[patient].wake=w.tick;w.people[corpse].wake=w.tick;
+        w.update_people();
+        assert_eq!(w.people[patient].state,State::Hurt);
+        assert!(w.people[corpse].alive);
+        w.tick+=DAY*2;
+        w.update_people();
+        assert!(!w.people[corpse].alive);
+    }
+}
+
+#[cfg(test)]
+mod civilian_dispatch55_tests {
+    use super::*;
+
+    fn fixture(cities:usize) -> World {
+        let mut w=World::new(256,7);
+        w.cfg.auto_growth=false;
+        // Build only a regular residential/service city fixture.
+        w.populate(1,cities as u32,620);
+        w.roads.rebuild(&w.map);
+        w.tick=9*w.hour_ticks();
+        for p in &mut w.people {
+            if p.act==Act::Work {p.act=Act::Home;}
+        }
+        w
+    }
+    fn hospital(w:&World,city:u16)->Handle{
+        w.buildings.iter().enumerate().find(|(_,b)|b.alive&&b.city==city&&b.kind==HOSPITAL).map(|(i,_)|w.bh(i)).unwrap()
+    }
+    fn staff(w:&mut World,base:Handle,count:u32){
+        let city=w.b(base).unwrap().city;
+        for k in 0..count {
+            let i=w.spawn(city,32.,true,700+k).unwrap();
+            w.people[i].job=base;
+            w.put_inside(i,base,Act::Work,3000);
+        }
+    }
+    fn patient(w:&mut World,i:usize,at:(f32,f32),health:f32)->Handle{
+        w.leave(i);
+        let c=&mut w.people[i];
+        (c.x,c.z)=at;c.state=State::Hurt;c.ride=Ride::Foot;c.health=health;c.goal=0;c.wake=w.tick+4000;c.path.clear();
+        w.ph(i)
+    }
+    fn move_from_gate(w:&mut World,trip:usize){
+        let (x,z)=w.b(w.services.fleet[trip].base).unwrap().door;
+        w.services.fleet[trip].x=x+30.;w.services.fleet[trip].z=z;
+    }
+
+    #[test]
+    fn a_person_handle_equal_to_hospital_handle_does_not_block_dispatch(){
+        let mut w=fixture(1);
+        let base=hospital(&w,1);
+        let at=w.b(base).unwrap().door;
+        staff(&mut w,base,4);
+        // The original filter compared handles belonging to separate arenas.
+        let same=slot(base);
+        assert_eq!(w.ph(same),base);
+        let other=w.spawn(1,30.,false,330).unwrap();
+        patient(&mut w,other,at,0.35);
+        let target=patient(&mut w,same,(at.0+2.,at.1),0.12);
+        w.dispatch();
+        let trip=w.services.fleet.iter().find(|t|t.duty==Medic).expect("hospital should accept this citizen");
+        assert_eq!(trip.target,target);
+        assert_eq!(trip.base,base);
+    }
+
+    #[test]
+    fn empty_returning_medic_does_not_reserve_untreated_patient(){
+        let mut w=fixture(1);
+        let base=hospital(&w,1);
+        let at=w.b(base).unwrap().door;
+        staff(&mut w,base,6);
+        let i=w.spawn(1,30.,false,444).unwrap();
+        let target=patient(&mut w,i,at,0.24);
+        w.dispatch();
+        let idx=w.services.fleet.iter().position(|t|t.duty==Medic).unwrap();
+        assert_eq!(w.services.fleet[idx].target,target);
+        move_from_gate(&mut w,idx);
+        w.services.fleet[idx].phase=Back;
+        w.services.fleet[idx].load=0;
+        w.dispatch();
+        let active:Vec<_>=w.services.fleet.iter().filter(|t|t.duty==Medic&&t.target==target&&World::claims_patient(t)).collect();
+        assert_eq!(active.len(),1,"a failed trip cannot keep the request reserved indefinitely");
+        assert_ne!(active[0].id,w.services.fleet[idx].id);
+        let second=w.services.fleet.iter().position(|t|t.duty==Medic&&World::claims_patient(t)).unwrap();
+        move_from_gate(&mut w,second);
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Medic&&t.target==target&&World::claims_patient(t)).count(),1);
+    }
+
+    #[test]
+    fn separate_body_calls_on_one_street_are_not_coalesced_or_claimed_twice(){
+        let mut w=fixture(1);
+        let base=hospital(&w,1);
+        let (at,road)={let b=w.b(base).unwrap();(b.door,b.access)};
+        staff(&mut w,base,6);
+        let mut targets=Vec::new();
+        for k in 0..2 {
+            // Generic outdoor body records, with no cause-of-death event.
+            let i=w.spawn(1,72.,true,900+k).unwrap();
+            let p=(at.0+3.*k as f32,at.1);
+            let h=patient(&mut w,i,p,0.);
+            w.people[i].state=State::Corpse;
+            w.services.bodies.insert(h,Body{city:1,at:p,road,violent:true,tick:w.tick-60*(2-k)});
+            targets.push(h);
+        }
+        w.dispatch();
+        let idx=w.services.fleet.iter().position(|t|t.duty==Morgue).unwrap();
+        assert_eq!(w.services.fleet[idx].target,targets[0]);
+        move_from_gate(&mut w,idx);
+        w.dispatch();
+        assert!(w.services.fleet.iter().any(|t|t.duty==Morgue&&t.target==targets[1]));
+        assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Morgue&&t.target==targets[0]).count(),1);
+    }
+
+    #[test]
+    fn neighbouring_hospital_can_help_citizen_with_no_staffed_local_hospital(){
+        let mut w=fixture(2);
+        let base=hospital(&w,2);
+        let at=w.b(base).unwrap().door;
+        staff(&mut w,base,2);
+        let i=w.spawn(1,32.,false,321).unwrap();
+        // A visitor from city 1 is injured on the adjacent city's street.
+        let target=patient(&mut w,i,at,0.2);
+        w.dispatch();
+        let trip=w.services.fleet.iter().find(|t|t.duty==Medic&&t.target==target).expect("neighbour's staffed hospital supplies mutual aid");
+        assert_eq!(trip.base,base);
+        assert_eq!(w.people[i].city,1);
+        assert_eq!(w.cities[0].country,w.cities[1].country);
     }
 }

@@ -7,19 +7,19 @@ const bundle=await rolldown({input:new URL('../web/src/bake.ts',import.meta.url)
 const {output}=await bundle.generate({format:'esm'});
 const {bake}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
 
-test('damaged meshes stay exact except the intentionally corrected absent classroom ceiling',()=>{
-  // Five fixtures are byte-identical to the prior baseline. The school
-  // fixture deliberately loses only the floating decorative geometry; its
-  // new signature is covered by interior-surfaces57.test.mjs.
+test('damaged meshes are deterministic after corrected local facade and loose-prop placement',()=>{
+  // 0.0.59 intentionally changes exposed-room props and distant interior
+  // backing; source-independent support and facade invariants are tested
+  // separately by the new exposed-room and facade-condition fixtures.
   const expected=[
-    {sha:'9b4cb02cee1966c4aa091d873ff39738403c19787396191a42ab9e5afa3ebb28',bytes:2851392},
-    {sha:'fb9508df76ecfd66c5a30d189c0f45af93de8bc3cd34aa18bf418e50bcaa2264',bytes:12639744},
-    {sha:'049f0a8d16e12dc29421a5517073d279645da18989ee93a1cdc7ffd3b4396155',bytes:7672320},
-    {sha:'a0431125fc086f5894c957f7224a6604b09863bb7acaac4181e8a89499d0f953',bytes:11409024},
-    {sha:'13741d0edf0863832cba8555e325619c439d5bb60ffa945b777c11402784f6ae',bytes:2781888},
-    {sha:'a99f47e37c1410f2428c6e48085f7f3e5e519139bd0bbd491f283552807c50d4',bytes:4401024},
+    {sha:'a5140b51cca8ba425ba28f6405a99530995e3fd9c6a044b0f9e081b10dee7529',bytes:2846784},
+    {sha:'39bac62c1deec2c64f93c927ece44f33ba2a3df5025adb27b38d1abf5363e07c',bytes:12633984},
+    {sha:'2623108b06d73a080a5dfeb67b836df8f57fd465e321dbfbd6901ef95246c0f8',bytes:7685568},
+    {sha:'3718e7acf6e5d63dd330a109162274ef2f6d3c9a0ab54c1418e81ce9f97eab41',bytes:11409024},
+    {sha:'bdc728579f456c3ddc47c02464fc315c2ee3c5db793333b82b3db3b9b22fab20',bytes:2761920},
+    {sha:'bd005ebb081030e2b06a3a535a4a1a6bb754f60877e1c0e640e1c2e7912e51d2',bytes:4401024},
   ];
   for(let i=0;i<fixtures.length;i++)assert.deepEqual(digest(bake,[fixtures[i]]),expected[i]);
-  const combined={sha:'35e9cd2ca62d2db551e76ab3f27e3c07993ccbd0f8e5bebbd69072e2dffbdc3c',bytes:41755392};
+  const combined={sha:'83ce372a84b8eec99edf7ebf82b7d89de0bec3d8039920b9aead148c8cce1d76',bytes:41738304};
   assert.deepEqual(digest(bake,fixtures),combined,'the caches must not change later builds');
 });

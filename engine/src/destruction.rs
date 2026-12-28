@@ -97,6 +97,7 @@ fn standing_visual_tiles(hp: &[u8], g: &Grid) -> Vec<bool> {
     let mut column = vec![true; layer];
     let mut opening = vec![OpeningDisplay::None; layer];
     let mut direct = Vec::with_capacity(layer);
+    let mut cap = vec![false; layer];
     let neighbors = |k: usize| {
         let x = k % g.nx;
         let z = k / g.nx % g.nz;
@@ -111,6 +112,7 @@ fn standing_visual_tiles(hp: &[u8], g: &Grid) -> Vec<bool> {
         let start = y * layer;
         let end = start + layer;
         direct.clear();
+        cap.fill(false);
         for k in start..end {
             let connected = &mut column[k - start];
             *connected &= hp[k] > 0;
@@ -141,11 +143,20 @@ fn standing_visual_tiles(hp: &[u8], g: &Grid) -> Vec<bool> {
                 match *status {
                     OpeningDisplay::Local => held[next] = true,
                     OpeningDisplay::CapAvailable => {
-                        held[next] = true;
+                        cap[next - start] = true;
                         *status = OpeningDisplay::CapDrawn;
                     }
                     _ => {},
                 }
+            }
+        }
+        // A single decorative cap candidate would display as an isolated
+        // full room box. Keep contiguous visual strips rather than lone
+        // decorative cubes, while leaving direct tiles and local openings
+        // above untouched. Evaluate the complete candidate set at once.
+        for j in 0..layer {
+            if cap[j] && neighbors(start + j).into_iter().flatten().any(|q| cap[q - start]) {
+                held[start + j] = true;
             }
         }
     }

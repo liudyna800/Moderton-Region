@@ -1574,7 +1574,62 @@ export class Interior {
     return { x0: x - hx, z0: z - hz, x1: x + hx, z1: z + hz };
   }
 
-  /** Where the blast left every piece of furniture and every window frame of a floor. */
+  /** Bounding box of a complete transformed prop, not of one constituent
+   * piece. Keep the same placement for every part of a chair or cabinet. */
+  private movedBox(b:Box,t:Move):Box {
+    const out={x0:Infinity,y0:Infinity,z0:Infinity,x1:-Infinity,y1:-Infinity,z1:-Infinity};
+    for(const x of [b.x0,b.x1])for(const y of [b.y0,b.y1])for(const z of [b.z0,b.z1]){
+      const a=t[0]*x+t[1]*y+t[2]*z+t[3],h=t[4]*x+t[5]*y+t[6]*z+t[7],q=t[8]*x+t[9]*y+t[10]*z+t[11];
+      out.x0=Math.min(out.x0,a);out.x1=Math.max(out.x1,a);
+      out.y0=Math.min(out.y0,h);out.y1=Math.max(out.y1,h);
+      out.z0=Math.min(out.z0,q);out.z1=Math.max(out.z1,q);
+    }
+    return out;
+  }
+
+  /** Place a loose visual prop only on a surviving room surface within its
+   * own cell, or on the ground of that lot. The transformed footprint is
+   * checked after rotation/tilt; a missing edge must not become an invisible
+   * shelf. Small offsets are deterministic and never cross into another room. */
+  private seatLoose(box:Box,c:number,y:number,move:Move|null,margin=.22):Move|null {
+    const t=move?[...move]:[1,0,0,0,0,1,0,0,0,0,1,0],o=this.movedBox(box,t),[cx,cz]=this.centre(c);
+    const room={x0:cx-this.sx/2+margin,x1:cx+this.sx/2-margin,z0:cz-this.sz/2+margin,z1:cz+this.sz/2-margin};
+    const minX=room.x0-o.x0,maxX=room.x1-o.x1,minZ=room.z0-o.z0,maxZ=room.z1-o.z1;
+    if(minX>maxX||minZ>maxZ)return null;
+    const x=clamp(0,minX,maxX),z=clamp(0,minZ,maxZ);
+    // An intact horizontal room needs only the ordinary room bounds.
+    if(y===0||this.present(c,y)&&c!==this.stairs&&!this.slab(c,y)){
+      t[3]+=x;t[11]+=z;t[7]+=this.b.y+y*FLOOR+.025-o.y0;
+      return t;
+    }
+    // Prefer the original position, then the closest alternatives inside
+    // this room. The small fixed grid bounds work even on a crowded map.
+    const xs=Array.from(new Set([x,minX,maxX,(minX+maxX)/2]));
+    const zs=Array.from(new Set([z,minZ,maxZ,(minZ+maxZ)/2]));
+    const offsets=xs.flatMap(dx=>zs.map(dz=>[dx,dz] as const)).sort((a,b)=>a[0]*a[0]+a[1]*a[1]-b[0]*b[0]-b[1]*b[1]);
+    for(let level=y;level>=0;level--){
+      if(level>0&&(!this.present(c,level)||c===this.stairs))continue;
+      for(const [dx,dz] of offsets){
+        let h=-Infinity,valid=true;
+        for(const px of [o.x0,(o.x0+o.x1)/2,o.x1])for(const pz of [o.z0,(o.z0+o.z1)/2,o.z1]){
+          const xx=px+dx,zz=pz+dz;
+          if(level>0&&!this.onFloor(c,level,xx,zz)){valid=false;break;}
+          const top=this.b.y+level*FLOOR;
+          // A lower display surface must be reachable through the same
+          // opening, not hidden under another surviving slab.
+          if(level<y&&this.land(c,y,xx,zz)>top+.03){valid=false;break;}
+          const point=this.slab(c,level)===1?top-.29*deflection(2*(xx-cx)/this.sx,2*(zz-cz)/this.sz):top;
+          h=Math.max(h,point);
+        }
+        if(!valid)continue;
+        t[3]+=dx;t[11]+=dz;t[7]+=h+.025-o.y0;
+        return t;
+      }
+    }
+    return null;
+  }
+
+  /** Where displaced pieces of furniture and window frames are shown. */
   private scatter(f: Floor, y: number): Map<number, Move> {
     const boxes = new Map<number, Box & { cell: number }>(), out = new Map<number, Move>(), floor = this.b.y + y * FLOOR + 0.03;
     const works = this.b.works, tidy = f.rooms.map(() => false), good = works ? this.furnishable(f, y) : tidy;
@@ -1609,6 +1664,27 @@ export class Interior {
       const falls = level === 3 && tall || hung && this.unheld(o, y) || Math.min(o.x1 - o.x0, o.z1 - o.z0) < 2 && (hung || (tall && r(4) < (level === 3 ? 0.8 : 0.45))), tip = falls ? (r(5) < 0.5 ? 1 : -1) * (1.35 + r(6) * 0.35) : tall ? s(6) * 0.06 : 0;
       out.set(key, toss(o, room, floor, s(1) * (level === 3 ? 3 : 1.1), tip, s(2) * reach, s(3) * reach));
     }
+    // A room can have an uneven exposed edge even when the furniture had
+    // no separate condition mark. Validate the whole loose item after
+    // scatter, including window frames, without moving intact wall decor.
+    const complete=new Map<number,Box&{cell:number}>();
+    for(const p of f.pieces){
+      const key=p.item||(p.frame?-(p.cell*8+p.frame):0);
+      if(!key||out.get(key)===GONE||!out.has(key)&&!this.wrecked(p.cell,y))continue;
+      const a=complete.get(key);
+      if(!a)complete.set(key,{...p});
+      else {a.x0=Math.min(a.x0,p.x0);a.y0=Math.min(a.y0,p.y0);a.z0=Math.min(a.z0,p.z0);a.x1=Math.max(a.x1,p.x1);a.y1=Math.max(a.y1,p.y1);a.z1=Math.max(a.z1,p.z1);}
+    }
+    for(const [key,box] of complete){
+      let t=out.get(key)??null;
+      const bottom=t?this.movedBox(box,t).y0:box.y0;
+      const detached=box.y0>floor+.4&&this.unheld(box,y);
+      if(bottom>floor+.4&&!detached)continue; // intact hanging fixture
+      if(detached&&bottom>floor+.4)t=toss(box,this.bounds(box.cell),floor,rand(hash(this.b.seed+key*71+y))*6.28,1.2,0,0);
+      if(!t&&!this.slab(box.cell,y))continue; // ordinary unchanged item
+      const placed=this.seatLoose(box,box.cell,y,t,t ? .22 : .02);
+      out.set(key,placed??GONE);
+    }
     return out;
   }
 
@@ -1632,7 +1708,9 @@ export class Interior {
       if (w * 2 < m.small) continue;
       let x = room.x0 + r(k * 9 + 1) * (room.x1 - room.x0), z = room.z0 + r(k * 9 + 2) * (room.z1 - room.z0);
       if (big) { const [dx, dz] = DIR[open[k % open.length]], near = r(k * 9 + 3) ** 2 * 1.6; if (dx) x = dx > 0 ? room.x1 - near : room.x0 + near; else z = dz > 0 ? room.z1 - near : room.z0 + near; }
-      m.move = toss({ x0: x - w, y0: 0, z0: z - w * 0.7, x1: x + w, y1: h, z1: z + w * 0.7 }, room, this.land(c, y, x, z) + 0.025, r(k * 9 + 4) * 6.28, big ? (r(k * 9 + 5) - 0.5) * 1.2 : 0, 0, 0);
+      const box={ x0:x-w,y0:0,z0:z-w*.7,x1:x+w,y1:h,z1:z+w*.7 };
+      m.move=this.seatLoose(box,c,y,toss(box,room,floor,r(k*9+4)*6.28,big?(r(k*9+5)-.5)*1.2:0,0,0));
+      if(!m.move)continue;
       m.box(x - w, 0, z - w * 0.7, x + w, big && this.glazed(y, open[k % open.length]) ? 0.015 : h, z + w * 0.7, big && this.glazed(y, open[k % open.length]) ? rgb(0xa9c4c9) : big ? (k % 3 ? C.concrete : rgb(0x9a5a44)) : k % 2 ? C.white : C.cardboard, In.Plain, true);
     }
     if (SUSPENDED.has(kind) && level > 1 && !this.slab(c,y+1) && (this.present(c,y+1)||!this.planned(c,y+1))) {
@@ -1644,7 +1722,10 @@ export class Interior {
         if (r(k) > stays) {
           if (r(k + 1) < 0.2) { const a = 0.7 + r(k + 2) * 0.6, q = Math.cos(a), s = Math.sin(a); m.move = [1, 0, 0, 0, 0, q, -s, top - top * q + z0 * s, 0, s, q, z0 - top * s - z0 * q]; }
           // Fallen tiles are swept up, but the ceiling stays open until it is repaired.
-          else if (r(k + 1) < 0.65 && r(k + 9) >= this.swept(c, y)) m.move = toss(box, room, this.land(c, y, (x0 + x1) / 2, (z0 + z1) / 2) + 0.025, r(k + 2) * 6.28, (r(k + 3) - 0.5) * 0.7, r(k + 4) - 0.5, r(k + 2) - 0.5);
+          else if (r(k + 1) < 0.65 && r(k + 9) >= this.swept(c, y)) {
+            m.move=this.seatLoose(box,c,y,toss(box,room,floor,r(k+2)*6.28,(r(k+3)-.5)*.7,r(k+4)-.5,r(k+2)-.5));
+            if(!m.move)continue;
+          }
           else continue;
         }
         m.box(x0, top, z0, x1, top + 0.03, z1, C.white, In.Plain, true);
@@ -1663,7 +1744,8 @@ export class Interior {
       const k=seed+j*7, x=room.x0+rand(k)*(room.x1-room.x0), z=room.z0+rand(k+1)*(room.z1-room.z0);
       const a=.12+rand(k+2)*.5, b=a*.62, h=.07+.15*rand(k+3);
       const box={x0:x-a,x1:x+a,y0:0,y1:h,z0:z-b,z1:z+b};
-      m.move=toss(box,room,this.land(c,y,x,z)+.02,rand(k+4)*6.28,rand(k+5)*.85,0,0);
+      m.move=this.seatLoose(box,c,y,toss(box,room,this.b.y+y*FLOOR+.025,rand(k+4)*6.28,rand(k+5)*.85,0,0));
+      if(!m.move)continue;
       m.box(x-a,0,z-b,x+a,h,z+b,j%3 ? C.concrete : color,In.Plain,true);
       if(j%3===0) m.box(x-a,h,z-.016,x+a,h+.022,z+.016,C.iron,In.Plain,true);
     }
@@ -1713,28 +1795,13 @@ export class Interior {
     for (let y = Math.max(0, from); y <= Math.min(b.floors - 1, to); y++) {
       const seen = Array.from({ length: layer }, (_, c) => !exposed || this.exposed(c, y));
       if (!seen.includes(true)) continue;
-      const f = this.floor(y), moves = this.scatter(f, y), items = new Map<number, [number, number, number, number]>(), falls = new Map<number, number>();
-      for (const p of f.pieces) if (p.item && this.slab(p.cell, y)) {
-        const q = items.get(p.item);
-        items.set(p.item, q ? [Math.min(q[0], p.x0), Math.max(q[1], p.x1), Math.min(q[2], p.z0), Math.max(q[3], p.z1)] : [p.x0, p.x1, p.z0, p.z1]);
-      }
+      const f = this.floor(y), moves = this.scatter(f, y);
       for (const p of f.pieces) {
         if (!seen[p.cell] || m.small && Math.max(p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0) < m.small) continue;
         ({ lamp: m.lamp, flags: m.flags } = this.lighting(p.cell, y));
         if (this.charred(p.cell, y)) m.flags |= p.item ? 32 : 16;
         m.move = moves.get(p.item || (p.frame ? -(p.cell * 8 + p.frame) : 0)) ?? null;
         if (m.move === GONE) continue;
-        const box = p.item ? items.get(p.item) : undefined;
-        if (box) {
-          let shift = falls.get(p.item);
-          if (shift === undefined) {
-            const x = (box[0] + box[1]) / 2, z = (box[2] + box[3]) / 2, t = m.move, low = b.y + y * FLOOR + 1;
-            shift = this.land(p.cell, y, t ? t[0] * x + t[1] * low + t[2] * z + t[3] : x, t ? t[8] * x + t[9] * low + t[10] * z + t[11] : z) - b.y - y * FLOOR;
-            falls.set(p.item, shift);
-          }
-          m.move=m.move ? [...m.move] : [1,0,0,0,0,1,0,0,0,0,1,0];
-          m.move[7]+=shift;
-        }
         if (p.mat === In.Soft && !m.small) m.soft(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, p.color, p.mat);
         else if (!p.item && !m.move && (m.flags & 8) !== 0) {
           // Hide white plaster end caps behind the torn outer skin.

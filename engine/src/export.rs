@@ -35,6 +35,70 @@ fn bits(v: f32) -> u32 {
 }
 
 impl World {
+    /// A resting environmental display prop may outlive its old visible
+    /// slab or terrain surface in a saved scene. Use only the current local
+    /// room-grid display and the prop's generous visual envelope. This is
+    /// presentation bookkeeping; the saved object and motion are untouched.
+    fn resting_prop_visible(&self, d: &Debris) -> bool {
+        if !d.rest { return true; }
+        let [x, y, z] = d.pos;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() { return false; }
+        let extent = 0.8 * d.size.iter().map(|v|v.abs()).fold(0.0_f32, f32::max) + 0.35;
+        // Be conservative with unusually large legacy display props, and
+        // never permit a malformed record to turn into an unbounded scan.
+        if !extent.is_finite() || extent > CELL { return true; }
+        if self.map.at(x,z).is_some() && y <= self.map.ground(x,z)+extent {return true;}
+        for ox in [-extent,0.0,extent] { for oz in [-extent,0.0,extent] {
+            if (ox!=0.0 || oz!=0.0) && self.map.at(x+ox,z+oz).is_some() && y <= self.map.ground(x+ox,z+oz)+extent {
+                return true;
+            }
+        }}
+        let cx0=((x-extent)/CELL).floor() as i32;
+        let cz0=((z-extent)/CELL).floor() as i32;
+        let cx1=((x+extent)/CELL).floor() as i32;
+        let cz1=((z+extent)/CELL).floor() as i32;
+        let mut seen=[0u32;9];
+        let mut count=0;
+        for cz in cz0..=cz1 { for cx in cx0..=cx1 {
+            let Some(cell)=self.map.idx(cx,cz) else {continue};
+            let lot=self.map.building[cell];
+            if lot==0 || seen[..count].contains(&lot) {continue;}
+            // Extent <= one cell, so the display envelope touches at
+            // most 3x3 cells. A building spanning cells is checked once.
+            if count>=seen.len() {return true;}
+            seen[count]=lot;count+=1;
+            let i=lot as usize-1;
+            let Some(b)=self.buildings.get(i).filter(|b|b.alive && b.floors>0 && b.w>0 && b.d>0) else {continue};
+            let g=b.grid();
+            let Some(def)=self.defs.get(b.kind as usize) else {return true};
+            let visible=(b.floors as usize).saturating_sub(self.services.cuts.get(&self.bh(i)).copied().unwrap_or(0) as usize);
+            if visible==0 {continue;}
+            let gx0=((x-extent-g.x0)/g.sx).floor() as i32;
+            let gz0=((z-extent-g.z0)/g.sz).floor() as i32;
+            let gx1=((x+extent-g.x0)/g.sx).floor() as i32;
+            let gz1=((z+extent-g.z0)/g.sz).floor() as i32;
+            let low=((y-extent-b.y)/crate::destruction::FLOOR).ceil() as i32;
+            let high=((y+extent-b.y)/crate::destruction::FLOOR).floor() as i32;
+            let present=|gx:usize, level:usize, gz:usize| {
+                level<visible && b.damage.as_ref().map_or_else(
+                    ||shape(def.style,b.seed,g.nx,g.nz,g.floors,gx,level,gz),
+                    |d|d.hp.get(g.index(gx,level,gz)).is_some_and(|&hp|hp>0),
+                )
+            };
+            for f in low.max(0)..=high.min(visible as i32) {
+                for gz in gz0.max(0)..=gz1.min(g.nz as i32-1) {
+                    for gx in gx0.max(0)..=gx1.min(g.nx as i32-1) {
+                        let (gx,f,gz)=(gx as usize,f as usize,gz as usize);
+                        // The visible slab lies at a room boundary when
+                        // there is a present module above OR below it.
+                        if present(gx,f,gz) || f>0 && present(gx,f-1,gz) { return true; }
+                    }
+                }
+            }
+        }}
+        false
+    }
+
     /// Dynamic state for the renderer. Layout is mirrored in `web/src/snapshot.ts`.
     pub fn snapshot(&mut self, v: &View, out: &mut Vec<u32>) {
         out.clear();
@@ -131,11 +195,15 @@ impl World {
             out.extend(prev.iter().chain(&p.pos).map(|&v| bits(v)));
             out.extend([p.kind as u32, p.id]);
         }
-        for d in &mut self.debris {
+        let mut visible_props=0;
+        for i in 0..self.debris.len() {
+            if !self.resting_prop_visible(&self.debris[i]) {continue;}
+            let d=&mut self.debris[i];
             let prev = if d.shown.1 + 1 == frame { d.shown.0 } else { d.pos };
             d.shown = (d.pos, frame);
             out.extend(prev.iter().chain(&d.pos).map(|&v| bits(v)));
             out.extend([bits(d.yaw), bits(d.pitch), bits(d.size[0]), bits(d.size[1]), bits(d.size[2]), d.style as u32]);
+            visible_props+=1;
         }
         for e in &self.events {
             out.extend(e.iter().map(|&v| bits(v)));
@@ -199,7 +267,7 @@ impl World {
         out[2] = bits(self.hour());
         out[3] = self.population;
         out[8] = self.projectiles.len() as u32;
-        out[9] = self.debris.len() as u32;
+        out[9] = visible_props;
         out[10] = self.events.len() as u32;
         out[11] = self.movers.len() as u32;
         out[12] = bits(self.winter());

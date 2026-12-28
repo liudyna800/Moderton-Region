@@ -153,16 +153,18 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
   const panel = (side: number, line: number, k: number, e: number, y: number, end: number, v: number): void => {
     const lo = y0 + y * FLOOR, hi = y0 + end * FLOOR, [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
     m.flags = (v & 15) | ((v >>> 20) & 112); m.info = (v >>> 8) & 65535;
-    const face = v & 64 ? Mat.Render : front && y === 0 && side === b.side && built ? Mat.Shopfront : wallMat;
+    const opening=v===OPENING;
+    const face=opening?Mat.Concrete:v&64?Mat.Render:front&&y===0&&side===b.side&&built?Mat.Shopfront:wallMat;
+    const pigment=opening?rgb(0x625d57):wall; if(opening){m.flags=0;m.info=0;}
     // The spare high bits of the material carry the corner state.
     const mat = face | (v >>> 27 & 7) << 5;
     const n: [number, number, number] = [dx, 0, dz];
     const [v0, v1] = v & 64 ? [y * FLOOR, hi - y0] : [y, end];
     const uv: [number, number, number, number] = [k, v0, e, v1];
-    if (side === 2) { const z = z0 + (line + 1) * sz; m.quad([x0 + k * sx, lo, z], [x0 + e * sx, lo, z], [x0 + e * sx, hi, z], [x0 + k * sx, hi, z], n, wall, mat, uv); }
-    if (side === 0) { const z = z0 + line * sz; m.quad([x0 + e * sx, lo, z], [x0 + k * sx, lo, z], [x0 + k * sx, hi, z], [x0 + e * sx, hi, z], n, wall, mat, [e, v0, k, v1]); }
-    if (side === 1) { const x = x0 + (line + 1) * sx; m.quad([x, lo, z0 + e * sz], [x, lo, z0 + k * sz], [x, hi, z0 + k * sz], [x, hi, z0 + e * sz], n, wall, mat, [e, v0, k, v1]); }
-    if (side === 3) { const x = x0 + line * sx; m.quad([x, lo, z0 + k * sz], [x, lo, z0 + e * sz], [x, hi, z0 + e * sz], [x, hi, z0 + k * sz], n, wall, mat, uv); }
+    if (side === 2) { const z = z0 + (line + 1) * sz; m.quad([x0 + k * sx, lo, z], [x0 + e * sx, lo, z], [x0 + e * sx, hi, z], [x0 + k * sx, hi, z], n, pigment, mat, uv); }
+    if (side === 0) { const z = z0 + line * sz; m.quad([x0 + e * sx, lo, z], [x0 + k * sx, lo, z], [x0 + k * sx, hi, z], [x0 + e * sx, hi, z], n, pigment, mat, [e, v0, k, v1]); }
+    if (side === 1) { const x = x0 + (line + 1) * sx; m.quad([x, lo, z0 + e * sz], [x, lo, z0 + k * sz], [x, hi, z0 + k * sz], [x, hi, z0 + e * sz], n, pigment, mat, [e, v0, k, v1]); }
+    if (side === 3) { const x = x0 + line * sx; m.quad([x, lo, z0 + k * sz], [x, lo, z0 + e * sz], [x, hi, z0 + e * sz], [x, hi, z0 + k * sz], n, pigment, mat, uv); }
     m.flags = 0; m.info = 0;
   };
   /** A roof, floor or ceiling over the bays `x` to `e` and the rows `z` to `end`. */
@@ -1186,7 +1188,7 @@ function parapet(m: MeshWriter, b: Building, at: At, floors: number, x0: number,
 function balconies(m: MeshWriter, has: (x: number, y: number, z: number) => boolean, b: Building, nx: number, nz: number, floors: number, x0: number, z0: number, sx: number, sz: number, y0: number): void {
   const side = b.side, color = b.style === 1 ? rgb(0x9fb0b5) : rgb(0xdadfe2);
   const alongX = side % 2 === 0;
-  const refined=(b.kind===b.style&&(b.kind===1||b.kind===2)||housingFinishFor(b)!==undefined)&&b.integrity>=.99&&b.modules.every(v=>v===1||v===0)&&b.scars.every(v=>v===0);
+  const refined=(b.kind===b.style&&(b.kind===1||b.kind===2)||housingFinishFor(b)!==undefined);
   for (let y = 1; y < floors; y++) for (let k = 0; k < (alongX ? nx : nz); k += 3) {
     const x = alongX ? k : side === 1 ? nx - 1 : 0, z = alongX ? (side === 2 ? nz - 1 : 0) : k;
     if (!has(x, y, z) || Interior.of(b)?.breached(z * nx + x, y, side) || Interior.of(b)?.blank(z * nx + x, y)) continue;

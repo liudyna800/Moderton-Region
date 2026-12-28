@@ -129,3 +129,21 @@ test('obsolete module topology cannot overwrite published shell; newest bake is 
  assert.equal(r.buildings.get(b.slot).mesh.near.length,64);assert.equal(c.dirty,true);
  assert.equal(r.waiting.size,0);assert.equal(r.bakingSlots.size,0);
 });
+
+test('a pending shell cannot overwrite later floor geometry or facade opening metadata',()=>{
+ for(const adjust of [b=>{b.scars[0]|=128;}, b=>{b.modules[0]|=15<<3;b.scars[0]|=4;}, b=>{b.modules[0]|=8;}]){
+  const {r,c}=fixture(),b=state(),orders=[];
+  r.worker={postMessage:o=>orders.push(o)};
+  r.applyBuildings(snapshot(b));r.order();
+  r.baked({id:orders[0].id,...mesh(4,4)});
+  const existing=r.buildings.get(b.slot).mesh;c.dirty=false;
+  r.clock=2;b.glass[0]=2;r.applyBuildings(snapshot(b));r.order();assert.equal(orders.length,2);
+  adjust(b);r.applyBuildings(snapshot(b));
+  r.baked({id:orders[1].id,...mesh(6,6)});
+  assert.equal(r.buildings.get(b.slot).mesh,existing,'obsolete shell must not replace the existing picture');
+  assert.equal(c.dirty,false);
+  r.order();assert.equal(orders.length,3);
+  r.baked({id:orders[2].id,...mesh(2,2)});
+  assert.equal(r.buildings.get(b.slot).mesh.near.length,64);
+ }
+});

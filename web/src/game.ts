@@ -1,6 +1,7 @@
 import { hash } from './math';
 import { intParam } from './lifecycle';
 import { store } from './world-store';
+import { exportWorld } from './world-download';
 import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK_LINE_TICKS, TALK_LINES, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
@@ -337,6 +338,12 @@ async function save(): Promise<void> {
     say('Мир сохранён');
   });
 }
+async function downloadSave(): Promise<void> {
+  await menuTask(async () => {
+    const ok = await exportWorld(engine.active, () => engine.save(), () => store('readonly', s => s.get('main')));
+    say(ok ? 'Сохранение подготовлено к скачиванию' : 'Сохранённого мира нет');
+  });
+}
 async function world(seed: number, countries: number, size?: number): Promise<void> {
   engine.onError('Создаю мир…');
   endTalk();
@@ -600,6 +607,7 @@ $('#close').onclick = () => { closeCard(); };
 $('#open').onclick = () => { stopTracking(); closeCard(); engine.controls.enabled = false; engine.controls.reset(); if (document.pointerLockElement === engine.canvas) document.exitPointerLock(); $('#knob').style.transform = ''; $('#menu').hidden = false; $('#back').hidden = !engine.active; };
 $('#back').onclick = () => { $('#menu').hidden = true; engine.controls.enabled = true; };
 $('#save').onclick = () => void save();
+$('#downloadSave').onclick = () => void downloadSave();
 $('#load').onclick = () => void open();
 let size=256;
 const seed=$<HTMLInputElement>('#seed');

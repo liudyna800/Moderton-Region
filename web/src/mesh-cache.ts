@@ -24,7 +24,11 @@ export function sameBuildingTopology(a:Building,b:Building):boolean {
   (a.progress>=1)===(b.progress>=1) &&
   Math.ceil(a.progress*a.floors)===Math.ceil(b.progress*b.floors) &&
   a.modules.length===b.modules.length &&
-  a.modules.every((v,k)=>(v&129)===(b.modules[k]&129));
+  // Opening widths and wall/partition/floor shape flags are geometry too.
+  // Wear, dirt, and ordinary glass changes may still be coalesced.
+  a.modules.every((v,k)=>(v&249)===(b.modules[k]&249)) &&
+  a.scars.length===b.scars.length &&
+  a.scars.every((v,k)=>(v&252)===(b.scars[k]&252));
 }
 
 export interface MeshRange { slot:number; nearCount:number; farCount:number; }

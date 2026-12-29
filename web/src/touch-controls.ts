@@ -2,7 +2,16 @@
 export function bindStick(pad: HTMLElement, steer: (x:number,y:number)=>void): void {
   let owner: number | null = null;
   const touch = (e: PointerEvent): void => {
-    const r = pad.getBoundingClientRect(), x = ((e.clientX-r.left)/r.width)*2-1, y = ((e.clientY-r.top)/r.height)*2-1, l = Math.max(1,Math.hypot(x,y));
+    const r = pad.getBoundingClientRect();
+    // A captured contact can outlive its visible HUD, for example while
+    // switching cameras or opening a menu. Cancel it before dividing by 0.
+    if (!(r.width > 0 && r.height > 0)) {
+      owner = null;
+      steer(0,0);
+      if (pad.hasPointerCapture(e.pointerId)) pad.releasePointerCapture(e.pointerId);
+      return;
+    }
+    const x = ((e.clientX-r.left)/r.width)*2-1, y = ((e.clientY-r.top)/r.height)*2-1, l = Math.max(1,Math.hypot(x,y));
     steer(x/l,y/l);
   };
   pad.onpointerdown = e => {

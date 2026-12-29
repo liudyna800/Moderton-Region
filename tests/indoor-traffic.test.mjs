@@ -79,6 +79,13 @@ test('indoor chat timing is simulation-clock based, ordered and alternates speak
  assert.equal(roles().get(100),64);assert.equal(roles().get(101),128);
  assert.equal(g.talkTick,found);
  g.update(.1,found+36);assert.equal(g.talkTick,found+36);assert.equal(roles().get(100),128);assert.equal(roles().get(101),64);
+ // A resident whose reserved room is stale must not talk through a floor.
+ const p=g.people.get(101);
+ assert.ok(i.present(i.cellAt(p.x,p.z),1));
+ p.y+=3;
+ assert.equal(g.chats(0).length,0,'actual upper-floor resident cannot speak to lower-floor neighbor');
+ p.y-=3;g.talkTurn=-1;
+ assert.deepEqual(g.chats(0),[[100,101,found]],'same-room chat remains possible after valid placement');
  g.update(.1,found+288);assert.equal(g.chats(0).length,0);assert.equal(roles().get(100),0);
 });
 

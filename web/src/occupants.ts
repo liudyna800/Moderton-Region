@@ -59,7 +59,11 @@ export class Occupants {
   private eligible(p:Person):boolean{
     const i=this.inside;
     if(!i||p.routeBlocked||p.unplaced||p.journey.phase||p.local||p.path.length||[Act.Sleep,Act.Leave,Act.Shelter,Act.Heal,Act.Wash,Act.Bathe,Act.Clean,Act.Cook,Act.Dishes,Act.Laundry,Act.Phone,Act.Work,Act.Study].includes(p.act))return false;
-    const c=i.cellAt(p.x,p.z);if(c<0||c===i.stairs||c===i.landing||i.requiresFit(p.act)&&!i.fit(c,p.spot.floor))return false;
+    const c=i.cellAt(p.x,p.z),floor=Math.round((p.y-i.b.y)/FLOOR);
+    if(c<0||floor!==p.spot.floor||c===i.stairs||c===i.landing||i.requiresFit(p.act)&&!i.fit(c,floor))return false;
+    // A reservation may lag the actual body. Only use its room for chat
+    // grouping when the person really occupies that room on that floor.
+    const room=i.room(c,floor);if(!room||room.id!==i.room(p.spot.cell,floor)?.id)return false;
     // Circulation space around a real door is reserved for people walking.
     return !this.doors.some(l=>l.floor===p.spot.floor&&(l.x-p.x)**2+(l.z-p.z)**2<1.15**2);
   }

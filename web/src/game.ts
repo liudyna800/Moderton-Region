@@ -166,17 +166,17 @@ function card(title: string, rows: Row[], actions: Action[] = [], conversation =
   box.replaceChildren(...actions.map((a) => { const b = document.createElement('button'); b.textContent = a.label; b.onclick = () => void a.run(); return b; }));
   $('#card').hidden = false;
 }
-let tracking = 0;
+let tracking = 0, trackingEpoch = 0;
 const trips = () => listTrips(engine.renderer.fleet.data);
-function stopTracking(): void { tracking = 0; $('#tracking').hidden = true; }
+function stopTracking(): void { tracking = 0; trackingEpoch++; $('#tracking').hidden = true; }
 /** Keeps the camera over one vehicle until its trip is over. */
 function followTrip(id: number): void {
   if (!trips().some((v) => v.id === id)) return say('Этот рейс уже закончился');
   group(''); closeCard(); $('#note').hidden = true;
   engine.setMode('iso'); mark(); engine.camera.zoom = 49; engine.camera.pitch = 1.04;
-  tracking = id; $('#tracking').hidden = false;
+  tracking = id; const epoch = ++trackingEpoch; $('#tracking').hidden = false;
   const frame = (): void => {
-    if (tracking !== id) return;
+    if (tracking !== id || epoch !== trackingEpoch) return;
     const t = trips().find((v) => v.id === id);
     if (!t) { stopTracking(); say('Рейс закончился'); return; }
     engine.camera.x += (t.x - engine.camera.x) * 0.2; engine.camera.z += (t.z - engine.camera.z) * 0.2;

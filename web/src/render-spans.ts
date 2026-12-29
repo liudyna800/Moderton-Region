@@ -1,4 +1,4 @@
-import { visible, type Mat4 } from './math';
+import { visible, boxVisibility, type BoxVisibility, type Mat4 } from './math';
 
 /** Contiguous groups of 256 triangles, in original draw order. Each entry
  * has minXYZ,maxXYZ. No geometry changes; bounds cover the actual packed
@@ -94,7 +94,36 @@ export function meshBounds(bytes: Uint8Array): Float32Array | undefined {
 export interface StaticRange { nearAt:number; nearCount:number; farAt:number; farCount:number; nearClip?:Float32Array; farClip?:Float32Array }
 /** Mid/distant and shadow chunks used to submit all buildings even along
  * the edge of the frustum. Preserve exactly the chosen LOD and draw order. */
-export function visibleStatic(vp:Mat4, ranges:readonly StaticRange[], far:boolean, at:number, count:number):DrawRange[]{
+export function visibleStatic(vp:Mat4, ranges:readonly StaticRange[], far:boolean, at:number, count:number, testBox?:BoxVisibility):DrawRange[]{
+  if(ranges.length<=24)return visibleStaticSmall(vp,ranges,far,at,count);
+  return visibleStaticLarge(vp,ranges,far,at,count,testBox??boxVisibility(vp));
+}
+
+function visibleStaticLarge(vp:Mat4,ranges:readonly StaticRange[],far:boolean,at:number,count:number,testBox:BoxVisibility):DrawRange[]{
+  if(!ranges.length)return [{at,count}];
+  const runs:DrawRange[]=[];
+  let last:DrawRange|undefined, submitted=0;
+  for(const r of ranges){
+    const n=far?r.farCount:r.nearCount;if(!n)continue;
+    const b=far?r.farClip:r.nearClip;
+    if(b&&!testBox(b[0],b[1],b[2],b[3],b[4],b[5]))continue;
+    const pos=far?r.farAt:r.nearAt;
+    submitted+=n;
+    if(last&&last.at+last.count===pos)last.count+=n;
+    else {
+      runs.push(last={at:pos,count:n});
+      // The run count can never decrease in this ordered scan. Once the
+      // draw-call limit is exceeded, the previous result is the full batch
+      // regardless of all remaining bounds.
+      if(runs.length>12)return [{at,count}];
+    }
+  }
+  return runs.length>1&&submitted>count*.8 ? [{at,count}] : runs;
+}
+
+// For small batches the early-exit test seldom saves substantial work.
+// Keep the original tight loop for these common small batches.
+function visibleStaticSmall(vp:Mat4, ranges:readonly StaticRange[], far:boolean, at:number, count:number):DrawRange[]{
   if(!ranges.length)return [{at,count}];
   const runs:DrawRange[]=[];
   let last:DrawRange|undefined, submitted=0;

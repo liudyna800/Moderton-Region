@@ -1195,6 +1195,7 @@ export class Renderer {
       return { c, x0, z0, s, dist: Math.hypot(dx, dz, Math.max(0, cam.eye[1] - c.hi) * 0.8) };
     });
     const build = (list: typeof near, p: Program, vp: Mat4): void => {
+      const inView=boxVisibility(vp);
       p.use().m('u_vp', vp).i('u_flags', 3);
       for (const { c, dist } of list) {
         if (!c.vao || !c.count) continue;
@@ -1209,12 +1210,12 @@ export class Renderer {
             const d=Math.hypot(Math.max(r.x0-cam.eye[0],0,cam.eye[0]-r.x1),Math.max(r.z0-cam.eye[2],0,cam.eye[2]-r.z1),Math.max(0,cam.eye[1]-r.y1)*0.8);
             const lod=d>(this.quality==='low'?105:this.quality==='medium'?165:profile.detail);
             const b=lod?r.farClip:r.nearClip;
-            if(b?!visible(vp,b[0],b[1],b[2],b[3],b[4],b[5]):!visible(vp,r.x0,r.y0,r.z0,r.x1,r.y1,r.z1))continue;
+            if(b?!inView(b[0],b[1],b[2],b[3],b[4],b[5]):!inView(r.x0,r.y0,r.z0,r.x1,r.y1,r.z1))continue;
             runs.push({at:lod?r.farAt:r.nearAt,count:lod?r.farCount:r.nearCount});
           }
           runs.sort((a,b)=>a.at-b.at);let at=-1,count=0;
           for(const r of runs){if(at+count===r.at){count+=r.count;}else{draw(at,count);at=r.at;count=r.count;}}draw(at,count);
-        }else for(const r of visibleStatic(vp,c.ranges,far,far?c.farAt:0,far?c.farCount:c.count))draw(r.at,r.count);
+        }else for(const r of visibleStatic(vp,c.ranges,far,far?c.farAt:0,far?c.farCount:c.count,inView))draw(r.at,r.count);
         if (far || p === this.programs.buildingShadow) continue;
         for (const slot of c.slots) {
           const b=this.buildings.get(slot),w=b?.wreck;

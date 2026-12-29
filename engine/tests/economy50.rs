@@ -179,3 +179,36 @@ fn full_company_registry_does_not_withdraw_unallocated_startup_capital() {
     assert!(issued>0.);
     assert!((w.total_money()-money-issued).abs()<1e-7);
 }
+
+#[test]
+fn civilian_producers_pay_for_available_electricity_only() {
+    let (mut w,_,_,farm,p)=city();
+    let factory=w.place(kind::FACTORY,40,21,1,1.).unwrap();
+    let office=w.place(kind::OFFICE,48,21,1,1.).unwrap();
+    for place in [farm,factory,office] {
+        w.found_company(moderton_engine::types::slot(place),w.ph(p));
+        let firm=w.b(place).unwrap().company as usize-1;
+        w.companies[firm].cash=500.;
+        let fee=w.def(w.b(place).unwrap()).demand as f64*0.1;
+        assert!(fee>0.);
+        w.b_mut(place).unwrap().powered=false;
+        let money=w.total_money();
+        let city_cash=w.cities[0].cash;
+        w=World::load(&w.save()).unwrap();
+        w.company_day(firm);
+        assert_eq!(w.companies[firm].cash,500.,"disconnected producer must not pay for absent power");
+        assert_eq!(w.cities[0].cash,city_cash);
+        assert_eq!(w.companies[firm].losses,0);
+        assert!((w.total_money()-money).abs()<1e-7);
+        w.b_mut(place).unwrap().powered=true;
+        w.company_day(firm);
+        assert!((w.companies[firm].cash-(500.-fee)).abs()<1e-7);
+        assert!((w.cities[0].cash-city_cash-fee).abs()<1e-7);
+        assert_eq!(w.companies[firm].losses,1);
+        w.b_mut(place).unwrap().progress=0.5;
+        w.company_day(firm);
+        assert!((w.companies[firm].cash-(500.-fee)).abs()<1e-7);
+        assert_eq!(w.companies[firm].losses,0);
+        assert!((w.total_money()-money).abs()<1e-7);
+    }
+}

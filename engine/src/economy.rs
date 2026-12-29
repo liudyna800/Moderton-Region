@@ -280,9 +280,14 @@ impl World {
         let rate = self.tax(city);
         let energy: f64 = self.companies[id].buildings.iter().filter_map(|&h| self.b(h)).map(|b| {
             let def = self.def(b);
-            // Retail and cafes use the current grid-service snapshot for
-            // their existing daily power fee. No service means no charge.
-            if matches!(def.role, Role::Shop | Role::Meal) && (!b.powered || b.progress < 1.0) {
+            // Retail, cafes and ordinary civilian producers use the current
+            // grid-service snapshot for their existing daily power fee.
+            // No electric service means no charge, even if manual work continues.
+            let civilian = matches!(def.role, Role::Shop | Role::Meal)
+                || (def.role == Role::Producer
+                    && matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
+                    && matches!(def.output as usize, FOOD | GOODS | SERVICE));
+            if civilian && (!b.powered || b.progress < 1.0) {
                 0.0
             } else {
                 def.demand as f64 * 0.1

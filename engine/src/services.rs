@@ -1263,7 +1263,10 @@ impl World {
                 // Person and building handles live in separate arenas. Their
                 // numbers can match without the patient being the hospital.
                 (matches!(duty,Medic|Morgue|Funeral)||h!=target)
-                    && !gates.contains(&h) && staff.get(&h).is_some_and(|s|!s.is_empty())
+                    && !gates.contains(&h) && staff.get(&h).is_some_and(|s| {
+                        let minimum = if matches!(duty,Medic|Morgue|Funeral) { 2 } else { 1 };
+                        s.len() >= minimum
+                    })
                     && self.roads.net.get(b.access as usize)==Some(&net)
                     && streets.get(&(duty,b.city)).copied().unwrap_or(0)<limit(b.city)
             };
@@ -2400,7 +2403,7 @@ impl World {
     /// not count a distant replacement sidewalk waypoint as patient contact.
     fn bearer_points(&self, crew: &[Hand], at: (f32, f32), yaw: f32) -> Option<Vec<(f32, f32)>> {
         if crew.is_empty() { return None; }
-        for r in [0.78_f32, 1.02, 1.24] {
+        for r in [0.78_f32, 1.02, 1.24, 1.50, 1.60] {
             for k in [0.0_f32, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0] {
                 let a = yaw + k * std::f32::consts::FRAC_PI_4;
                 let (sin, cos) = a.sin_cos();
@@ -2409,7 +2412,11 @@ impl World {
                     (at.0 + cos * r * sign, at.1 - sin * r * sign)
                 }).collect();
                 if crew.iter().zip(&positions).all(|(w, &q)| self.people.get(slot(w.who)).is_some()
-                    && self.pedestrian_surface(slot(w.who), q, false) && self.pedestrian_clear(q, q)) {
+                    && self.pedestrian_surface(slot(w.who), q, false)
+                    // A clear pavement point can still be occupied by a
+                    // civilian waiting at the entrance. Pick another real
+                    // treatment position so the crew can reach contact.
+                    && self.foot_exit_clear(slot(w.who), q)) {
                     return Some(positions);
                 }
             }
@@ -2501,6 +2508,15 @@ impl World {
         let h = t.target;
         let medic = t.duty == Medic;
         if medic && t.step == 2 { return true; }
+        // A stretcher needs two distinct bearers. Old saves or a crew
+        // member leaving duty may contain a single bearer already at the
+        // patient midpoint. Do not continue that self-blocking carry:
+        // let the remaining worker board normally and release the call
+        // without moving the patient or inventing a replacement worker.
+        if crew.len() < 2 {
+            for w in crew { (w.step,w.carry)=(0,0); }
+            return true;
+        }
         if medic && !self.medic_needed(h) { return true; }
         if !medic && !self.services.bodies.contains_key(&h) { return true; }
         // Crew clocks count scene search even when the treatment clock is
@@ -2660,7 +2676,13 @@ impl World {
                     Medic => !self.medic_needed(t.target),
                     Morgue | Funeral => !self.services.bodies.contains_key(&t.target),
                 };
-                if gone && t.next > 0 {
+                // A legacy one-person stretcher trip already on ordinary
+                // road can be cancelled like any other unavailable call.
+                // Do not interrupt a parking manoeuvre or turn in a junction.
+                let solo_out = matches!(t.duty, Medic|Morgue|Funeral) && t.crew.len()<2
+                    && t.step==0 && self.map.at(t.x,t.z).is_some_and(|k|self.map.road[k]
+                        && !crate::signals::signalized(&self.map,k));
+                if (gone || solo_out) && t.next > 0 {
                     // Called off on the way.
                     if let Some(r) = self.nearest_road(t.x, t.z) {
                         t.road = r as u32;
@@ -3193,6 +3215,59 @@ mod sidewalk_tests {
     }
 
     #[test]
+    fn medical_bearers_choose_free_contact_when_a_pedestrian_blocks_the_door(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let base=w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let home=w.place(HOUSE,30,21,1,1.).unwrap();
+        let at=w.door_approach(w.b(home).unwrap());
+        let road=w.b(home).unwrap().access;
+        let s=w.site(road,at);
+        let (x,z)=s.at(KERB,14.);
+        let mut crew=Vec::new();
+        for j in 0..2 {
+            let i=w.spawn(1,25.,true,j+1).unwrap();
+            let h=w.ph(i);
+            let q=s.at(6.5,12.+j as f32);
+            let p=&mut w.people[i];(p.x,p.z)=q;p.state=State::Duty;p.ride=Ride::Foot;
+            crew.push(Hand{who:h,..Hand::default()});
+        }
+        let patient=w.spawn(1,25.,true,7).unwrap();let target=w.ph(patient);
+        {let p=&mut w.people[patient];(p.x,p.z)=at;p.state=State::Hurt;p.health=0.2;p.ride=Ride::Foot;p.wake=w.tick+4000;}
+        // A stationary civilian occupies the usual first contact position.
+        // The medics must select a different valid pair rather than keep
+        // trying to stand on top of that person.
+        let initial=w.bearer_points(&crew,at,angle(s.d)).unwrap();
+        let block=initial[0];
+        let bystander=w.spawn(1,25.,true,9).unwrap();
+        {let p=&mut w.people[bystander];(p.x,p.z)=block;p.state=State::Possessed;p.ride=Ride::Foot;}
+        w.index_pedestrians();
+        let alternatives=w.bearer_points(&crew,at,angle(s.d)).unwrap();
+        assert!(alternatives.iter().all(|q| (q.0-block.0).hypot(q.1-block.1)>=0.499),
+            "medical contact target is occupied by a civilian");
+        w.services.fleet.push(Trip{id:99,duty:Medic,phase:Work,base,target,crew,road,aim:at,way:vec![],next:0,x,z,yaw:angle(s.d),bay:2,load:0,timer:0,step:0,rounds:0,v:0.,wait:0});
+        let mut lifted=false;
+        for _ in 0..1000 {
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            let t=w.services.fleet.iter().find(|t|t.id==99).unwrap();
+            if t.step==1&&t.phase==Work {
+                lifted=true;
+                assert!(t.crew.iter().all(|h|h.carry==STRETCHER));
+            }
+            if t.load==1 {
+                assert!(lifted);
+                assert_eq!(w.people[patient].state,State::Transit);
+                assert!(t.crew.iter().all(|h| w.p(h.who).is_some_and(|p| (p.x-x).hypot(p.z-z)>3.0)));
+                return;
+            }
+        }
+        let t=&w.services.fleet[0];
+        panic!("not picked up: step={} phase={:?} timer={} crew={:?}",t.step,t.phase,t.timer,t.crew.iter().map(|h|w.p(h.who).map(|p|(p.x,p.z,h.step,h.t))).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn actual_pickup_load_does_not_claim_other_deceased_residents_on_the_same_road(){
         let mut w=World::new(64,7);
         for h in [1,2] {
@@ -3658,6 +3733,90 @@ mod civilian_dispatch55_tests {
     fn move_from_gate(w:&mut World,trip:usize){
         let (x,z)=w.b(w.services.fleet[trip].base).unwrap().door;
         w.services.fleet[trip].x=x+30.;w.services.fleet[trip].z=z;
+    }
+
+    #[test]
+    fn ambulance_requires_two_available_bearers_before_dispatch() {
+        let mut w=fixture(1);
+        let base=hospital(&w,1);
+        let at=w.b(base).unwrap().door;
+        staff(&mut w,base,1);
+        let i=w.spawn(1,30.,false,444).unwrap();
+        let target=patient(&mut w,i,at,0.24);
+        w.dispatch();
+        assert!(!w.services.fleet.iter().any(|t|t.duty==Medic&&t.target==target),
+            "one bearer cannot carry a stretcher");
+        staff(&mut w,base,1);
+        w.dispatch();
+        let trip=w.services.fleet.iter().find(|t|t.duty==Medic&&t.target==target).expect("available pair");
+        assert_eq!(trip.crew.len(),2);
+    }
+
+    #[test]
+    fn old_single_bearer_trip_releases_untreated_patient_immediately() {
+        for step in [1,3] {
+            let mut w=fixture(1);
+            let base=hospital(&w,1);
+            let door=w.b(base).unwrap().door;
+            let home=w.buildings.iter().find(|b|b.alive && w.def(b).role==Role::Home
+                && (b.door.0-door.0).hypot(b.door.1-door.1)>40.).unwrap();
+            let road=home.access;
+            let at=w.door_approach(home);
+            let i=w.spawn(1,30.,false,444).unwrap();
+            let target=patient(&mut w,i,at,0.24);
+            let j=w.spawn(1,32.,true,555).unwrap();
+            let who=w.ph(j);
+            {let p=&mut w.people[j];(p.x,p.z)=at;p.state=State::Duty;p.ride=Ride::Foot;}
+            w.movers.extend([i as u32,j as u32]);
+            let s=w.site(road,at);let (x,z)=s.at(KERB,14.);
+            w.services.fleet.push(Trip{id:99,duty:Medic,phase:Work,base,target,
+                crew:vec![Hand{who,step:6,carry:STRETCHER,t:500,..Default::default()}],
+                road,aim:at,way:vec![s.at(7.,10.)],next:0,x,z,yaw:angle(s.d),
+                bay:2,load:0,timer:530,step,rounds:0,v:0.,wait:0});
+            let mut w=World::load(&w.save()).unwrap();
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            let t=w.services.fleet.iter().find(|t|t.id==99).unwrap();
+            assert_eq!(t.phase,Board,"stuck solo stretcher crew must release call");
+            assert!(!World::claims_patient(t));
+            assert_eq!((t.load,t.crew[0].carry,t.crew[0].step),(0,0,0));
+            let p=w.p(target).unwrap();
+            assert_eq!(p.state,State::Hurt);
+            assert_eq!((p.x,p.z),at);
+            assert_eq!(p.health,0.24);
+            staff(&mut w,base,2);
+            w.dispatch();
+            let replacement=w.services.fleet.iter().find(|t|t.id!=99&&t.duty==Medic&&t.target==target)
+                .expect("available pair must immediately accept the released call");
+            assert_eq!(replacement.crew.len(),2);
+        }
+    }
+
+    #[test]
+    fn old_single_bearer_already_on_road_releases_outbound_call() {
+        let mut w=fixture(1);
+        let base=hospital(&w,1);
+        let door=w.b(base).unwrap().door;
+        let home=w.buildings.iter().find(|b|b.alive && w.def(b).role==Role::Home
+            && (b.door.0-door.0).hypot(b.door.1-door.1)>40.).unwrap();
+        let road=home.access;let at=w.door_approach(home);
+        let i=w.spawn(1,30.,false,444).unwrap();let target=patient(&mut w,i,at,0.24);
+        let j=w.spawn(1,32.,true,555).unwrap();let who=w.ph(j);
+        let s=w.site(road,at);let (x,z)=s.at(LANE,0.);
+        {let p=&mut w.people[j];(p.x,p.z)=(x,z);p.state=State::Transit;}
+        w.services.fleet.push(Trip{id:99,duty:Medic,phase:Out,base,target,
+            crew:vec![Hand{who,..Default::default()}],road,aim:at,
+            way:vec![(x,z),s.at(LANE,12.)],next:1,x,z,yaw:angle(s.d),
+            bay:2,load:0,timer:530,step:0,rounds:0,v:0.,wait:0});
+        let mut w=World::load(&w.save()).unwrap();
+        w.tick+=1;w.index_pedestrians();w.update_services();
+        let t=w.services.fleet.iter().find(|t|t.id==99).unwrap();
+        assert_eq!(t.phase,Back);
+        assert_eq!((t.x,t.z),(x,z));
+        assert!(!World::claims_patient(t));
+        let p=w.p(target).unwrap();assert_eq!((p.x,p.z),at);
+        assert_eq!(p.state,State::Hurt);
+        staff(&mut w,base,2);w.dispatch();
+        assert!(w.services.fleet.iter().any(|t|t.id!=99&&t.duty==Medic&&t.target==target&&t.crew.len()==2));
     }
 
     #[test]

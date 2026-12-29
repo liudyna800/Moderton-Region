@@ -216,3 +216,23 @@ test('consecutive resident records reuse group eligibility, but interleaved slot
  assert.deepEqual(after,new RoomLights().update(roster,world,flags));
  flags[2]=1;assert.deepEqual(a.update(roster,world,flags),new RoomLights().update(roster,world,flags));
 });
+
+test('long paused light packets compare every word including the unrolled tail',()=>{
+ const world=new Map([[1,make(1,1,4,2,2)],[2,make(2,1,4,2,2)]]),flags=new Uint8Array([0,1,1]);
+ for(const count of [41,42,43,44,45,46,47,48,49]){
+  const roster=Uint32Array.from(Array.from({length:count},(_,j)=>packet(1,j+1,1,0,12)).flat());
+  const atlas=new RoomLights(),original=atlas.update.bind(atlas);let updates=0;
+  atlas.update=(...args)=>{updates++;return original(...args);};
+  atlas.updatePaused(roster,world,flags);
+  for(let k=0;k<roster.length;k++){
+   const copy=roster.slice();
+   if(k%3===0)copy[k]=2;
+   else if(k%3===1)copy[k]+=10000;
+   else copy[k]=(copy[k]&~(63<<20))|(1<<20);
+   const before=updates;
+   atlas.updatePaused(copy,world,flags);assert.equal(updates,before+1,'changed word '+k+' of '+roster.length);
+   assert.equal(atlas.updatePaused(copy,world,flags),null);assert.equal(updates,before+1);
+   atlas.updatePaused(roster,world,flags);
+  }
+ }
+});

@@ -10,7 +10,7 @@ const { ModertonEngine } = await import('data:text/javascript;base64,' + Buffer.
 
 function engine() {
   return Object.assign(Object.create(ModertonEngine.prototype), {
-    running: true, worker: {}, cameraRequest: 0, followId: 0, lastView: 0,
+    running: true, worker: {}, cameraRequest: 0, controlRequest: 0, followId: 0, lastView: 0,
     camera: {
       mode: 'iso', x: 34, z: 50, eye: [34, 5, 50], dir: [0, 0, 1], lookYaw: 0,
       switchTo(mode) { this.mode = mode; }
@@ -71,4 +71,37 @@ test('paused first person requests frames but does not publish body movement', a
   e.speedValue = 1;
   e.view(200);
   assert.deepEqual(sent[2].args, [14, 8, 35, 49, 0, 0]);
+});
+
+test('a pending possession cannot take over when the same resident is selected again merely to watch', async () => {
+  const e = engine();
+  await e.live(8, false);
+  const pending = Promise.withResolvers(), commands = [];
+  e.command = (...args) => { commands.push(args); return args[0] === 12 ? pending.promise : Promise.resolve(1); };
+  const acquire = e.control(true);
+  e.setMode('iso');
+  await e.live(8, false);
+  pending.resolve(1);
+  await acquire;
+  assert.equal(e.controlling, false);
+  assert.deepEqual(commands, [[12, 8], [13, 8]], 'release queued before a new camera selection');
+});
+
+test('late possession key lookup cannot overwrite a newer view of the same resident', async () => {
+  const e = engine();
+  await e.live(8, false);
+  const pendingKeys = Promise.withResolvers(), commands = [];
+  e.command = async (...args) => { commands.push(args); return 1; };
+  e.describe = () => pendingKeys.promise;
+  const acquire = e.control(true);
+  await Promise.resolve();
+  assert.equal(e.controlling, true);
+  e.setMode('iso');
+  e.describe = async () => ({ state: 'Inside' });
+  await e.live(8, false);
+  pendingKeys.resolve({ home: 22, job: 23, flat: 4 });
+  await acquire;
+  assert.equal(e.controlling, false);
+  assert.deepEqual(e.keys, { home: 0, job: 0, flat: 0 });
+  assert.deepEqual(commands, [[12, 8], [13, 8]]);
 });

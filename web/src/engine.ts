@@ -57,6 +57,8 @@ export class ModertonEngine {
   private followId = 0;
   private cameraRequest = 0;
   private possessed = false;
+  private controlRequest = 0;
+  private pendingControl = false;
   private heading = 0;
   private body: { x: number; y: number; z: number; bob: number; eye: number } | null = null;
   /** Last place of the followed person inside a building. */
@@ -187,18 +189,28 @@ export class ModertonEngine {
   }
   async control(on: boolean): Promise<void> {
     if (!this.followId) return;
-    const id = this.followId, worker = this.worker;
-    const ok = await this.command(on ? 12 : 13, id);
-    if (worker !== this.worker) return;
-    if (id !== this.followId) { if (on && ok === 1) await this.command(13, id); return; }
+    const id = this.followId, worker = this.worker, request = ++this.controlRequest;
+    this.pendingControl = on;
+    let ok: number;
+    try { ok = await this.command(on ? 12 : 13, id); }
+    finally { if (request === this.controlRequest) this.pendingControl = false; }
+    if (request !== this.controlRequest || worker !== this.worker || id !== this.followId) return;
     this.possessed = on && ok === 1;
-    if (this.possessed) { const keys = await this.describe(Subject.Citizen, id); if (worker !== this.worker || id !== this.followId) return; this.keys = keys ?? { home: 0, job: 0, flat: 0 }; }
+    if (this.possessed) {
+      const keys = await this.describe(Subject.Citizen, id);
+      if (request !== this.controlRequest || worker !== this.worker || id !== this.followId) return;
+      this.keys = keys ?? { home: 0, job: 0, flat: 0 };
+    }
     this.body = null;
   }
   get controlling(): boolean { return this.possessed; }
   private follow(id: number, release = true): void {
     ++this.cameraRequest;
-    if (release && this.possessed) void this.command(13, this.followId).catch(() => {});
+    ++this.controlRequest;
+    // Worker commands are ordered. Release an in-flight acquisition as
+    // well as confirmed control before another view can follow this person.
+    if (release && (this.possessed || this.pendingControl)) void this.command(13, this.followId).catch(() => {});
+    this.pendingControl = false;
     this.keys = { home: 0, job: 0, flat: 0 };
     this.controls.reset();
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();

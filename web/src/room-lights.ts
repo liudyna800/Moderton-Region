@@ -6,7 +6,16 @@ const WIDTH=1024, SLOTS=65536, MAX_WORDS=WIDTH*WIDTH;
 const floatBits=new Float32Array(1), uintBits=new Uint32Array(floatBits.buffer);
 const bits=(n:number):number=>{floatBits[0]=n;return uintBits[0];};
 interface Entry { b:Building; roster:number[]; words:Uint32Array }
-const same=(a:ArrayLike<number>,b:ArrayLike<number>):boolean=>{if(a.length!==b.length)return false;for(let k=0;k<a.length;k++)if(a[k]!==b[k])return false;return true;};
+const same=(a:ArrayLike<number>,b:ArrayLike<number>):boolean=>{
+  const n=a.length;if(n!==b.length)return false;
+  let k=0;
+  // Long light packets and atlas rows are exact integer data. Comparing
+  // four words per iteration reduces loop overhead without changing order
+  // or hiding even a single differing word.
+  if(n>=128)for(;k+3<n;k+=4)if(a[k]!==b[k]||a[k+1]!==b[k+1]||a[k+2]!==b[k+2]||a[k+3]!==b[k+3])return false;
+  for(;k<n;k++)if(a[k]!==b[k])return false;
+  return true;
+};
 
 /** One authoritative room-light atlas for every representation of a building.
  * Each bit represents a real module, not a random window. No camera input. */

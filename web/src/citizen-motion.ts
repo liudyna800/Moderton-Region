@@ -26,6 +26,8 @@ export class CitizenMotion {
   private to=new Float32Array(4096);
   private desired=new Float32Array(4096);
   private velocity=new Float32Array(4096);
+  private slowBearing=new Float32Array(4096);
+  private slowSteps=new Uint8Array(4096);
   private startGait=new Float32Array(4096);
   private endGait=new Float32Array(4096);
   private startPhase=new Float32Array(4096);
@@ -38,7 +40,7 @@ export class CitizenMotion {
     const size=Math.min(1<<20,Math.max(slot+1,this.ids.length*2));
     const u=(a:Uint32Array)=>{const n=new Uint32Array(size);n.set(a);return n;};
     const f=(a:Float32Array)=>{const n=new Float32Array(size);n.set(a);return n;};
-    this.ids=u(this.ids);this.seen=u(this.seen);this.from=f(this.from);this.to=f(this.to);this.desired=f(this.desired);this.velocity=f(this.velocity);this.startGait=f(this.startGait);this.endGait=f(this.endGait);this.startPhase=f(this.startPhase);this.endPhase=f(this.endPhase);
+    this.ids=u(this.ids);this.seen=u(this.seen);this.from=f(this.from);this.to=f(this.to);this.desired=f(this.desired);this.velocity=f(this.velocity);this.slowBearing=f(this.slowBearing);const slow=new Uint8Array(size);slow.set(this.slowSteps);this.slowSteps=slow;this.startGait=f(this.startGait);this.endGait=f(this.endGait);this.startPhase=f(this.startPhase);this.endPhase=f(this.endPhase);
   }
   update(words:Uint32Array,alpha:number):Float32Array{
     const serial=++this.serial,n=words[4]+words[5],total=n+words[6]+words[7],a=Math.max(0,Math.min(1,alpha));
@@ -52,6 +54,13 @@ export class CitizenMotion {
       const civilian=anim===0||anim===1;
       const moving=civilian&&distance>=.014;
       const bearing=moving?Math.atan2(dx,dz):0;
+      // A waiting crowd may receive a sequence of centimetre-scale pushback
+      // corrections. Only coherent slow displacement establishes a new
+      // facing direction; normal-speed motion still turns immediately.
+      const slow=moving&&distance<.035;
+      const slowSteps=slow?(same&&this.slowSteps[slot]>0&&Math.abs(angleDelta(this.slowBearing[slot],bearing))<.65?Math.min(3,this.slowSteps[slot]+1):1):0;
+      const correcting=same&&slow&&slowSteps<3;
+      this.slowBearing[slot]=bearing;this.slowSteps[slot]=slowSteps;
       // When streaming a new or returning actor there is no previous visible
       // turn to preserve. Start aligned to actual motion, not its last step.
       const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:moving?bearing:rawTarget;
@@ -60,7 +69,7 @@ export class CitizenMotion {
       // can contain several short avoidance steps, so face their net travel.
       // Very short lateral corrections must not swing the whole body.
       let target=rawTarget;
-      if(same&&distance<.014&&(civilian||anim===2))target=this.to[slot];
+      if(correcting||same&&distance<.014&&(civilian||anim===2))target=this.to[slot];
       else if(civilian&&distance>=.014){
         const prior=same?this.desired[slot]:bearing;
         const weight=Math.min(.88,.27+distance*5.2);
@@ -77,7 +86,7 @@ export class CitizenMotion {
       }
       const end=yaw+turn;
       const down=anim===4||anim===5||anim===12;
-      const gaitTarget=down?0:civilian?Math.min(1,Math.max(0,distance-.009)/.091):Math.min(1,distance/.085);
+      const gaitTarget=down||correcting?0:civilian?Math.min(1,Math.max(0,distance-.009)/.091):Math.min(1,distance/.085);
       const gait0=same?this.startGait[slot]+(this.endGait[slot]-this.startGait[slot])*a:gaitTarget;
       // While making a tight turn, reduce stride reach rather than visibly
       // running sideways. Cadence still advances using actual displacement.

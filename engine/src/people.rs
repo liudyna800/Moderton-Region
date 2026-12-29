@@ -1169,7 +1169,11 @@ impl World {
         if outgoing.0.abs()+outgoing.1.abs()!=1.0{return false;}
         if leg>0 && sign_dir(self.map.xz(p.path[leg-1] as usize),here)!=outgoing{return false;}
         let road=self.map.road[cell];
-        if road && (crate::signals::signalized(&self.map,cell)||crate::signals::signalized(&self.map,next)
+        // The ordinary approach cell remains a sidewalk passage even
+        // immediately before a signal. Advancing this anchor still targets
+        // the explicit junction waypoint, where pedestrian_signal_open
+        // independently enforces the red phase.
+        if road && (crate::signals::signalized(&self.map,cell)
             ||self.pedestrian_roadway((p.x,p.z))||self.pedestrian_roadway(target)){return false;}
         let (dx,dz)=(p.x-target.0,p.z-target.1);
         let forward=dx*outgoing.0+dz*outgoing.1;

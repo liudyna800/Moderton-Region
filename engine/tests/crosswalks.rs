@@ -235,3 +235,24 @@ fn a_walker_in_the_road_cannot_skip_a_turn_anchor(){
     step(&mut w);
     assert_eq!(w.people[i].leg,1,"roadway walker skipped the paved corner");
 }
+
+#[test]
+fn passed_approach_anchor_does_not_make_walker_reverse_into_queue(){
+    let(mut w,k,home,job)=city();let(cx,cz)=w.map.center(k);
+    let i=walker(&mut w,home,job);w.leave(i);
+    let lane=4.11+(moderton_engine::rng::hash(1)&255) as f32/255.0*1.44;
+    let p=&mut w.people[i];p.state=State::Moving;p.ride=Ride::Foot;p.goal=job;p.act=Act::Work;
+    p.path=vec![w.map.idx(28,20).unwrap() as u32,w.map.idx(29,20).unwrap() as u32,k as u32,w.map.idx(31,20).unwrap() as u32];
+    p.leg=1;p.x=cx-12.0+0.9;p.z=cz+lane;p.heading=std::f32::consts::FRAC_PI_2;
+    if !w.movers.contains(&(i as u32)){w.movers.push(i as u32);}
+    phase(&mut w,k,0);
+    let x=w.people[i].x;
+    step(&mut w);
+    assert!(w.people[i].leg>=2,"walker returned to the sidewalk anchor already passed");
+    assert!(w.people[i].x>x,"walker reversed into approaching pedestrians");
+    for _ in 0..100{step(&mut w);}
+    assert!(w.people[i].x<cx-3.5,"still safely waiting for green");
+    phase(&mut w,k,210);
+    for _ in 0..100{step(&mut w);}
+    assert!(w.people[i].x>cx+6.0,"cleared zebra after green");
+}

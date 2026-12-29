@@ -106,3 +106,14 @@ test('newly streamed moving pedestrians face net motion immediately, including a
  const stationary=m.update(frame(64,0x200001,0),1).slice();
  assert.ok(Math.abs(angleDelta(stationary[0],east))<.001,'stationary new actor retains authoritative orientation');
 });
+
+test('near-stopped crossing queues ignore alternating centimetre corrections but sustained slow walking turns',()=>{
+ const m=new CitizenMotion();m.update(frame(0,0x100001,.12,0),1);
+ for(let k=0;k<20;k++){
+  const p=m.update(frame(k%2?64:192,0x100001,.022,k%2?Math.PI/2:-Math.PI/2),1).slice();
+  assert.ok(Math.abs(angleDelta(p[1],0))<.025,'small opposing corrections should not turn the waiting body');
+  if(k>3)assert.equal(unpackGait(p[2])[1],0,'waiting body should not shuffle');
+ }
+ let p;for(let k=0;k<22;k++)p=m.update(frame(64,0x100001,.022,Math.PI/2),1).slice();
+ assert.ok(Math.abs(angleDelta(p[1],Math.PI/2))<.07,'coherent slow walking still turns toward its route');
+});

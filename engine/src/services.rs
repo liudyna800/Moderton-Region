@@ -1851,15 +1851,16 @@ impl World {
     /// own truck), otherwise the empty fleet lets them walk through the cab.
     pub(crate) fn service_snapshot_clear(&self,from:(f32,f32),to:(f32,f32))->bool{
         if !self.services.walking_fleet{return true;}
-        let mid=((from.0+to.0)*0.5,(from.1+to.1)*0.5);
         self.services.cars.iter().take_while(|c|c.id!=0).all(|c|{
             if (c.x-to.0).abs()>6.5||(c.z-to.1).abs()>6.5{return true;}
-            let gap=|p:(f32,f32)| {
+            let local=|p:(f32,f32)| {
                 let(x,z)=(p.0-c.x,p.1-c.z);
-                ((x*c.cos-z*c.sin).abs()-1.55).max((x*c.sin+z*c.cos).abs()-c.half-0.32)
+                (x*c.cos-z*c.sin,x*c.sin+z*c.cos)
             };
-            let start=gap(from);let end=gap(to);
-            !(end<0.0&&(start>=0.0||end<=start+0.00001)||start>=0.0&&end>=0.0&&gap(mid)<0.0)
+            let half=c.half+0.32;
+            let gap=|p:(f32,f32)|(p.0.abs()-1.55).max(p.1.abs()-half);
+            let a=local(from);let b=local(to);let start=gap(a);let end=gap(b);
+            !(end<0.0&&(start>=0.0||end<=start+0.00001)||start>=0.0&&end>=0.0&&crate::traffic::enters_car_rectangle(a,b,1.55,half))
         })
     }
 
@@ -3302,6 +3303,30 @@ mod sidewalk_tests {
             assert_eq!(w.services.scoop.get(&0),Some(&2));
         }
     }
+    #[test]
+    fn civilian_crossing_step_cannot_cut_service_van_corner() {
+        let mut w=World::new(128,42);w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.draw_road(30,10,30,30);w.roads.rebuild(&w.map);
+        let cell=w.map.idx(30,20).unwrap();let(x,z)=w.map.center(cell);
+        let half=World::half(Repair)+0.32;
+        for yaw in [0.0f32,0.37,1.57,2.7] {
+            let (sin,cos)=yaw.sin_cos();
+            let at=|a:f32,b:f32|(x+cos*a+sin*b,z-sin*a+cos*b);
+            w.services.fleet=vec![Trip{id:99,duty:Repair,phase:Work,base:0,target:0,crew:vec![],road:cell as u32,aim:(x,z),way:vec![],next:0,x,z,yaw,bay:0,load:0,timer:0,step:0,rounds:0,v:0.0,wait:0}];
+            w.index_pedestrians();
+            let from=at(1.52,half+0.07);let to=at(1.62,half-0.23);let safe=at(1.64,half+0.07);
+            let mid=at(1.57,half-0.08);let quarter=at(1.545,half-0.005);
+            assert!(w.pedestrian_clear(from,from)&&w.pedestrian_clear(to,to)&&w.pedestrian_clear(mid,mid));
+            assert!(!w.pedestrian_clear(quarter,quarter));
+            assert!(!w.pedestrian_clear(from,to),"live service vehicle corner clips at yaw={yaw}");
+            assert!(w.pedestrian_clear(safe,to));
+            let fleet=std::mem::take(&mut w.services.fleet);w.survey(&fleet);w.services.walking_fleet=true;
+            assert!(!w.service_snapshot_clear(from,to),"borrowed service vehicle corner clips at yaw={yaw}");
+            assert!(w.service_snapshot_clear(safe,to));w.services.walking_fleet=false;
+        }
+    }
+
     #[test]
     fn pedestrian_walks_around_a_service_van_at_the_kerb() {
         let mut w=World::new(192,7);w.populate(1,1,600);

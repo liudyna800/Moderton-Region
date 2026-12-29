@@ -234,9 +234,9 @@ fn room_at(p:Point,near:&[LocalPerson])->f32{
 /// Does a short step with two clear endpoints enter the open rectangle?
 /// Check the intervals on both local axes rather than just the midpoint,
 /// which misses shallow corner cuts. Tangential contact stays walkable.
-fn enters_car_rectangle(from:Point,to:Point)->bool {
+pub(crate) fn enters_car_rectangle(from:Point,to:Point,width:f32,length:f32)->bool {
     let mut first=0.0f32;let mut last=1.0f32;
-    for (a,b,half) in [(from.0,to.0,1.20),(from.1,to.1,2.42)] {
+    for (a,b,half) in [(from.0,to.0,width),(from.1,to.1,length)] {
         if (a>=half&&b>=half)||(a<=-half&&b<=-half){return false;}
         if a==b{continue;}
         let p=(-half-a)/(b-a);let q=(half-a)/(b-a);
@@ -945,7 +945,6 @@ impl World {
     pub fn pedestrian_clear(&self, from: Point, to: Point) -> bool {
         let Some(cell)=self.map.at(to.0,to.1) else{return false};
         if self.map.is_water(cell)&&!self.map.road[cell]{return false;}
-        let midpoint=((from.0+to.0)*0.5,(from.1+to.1)*0.5);
         if !self.service_snapshot_clear(from,to) {return false;}
         let clear=|id:u32| {
             if id&0x8000_0000==0 {
@@ -957,14 +956,16 @@ impl World {
                 let gap=|p:Point|(p.0.abs()-1.20).max(p.1.abs()-2.42);
                 let end=gap(b);let start=gap(a);
                 if end<0.0&&(start>=0.0||end<=start+0.00001){return false;}
-                if start>=0.0&&end>=0.0&&enters_car_rectangle(a,b){return false;}
+                if start>=0.0&&end>=0.0&&enters_car_rectangle(a,b,1.20,2.42){return false;}
                 true
             }else{
                 let Some(car)=self.services.fleet.get((id&0x7fff_ffff) as usize)else{return true};
                 if (car.x-to.0).abs()>6.5||(car.z-to.1).abs()>6.5{return true;}
-                let(s,c)=car.yaw.sin_cos();let half=Self::half(car.duty)+0.32;let gap=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);((x*c-z*s).abs()-1.55).max((x*s+z*c).abs()-half)};
-                let start=gap(from);let end=gap(to);
-                !(end<0.0&&(start>=0.0||end<=start+0.00001)||start>=0.0&&end>=0.0&&gap(midpoint)<0.0)
+                let(s,c)=car.yaw.sin_cos();let half=Self::half(car.duty)+0.32;
+                let local=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);(x*c-z*s,x*s+z*c)};
+                let gap=|p:Point|(p.0.abs()-1.55).max(p.1.abs()-half);
+                let a=local(from);let b=local(to);let start=gap(a);let end=gap(b);
+                !(end<0.0&&(start>=0.0||end<=start+0.00001)||start>=0.0&&end>=0.0&&enters_car_rectangle(a,b,1.55,half))
             }
         };
         if self.pedestrian_obstacles.tick==Some(self.tick){return self.pedestrian_obstacles.iter(cell).all(clear);}

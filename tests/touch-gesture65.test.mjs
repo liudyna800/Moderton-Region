@@ -269,3 +269,15 @@ test('browser shortcuts and focused text fields do not keep moving the game came
  press('KeyD');
  assert.equal(controls.held('KeyD'),true,'ordinary movement remains active');
 });
+
+test('camera uses a coalesced final pan or pinch movement at pointer release',()=>{
+ const {fire,camera,controls,taps}=fixture();controls.brush=null;
+ fire('pointerdown',1,100,100);fire('pointermove',1,110,100);fire('pointerup',1,140,100);
+ assert.equal(camera.x,180,'final 30px segment pans too');
+ assert.deepEqual(taps,[]);
+ fire('pointerdown',1,100,100);fire('pointerdown',2,200,100);
+ fire('pointermove',2,250,100);fire('pointerup',2,300,100);
+ assert.ok(Math.abs(camera.zoom-100)<1e-6,'last pinch segment must zoom before release');
+ fire('pointerup',1,100,100);
+ assert.deepEqual(taps,[]);
+});

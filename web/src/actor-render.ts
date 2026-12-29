@@ -6,18 +6,30 @@ import type { Mat4 } from './math';
  * transform vertex cache reuse expensive animated vertex shader results. */
 export function indexActorVertices(data: Float32Array): { vertices: Float32Array; indices: Uint16Array } | undefined {
   const bits = new Uint32Array(data.buffer, data.byteOffset, data.length);
-  const unique = new Map<string, number>(), vertices = new Uint32Array(data.length), indices = new Uint16Array(data.length / 8);
+  const unique = new Map<number, number>(), vertices = new Uint32Array(data.length), indices = new Uint16Array(data.length / 8);
+  const chain=new Uint16Array(Math.min(indices.length,65535));
   let n = 0;
   for (let at = 0, i = 0; at < bits.length; at += 8, i++) {
-    const key = bits.subarray(at, at + 8).join(',');
-    let k = unique.get(key);
-    if (k === undefined) {
-      // The all-ones index is reserved by WebGL2 primitive restart.
-      if (n >= 65535) return undefined;
-      k = n++; unique.set(key, k);
-      vertices.set(bits.subarray(at, at + 8), k * 8);
+    // Hash only narrows the lookup; compare every original word on hash
+    // collisions, including NaN payloads and signed zeros.
+    let hash=2166136261;
+    for(let j=0;j<8;j++)hash=Math.imul(hash^bits[at+j],16777619);
+    const head=unique.get(hash)??0;
+    let link=head;
+    while(link){
+      const offset=(link-1)*8;
+      let j=0;while(j<8&&bits[at+j]===vertices[offset+j])j++;
+      if(j===8)break;
+      link=chain[link-1];
     }
-    indices[i] = k;
+    let k=link-1;
+    if(k<0){
+      // The all-ones index is reserved by WebGL2 primitive restart.
+      if(n>=65535)return undefined;
+      k=n++;chain[k]=head;unique.set(hash,k+1);
+      for(let j=0;j<8;j++)vertices[k*8+j]=bits[at+j];
+    }
+    indices[i]=k;
   }
   return { vertices: new Float32Array(vertices.buffer, 0, n * 8), indices };
 }

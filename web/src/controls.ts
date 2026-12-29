@@ -49,8 +49,17 @@ export class Controls {
       if (!p) return;
       // A release can carry the final movement without a preceding
       // pointermove (e.g. a coalesced drag on a busy browser).
-      if (e.type === 'pointerup' && document.pointerLockElement !== c)
-        this.moved += Math.abs(e.clientX - p.x) + Math.abs(e.clientY - p.y);
+      if (e.type === 'pointerup' && document.pointerLockElement !== c) {
+        const delta = Math.abs(e.clientX - p.x) + Math.abs(e.clientY - p.y);
+        const brush = !this.multiGesture && this.brush && p.button === 0 && engine.camera.mode !== 'person';
+        // Finish a navigation gesture before removing the contact: dropping
+        // this last segment makes pan/zoom depend on browser event batching.
+        // Do not create a new terrain stroke from a release alone.
+        if (this.enabled && delta > 0 && !brush && (this.multiGesture || this.moved + delta >= 6)) {
+          this.drag(e);
+          if (!this.pointers.has(e.pointerId)) return; // hidden canvas reset
+        } else this.moved += delta;
+      }
       this.pointers.delete(e.pointerId);
       if (this.pointers.size === 0) this.multiGesture = false;
       this.beginPair();

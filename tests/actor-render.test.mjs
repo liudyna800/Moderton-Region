@@ -170,3 +170,27 @@ test('shared scalar plane coefficients retain exact reference selection across c
     for(let j=0;j<expected.length;j++){const i=expected[j];assert.deepEqual(batch.words.subarray(j*AGENT_WORDS,(j+1)*AGENT_WORDS),a.subarray(HEADER+i*AGENT_WORDS,HEADER+(i+1)*AGENT_WORDS));assert.deepEqual(batch.motion.subarray(j*4,j*4+4),m.subarray(i*4,i*4+4));}
   }
 });
+
+test('civilian mesh indexing retains exact bit patterns without per-vertex temporary views',()=>{
+  const rows=[
+    [0,0x80000000,0x7fc00001,0x7fc00002,0x7f800000,0xff800000,42,0xffffffff],
+    [0x80000000,0,0x7fc00001,0x7fc00002,0x7f800000,0xff800000,42,0xffffffff],
+    [0,0x80000000,0x7fc00001,0x7fc00002,0x7f800000,0xff800000,42,0xffffffff],
+    [0,0x80000000,0x7fc00002,0x7fc00001,0x7f800000,0xff800000,42,0xffffffff],
+  ];
+  const prefix=(row)=>row.slice(0,7).reduce((h,v)=>Math.imul(h^v,16777619),2166136261);
+  // Construct a distinct row with an exactly equal 32-bit hash.
+  const collision=rows[0].slice();collision[6]=43;collision[7]=(prefix(rows[0])^rows[0][7]^prefix(collision))>>>0;
+  rows.push(collision,rows[0],collision);
+  const bits=Uint32Array.from(rows.flat()), input=new Float32Array(bits.buffer);
+  const subarray=Uint32Array.prototype.subarray;
+  let views=0,packed;
+  try{
+    Uint32Array.prototype.subarray=function(...args){views++;return subarray.apply(this,args);};
+    packed=indexActorVertices(input);
+  }finally{Uint32Array.prototype.subarray=subarray;}
+  assert.deepEqual(Array.from(packed.indices),[0,1,0,2,3,0,3]);
+  const raw=new Uint32Array(packed.vertices.buffer,packed.vertices.byteOffset,packed.vertices.length);
+  assert.deepEqual(Array.from(raw),[...rows[0],...rows[1],...rows[3],collision].flat());
+  assert.equal(views,0);
+});

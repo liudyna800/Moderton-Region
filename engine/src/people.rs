@@ -1119,10 +1119,12 @@ impl World {
             // A crowd wait is not a reason to walk back to an anchor that
             // was already passed. If a fresh search returns the same
             // remaining corridor, preserve the currently active waypoint.
-            // This also keeps the incoming direction at bends and zebras.
+            // Starting in the currently targeted cell can yield the exact
+            // remaining suffix as well. Preserve the incoming direction
+            // at bends and zebras instead of replacing a turning corner.
             let leg=c.leg as usize;
             if c.ride==Ride::Foot && leg>0 && leg<c.path.len()
-                && path.len()>1 && path[1..]==c.path[leg..] && path[0]==c.path[leg-1] {
+                && path.len()>1 && (path==c.path[leg..] || path[1..]==c.path[leg..] && path[0]==c.path[leg-1]) {
                 return;
             }
             (c.path,c.leg)=(path,0);
@@ -2261,24 +2263,45 @@ impl World {
         let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) else { return };
         let n = c.stats.open_jobs.len();
         for _ in 0..4.min(n) {
-            let h = c.stats.open_jobs[self.rng.below(n)];
-            let Some(b) = self.b(h) else { continue };
-            let def = self.def(b);
-            if b.progress < 1.0 || b.workers >= def.jobs || (!def.public && b.company == 0) || self.civilian_venue_closed(h,b) {
-                continue;
-            }
-            let shift = if self.runs_nights(b) {
-                [6, 14, 22][b.workers as usize % 3]
-            } else if matches!(def.role, Role::Shop | Role::Meal) {
-                [7, 14][b.workers as usize % 2]
-            } else {
-                7 + (b.workers % 3) as u8
-            };
-            self.b_mut(h).expect("checked").workers += 1;
-            self.people[i].job = h;
-            self.people[i].shift = shift;
-            return;
+            // The randomized path is retained for the normal case.
+            let h = self.cities[city.wrapping_sub(1) as usize].stats.open_jobs[self.rng.below(n)];
+            if self.try_hire_at(i,h) {return;}
         }
+        // The cache is shared by admissions: previous workers may have
+        // filled most of the listed shops, cafés and consumer businesses.
+        // If sampling missed a vacancy, check the remaining civilian jobs.
+        let vacancy=self.cities[city.wrapping_sub(1) as usize].stats.open_jobs.iter().copied().find(|&h|{
+            self.b(h).is_some_and(|b|{
+                let d=self.def(b);
+                b.city==city && (matches!(d.role,Role::Shop|Role::Meal)
+                    || d.role==Role::Producer && matches!(b.kind,kind::FARM|kind::FACTORY|kind::OFFICE)
+                        && matches!(d.output as usize,FOOD|GOODS|SERVICE))
+                    && self.job_vacant(h,b)
+            })
+        });
+        if let Some(h)=vacancy {self.try_hire_at(i,h);}
+    }
+
+    fn job_vacant(&self,h:Handle,b:&Building)->bool {
+        let d=self.def(b);
+        b.progress>=1.0 && b.workers<d.jobs && (d.public||b.company!=0) && !self.civilian_venue_closed(h,b)
+    }
+
+    fn try_hire_at(&mut self,i:usize,h:Handle)->bool {
+        let Some(b)=self.b(h) else{return false;};
+        let def=self.def(b);
+        if !self.job_vacant(h,b){return false;}
+        let shift = if self.runs_nights(b) {
+            [6, 14, 22][b.workers as usize % 3]
+        } else if matches!(def.role, Role::Shop | Role::Meal) {
+            [7, 14][b.workers as usize % 2]
+        } else {
+            7 + (b.workers % 3) as u8
+        };
+        self.b_mut(h).expect("checked").workers += 1;
+        self.people[i].job = h;
+        self.people[i].shift = shift;
+        true
     }
 
     /// Children who live on this person's purchases.
@@ -2723,6 +2746,30 @@ mod route51_tests {
         assert_eq!(w.people[i].leg,1,"do not revisit a completed waypoint when recovering");
         assert_eq!(w.people[i].goal,job);
         assert_eq!(w.people[i].act,Act::Work);
+    }
+
+    #[test]
+    fn reconsidering_route_inside_junction_keeps_turn_anchor() {
+        let(mut w,i)=fixture();
+        w.draw_road(10,20,60,20);
+        w.draw_road(30,10,30,30);
+        w.roads.rebuild(&w.map);
+        let job=w.place(crate::catalog::kind::OFFICE,31,10,1,1.0).unwrap();
+        let from=w.map.idx(15,20).unwrap();
+        let junction=w.map.idx(30,20).unwrap();
+        let access=w.b(job).unwrap().access as usize;
+        let path=w.roads.route(&w.map,from,access).unwrap();let path=w.walking_path(path);
+        let leg=path.iter().position(|&k|k==junction as u32).unwrap();
+        assert!(leg>0&&leg+1<path.len());
+        let (x,z)=w.map.center(junction);
+        let c=&mut w.people[i];
+        c.goal=job;c.act=Act::Work;c.ride=Ride::Foot;c.state=State::Moving;
+        c.path=path.clone();c.leg=leg as u16;c.x=x-4.8;c.z=z+4.8;
+        let anchor=w.footstep(i,leg);
+        w.repath(i);
+        assert_eq!(w.people[i].path,path);
+        assert_eq!(w.people[i].leg as usize,leg);
+        assert_eq!(w.footstep(i,leg),anchor);
     }
 
     #[test]

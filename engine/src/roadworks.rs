@@ -113,8 +113,45 @@ impl World {
         })
     }
 
+    /// Continue a parked crew's shift on a nearby connected plot rather
+    /// than ending the shift merely because a distant branch sorts first.
+    pub fn nearby_roadwork_call(&self, city: u16, at: (f32, f32), range: f32) -> Option<Call> {
+        if !self.roadwork_city_ok(city) { return None; }
+        let project = self.roadworks.projects.get(&city)?;
+        project.pending.iter().find_map(|&cell| {
+            let aim = self.map.center(cell as usize);
+            if (aim.0 - at.0).hypot(aim.1 - at.1) > range { return None; }
+            self.roadwork_access(city, cell as usize).map(|r| (city, cell + 1, r as u32, aim))
+        })
+    }
+
     pub fn roadwork_calls(&self) -> Vec<Call> {
         self.roadworks.projects.keys().filter_map(|&city| self.roadwork_call(city)).collect()
+    }
+
+    /// Dispatch can try the first buildable plot of each *actual* road
+    /// network. A disconnected road stub may have a smaller cell index
+    /// than every street accessible to the city's staffed builders.
+    /// Offering only that first plot starves all reachable work forever.
+    pub fn roadwork_dispatch_calls(&self) -> Vec<Call> {
+        let mut calls = Vec::new();
+        for (&city, project) in &self.roadworks.projects {
+            if !self.roadwork_city_ok(city) { continue; }
+            let mut nets = BTreeSet::new();
+            for &cell in &project.pending {
+                if !self.roadwork_cell_ok(city, cell as usize) { continue; }
+                let mut access: Vec<_> = (0..4).filter_map(|d| self.map.step(cell as usize, d))
+                    .filter(|&r| self.map.road[r]).collect();
+                access.sort_unstable_by_key(|&r| (self.map.city[r] != city, r));
+                for r in access {
+                    let Some(net) = self.roads.net.get(r).copied().filter(|&n| n != 0) else { continue; };
+                    if nets.insert(net) {
+                        calls.push((city, cell + 1, r as u32, self.map.center(cell as usize)));
+                    }
+                }
+            }
+        }
+        calls
     }
 
     /// Finish exactly one reserved cell, only if it can still be built and

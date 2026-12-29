@@ -455,33 +455,41 @@ impl World {
     /// A street proposal has to create real frontage for at least one
     /// free lot of the currently needed kind; do not pave unused squares
     /// merely to expand the city's map colour.
-    fn future_frontage(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool,street:&BTreeSet<u32>)->usize {
+    fn future_lots(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool)->Vec<(i32,i32,u128,u128)> {
         let c=&self.cities[k];let def=&self.defs[kind as usize];let (w,d)=(def.w as i32,def.d as i32);
-        if w<1||d<1||w>=PX||d>=PZ{return 0;}
-        let x0=c.cx+b.0 as i32*PX+1;let z0=c.cz+b.1 as i32*PZ+1;
-        let new_road=|x,z|self.map.idx(x,z).is_some_and(|i|street.contains(&(i as u32)));
-        let mut lots=Vec::<(i32,i32)>::new();
-        let gap=i32::from(w*d>1);
-        for z in z0..=z0+PZ-1-d {for x in x0..=x0+PX-1-w {
-            let fronts=(x..x+w).any(|a|new_road(a,z-1)||new_road(a,z+d))
-                ||(z..z+d).any(|a|new_road(x-1,a)||new_road(x+w,a));
-            if !fronts||!self.airy(x,z,w,d){continue;}
-            let mut lo=f32::MAX;let mut hi=f32::MIN;
+        if w<1||d<1||w>=PX||d>=PZ{return vec![];}
+        let x0=c.cx+b.0 as i32*PX;let z0=c.cz+b.1 as i32*PZ;
+        let bit=|x:i32,z:i32|1u128<<((z-z0)*(PX+1)+x-x0);
+        let mut lots=Vec::new();
+        for z in z0+1..=z0+PZ-d {for x in x0+1..=x0+PX-w {
+            if !self.airy(x,z,w,d){continue;}
+            let mut lo=f32::MAX;let mut hi=f32::MIN;let mut footprint=0;
             let vacant=(z..z+d).all(|zz|(x..x+w).all(|xx|self.map.idx(xx,zz).is_some_and(|i|{
                 let free=self.map.buildable(i)||(new_block&&self.map.kind[i]==terrain::SHALLOW&&!self.map.road[i]&&self.map.building[i]==0);
-                let h=self.map.cell_height(i);lo=lo.min(h);hi=hi.max(h);
-                free&&!street.contains(&(i as u32))&&!self.roadworks_reserved(i)&&!self.car_on_cell(i)
+                let h=self.map.cell_height(i);lo=lo.min(h);hi=hi.max(h);footprint|=bit(xx,zz);
+                free&&!self.roadworks_reserved(i)&&!self.car_on_cell(i)
             })));
-            // Initial land preparation grades the new block, but not an
-            // existing storied neighborhood. The actual fit is rechecked
-            // after a crew completes the street.
-            if vacant&&hi-lo<=if new_block{20.0}else{5.0} {
-                // Count slots which can coexist; overlapping alternatives
-                // do not make a longer street look more valuable.
-                if lots.iter().all(|&(a,b)|x+w+gap<=a||a+w+gap<=x||z+d+gap<=b||b+d+gap<=z){lots.push((x,z));}
-            }
+            if !vacant||!(hi-lo<=if new_block{20.0}else{5.0}){continue;}
+            let mut frontage=0;
+            for xx in x..x+w{frontage|=bit(xx,z-1)|bit(xx,z+d);}
+            for zz in z..z+d{frontage|=bit(x-1,zz)|bit(x+w,zz);}
+            lots.push((x,z,footprint,frontage));
         }}
-        lots.len()
+        lots
+    }
+
+    /// Evaluate the same row-major, non-overlapping lot selection for each
+    /// candidate street. Terrain, height, cars and reservations are constant
+    /// during a planning call, so only the new road masks vary by proposal.
+    fn future_frontage(lots:&[(i32,i32,u128,u128)],street:u128,w:i32,d:i32)->usize {
+        let mut selected=Vec::<(i32,i32)>::new();
+        let gap=i32::from(w*d>1);
+        for &(x,z,footprint,frontage) in lots {
+            if frontage&street!=0&&footprint&street==0&&selected.iter().all(|&(a,b)|x+w+gap<=a||a+w+gap<=x||z+d+gap<=b||b+d+gap<=z) {
+                selected.push((x,z));
+            }
+        }
+        selected.len()
     }
 
     /// Plan one connected local street on the existing grid alignment. The
@@ -517,6 +525,10 @@ impl World {
         }
         let seed=hash(c.seed^(b.0 as u16 as u32).rotate_left(11)^(b.1 as u16 as u32).rotate_left(23));
         let desired=(seed%3) as u8;
+        let lots=self.future_lots(k,b,kind,new_block);
+        if lots.is_empty(){return None;}
+        let def=&self.defs[kind as usize];let (w,d)=(def.w as i32,def.d as i32);
+
         type Candidate=((std::cmp::Reverse<usize>,usize,u32,usize),Vec<u32>);
         let mut best:[Option<Candidate>;3]=[None,None,None];
         let mut short:[Option<Candidate>;3]=[None,None,None];
@@ -541,7 +553,11 @@ impl World {
                 let j=j as u32;if cells.contains(&j)&&seen.insert(j){todo.push(j);}
             }}
             if seen.len()!=cells.len(){continue;}
-            let capacity=self.future_frontage(k,b,kind,new_block,&cells);
+            let mask=cells.iter().fold(0u128,|mask,&i|{
+                let (cx,cz)=self.map.xz(i as usize);
+                mask|1u128<<((cz-z)*(PX+1)+cx-x)
+            });
+            let capacity=Self::future_frontage(&lots,mask,w,d);
             if capacity==0{continue;}
             let score=(std::cmp::Reverse(capacity),cells.len(),hash(seed^n as u32)%17,n);
             let short_slot=&mut short[shape as usize];
@@ -1418,6 +1434,76 @@ mod civilian_district98_plan_tests {
 #[cfg(test)]
 mod civilian_live_roads99_tests {
     use super::*;
+
+    impl World {
+    fn old_future_frontage(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool,street:&BTreeSet<u32>)->usize {
+        let c=&self.cities[k];let def=&self.defs[kind as usize];let (w,d)=(def.w as i32,def.d as i32);
+        if w<1||d<1||w>=PX||d>=PZ{return 0;}
+        let x0=c.cx+b.0 as i32*PX+1;let z0=c.cz+b.1 as i32*PZ+1;
+        let new_road=|x,z|self.map.idx(x,z).is_some_and(|i|street.contains(&(i as u32)));
+        let mut lots=Vec::<(i32,i32)>::new();
+        let gap=i32::from(w*d>1);
+        for z in z0..=z0+PZ-1-d {for x in x0..=x0+PX-1-w {
+            let fronts=(x..x+w).any(|a|new_road(a,z-1)||new_road(a,z+d))
+                ||(z..z+d).any(|a|new_road(x-1,a)||new_road(x+w,a));
+            if !fronts||!self.airy(x,z,w,d){continue;}
+            let mut lo=f32::MAX;let mut hi=f32::MIN;
+            let vacant=(z..z+d).all(|zz|(x..x+w).all(|xx|self.map.idx(xx,zz).is_some_and(|i|{
+                let free=self.map.buildable(i)||(new_block&&self.map.kind[i]==terrain::SHALLOW&&!self.map.road[i]&&self.map.building[i]==0);
+                let h=self.map.cell_height(i);lo=lo.min(h);hi=hi.max(h);
+                free&&!street.contains(&(i as u32))&&!self.roadworks_reserved(i)&&!self.car_on_cell(i)
+            })));
+            // Initial land preparation grades the new block, but not an
+            // existing storied neighborhood. The actual fit is rechecked
+            // after a crew completes the street.
+            if vacant&&hi-lo<=if new_block{20.0}else{5.0} {
+                // Count slots which can coexist; overlapping alternatives
+                // do not make a longer street look more valuable.
+                if lots.iter().all(|&(a,b)|x+w+gap<=a||a+w+gap<=x||z+d+gap<=b||b+d+gap<=z){lots.push((x,z));}
+            }
+        }}
+        lots.len()
+    }
+
+    }
+
+    #[test]
+    fn frontage_mask_preserves_old_exact_capacity() {
+        let mut old_time=std::time::Duration::ZERO;
+        let mut new_time=std::time::Duration::ZERO;
+        let mut w=frontier(13);
+        let (x,z)=(w.cities[0].cx,w.cities[0].cz);
+        for step in 0..6 {
+            if step>0 {
+                let i=w.map.idx(x+step,z+step).unwrap();
+                if w.map.building[i]==0 {w.map.kind[i]=if step%2==0{terrain::RUBBLE}else{terrain::SHALLOW};}
+            }
+            for kind in [HOUSE,SHOP,OFFICE,FACTORY,FARM] {for new in [false,true] {
+                let t=std::time::Instant::now();
+                let lots=w.future_lots(0,(0,0),kind,new);
+                new_time+=t.elapsed();
+                let def=&w.defs[kind as usize];
+                for seed in 0..50u32 {
+                    let mut cells=BTreeSet::new();let mut mask=0u128;
+                    for dz in 0..=PZ {for dx in 0..=PX {
+                        let b=(dz*(PX+1)+dx) as u32;
+                        if hash(seed^b.rotate_left(15))%5==0 {
+                            cells.insert(w.map.idx(x+dx,z+dz).unwrap() as u32);mask|=1u128<<b;
+                        }
+                    }}
+                    let t=std::time::Instant::now();
+                    let old=w.old_future_frontage(0,(0,0),kind,new,&cells);
+                    old_time+=t.elapsed();
+                    let t=std::time::Instant::now();
+                    let current=World::future_frontage(&lots,mask,def.w as i32,def.d as i32);
+                    new_time+=t.elapsed();
+                    assert_eq!(current,old);
+                }
+            }}
+        }
+        println!("3000 candidate scores: old {old_time:?}, prepared {new_time:?}");
+    }
+
 
     fn frontier(seed:u32)->World{
         let mut w=World::new(96,91);w.map.kind.fill(terrain::GRASS);w.map.height.fill(3.0);

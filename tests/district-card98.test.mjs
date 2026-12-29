@@ -113,3 +113,19 @@ test('a stale district request cannot replace a newer card, or move its camera',
   await other;
   assert.equal(g.locations.length,0);
 });
+
+test('a failed parcel refresh leaves a retryable card, not inert parcel actions',async()=>{
+ let current=report;
+ const f=fixture(()=>current);
+ await f.townDistricts(0,5);
+ current=null;
+ await f.last().detail.refresh();
+ assert.match(JSON.stringify(f.last().rows),/Не удалось/);
+ current=report;
+ await f.last().detail.refresh();
+ assert.equal(f.last().title,'Модертон · Фермерские участки');
+ current=null;
+ await f.last().detail.refresh();
+ await f.last().actions.find(a=>a.label==='Обзор города').run();
+ assert.equal(f.last().title,'Модертон');
+});

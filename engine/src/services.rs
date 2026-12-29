@@ -1068,7 +1068,7 @@ impl World {
         let mut bases: BTreeMap<(u16, u8), Vec<Handle>> = BTreeMap::new();
         let mut later = vec![];
         self.reconcile_roadworks();
-        let road_calls = if day { self.roadwork_calls() } else { Vec::new() };
+        let road_calls = if day { self.roadwork_dispatch_calls() } else { Vec::new() };
         let road_cities:BTreeSet<_> = road_calls.iter().map(|c|c.0).collect();
         for (city,target,road,aim) in road_calls {
             calls.push((RoadBuild,city,target,road,aim));
@@ -2561,8 +2561,7 @@ impl World {
         // than consuming a long drive home after every few cells. Keep
         // the individual physical work timer, range and crew cap intact.
         if t.rounds>=ROADWORK_MAX_ROUNDS{return true;}
-        let Some((_,next,_,aim))=self.roadwork_call(city)else{return true;};
-        if (aim.0-t.x).hypot(aim.1-t.z)>ROADWORK_MAX_WALK{return true;}
+        let Some((_,next,_,_))=self.nearby_roadwork_call(city,(t.x,t.z),ROADWORK_MAX_WALK)else{return true;};
         t.target=next;t.timer=0;
         for w in crew{w.step=0;w.t=0;}
         false
@@ -4719,6 +4718,31 @@ mod civilian_roadworks99_tests {
         w.tick+=1;
         if w.roads.dirty && w.tick%10==0{w.roads.rebuild(&w.map);}
         w.index_pedestrians();w.update_services();
+    }
+
+    #[test]
+    fn disconnected_first_roadwork_does_not_starve_reachable_branch() {
+        let (mut w,cells,workers)=fixture(true);
+        assert!(w.cancel_roadwork(cells[0]));
+        w.draw_road(10,10,12,10);
+        w.roads.rebuild(&w.map);
+        let isolated=w.map.idx(13,10).unwrap();
+        w.map.city[isolated]=1;
+        let pending:Vec<_>=std::iter::once(isolated).chain(cells.iter().copied()).map(|i|i as u32).collect();
+        assert!(w.queue_roadworks(1,pending));
+        assert_eq!(w.roadwork_call(1).unwrap().1, isolated as u32+1);
+        w.dispatch();
+        let t=w.services.fleet.iter().find(|t|t.duty==RoadBuild).expect("connected staffed branch must dispatch despite an unreachable first plot");
+        assert_eq!(t.target,cells[0] as u32+1);
+        assert_eq!(t.crew.iter().map(|h|h.who).collect::<Vec<_>>(),workers);
+        for _ in 0..5000 {
+            service_tick(&mut w);
+            if cells.iter().all(|&i|w.map.road[i]){break;}
+        }
+        assert!(cells.iter().all(|&i|w.map.road[i]));
+        assert!(!w.map.road[isolated]);
+        assert!(w.roadworks_reserved(isolated));
+        assert!(World::load(&w.save()).is_ok());
     }
 
     #[test]

@@ -124,3 +124,32 @@ test('blocked project can show its real pending plot; stale card and locator can
  h.newer();finish(report2);await seeking;
  assert.deepEqual(h.locations,[]);
 });
+
+test('after a temporarily invalid roadworks refresh, the player can return to the city or retry without closing the card',async()=>{
+ let current=report;
+ const f=fixture(()=>current);
+ await f.townRoadworks(0);
+ current=null;
+ await f.last().detail.refresh();
+ assert.equal(f.last().title,'Джонсон · Дорожные работы');
+ assert.match(JSON.stringify(f.last().rows),/Не удалось/);
+ current=report2;
+ await f.last().detail.refresh();
+ assert.equal(new Map(f.last().rows).get('В очереди'),'1');
+ current=null;
+ await f.last().detail.refresh();
+ await f.last().actions.find(a=>a.label==='Обзор города').run();
+ assert.equal(f.last().title,'Джонсон');
+});
+
+test('a rejected roadworks request shows a retryable card rather than leaving dead actions',async()=>{
+ let current=report;
+ const f=fixture(()=>current instanceof Error?Promise.reject(current):current);
+ await f.townRoadworks(0);
+ current=new Error('temporary');
+ await f.last().detail.refresh();
+ assert.match(JSON.stringify(f.last().rows),/Не удалось/);
+ current=report2;
+ await f.last().detail.refresh();
+ assert.equal(new Map(f.last().rows).get('В очереди'),'1');
+});

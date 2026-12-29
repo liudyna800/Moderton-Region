@@ -614,6 +614,12 @@ impl World {
         let car = &self.traffic.vehicles[id];
         let start = (car.x, car.z);
         let old_bay = car.bay;
+        // A registered parked car may not leave through a closed driveway.
+        // The nearest-road fallback is intended for unreserved cars, not
+        // for crossing a different parcel to escape an inaccessible lot.
+        if old_bay.is_some_and(|bay| self.bay_road(bay).is_none()) {
+            return false;
+        }
         let Some(road) = old_bay
             .and_then(|bay| self.bay_road(bay))
             .or_else(|| self.map.at(start.0, start.1).filter(|&k| self.map.road[k]))
@@ -1720,6 +1726,14 @@ impl World {
         if !valid {return self.abort_trip(id,t);}
         if t.stage==Stage::Park&&t.next>=t.turns.len(){return self.unload_stopped(id,t,true);}
         if t.stage == Stage::Walk {
+            // A road edit may invalidate the departure after this pickup
+            // was reserved. Cancel before the driver boards; keep the car
+            // parked in its actual stall and release the destination bay.
+            if car.bay.is_some_and(|bay| self.bay_road(bay).is_none())
+                || self.people[i].path.first().is_none_or(|&k| !self.map.road[k as usize])
+            {
+                return self.abort_trip(id,t);
+            }
             let here = self.walk_to_car(i, &t.pickup, id);
             if !here && self.people[i].waited>=200 {self.people[i].waited=0;return self.abort_trip(id,t);}
             if !here

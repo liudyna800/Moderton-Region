@@ -324,15 +324,23 @@ async function town(id: number, market = false): Promise<void> {
  * never every simulation tick or animation frame. */
 async function townRoadworks(id:number):Promise<void> {
   const token=beginCard();
-  const [c,raw]=await Promise.all([
+  const [cityResult,reportResult]=await Promise.allSettled([
     engine.describe(Subject.City,id),
     engine.describe(Subject.Roadworks,id),
   ]);
   if(token!==cardEpoch)return;
-  if(!c)return say('Город больше не существует');
-  const queue=readRoadworkReport(raw,id);
-  if(!queue)return say('Не удалось загрузить дорожные работы');
+  const c=cityResult.status==='fulfilled'?cityResult.value:null;
+  const queue=readRoadworkReport(reportResult.status==='fulfilled'?reportResult.value:null,id);
   const action=(label:string,run:()=>unknown):Action=>({label,run:()=>token===cardEpoch?run():undefined});
+  // A failed refresh has already invalidated the previous card's actions.
+  // Replace the outdated snapshot with a usable retry/back card.
+  if(!c||!queue) {
+    card(c?c.name+' · Дорожные работы':'Дорожные работы',[
+      ['Статус',cityResult.status==='fulfilled'&&!c?'Город больше не существует':'Не удалось загрузить дорожные работы'],
+    ],[action('Повторить',()=>townRoadworks(id)),...(c?[action('Обзор города',()=>town(id))]:[])],false,
+    {key:'roadworks:'+id,refresh:()=>townRoadworks(id)});
+    return;
+  }
   const actions:Action[]=[];
   const active=roadworkTarget(queue,true);
   const available=roadworkTarget(queue);
@@ -353,17 +361,23 @@ async function townRoadworks(id:number):Promise<void> {
 /** Districts are derived by the simulation, without changing old saved cities. */
 async function townDistricts(id: number, zone = 0, requestedPage = 0): Promise<void> {
   const token = beginCard();
-  const [c, raw] = await Promise.all([
+  const [cityResult,reportResult] = await Promise.allSettled([
     engine.describe(Subject.City, id),
     engine.describe(Subject.Districts, id),
   ]);
   if (token !== cardEpoch) return;
-  if (!c) return say('Город больше не существует');
-  const report=readDistrictReport(raw,id);
-  if (!report) return say('Не удалось загрузить участки города');
+  const c=cityResult.status==='fulfilled'?cityResult.value:null;
+  const report=readDistrictReport(reportResult.status==='fulfilled'?reportResult.value:null,id);
   // An old button can still be visible while the next card loads. It must
   // not move the camera or open a new card over that more recent request.
   const action=(label:string,run:()=>unknown):Action=>({label,run:()=>token===cardEpoch?run():undefined});
+  if (!c||!report) {
+    card(c?c.name+' · Участки':'Участки',[
+      ['Статус',cityResult.status==='fulfilled'&&!c?'Город больше не существует':'Не удалось загрузить участки города'],
+    ],[action('Повторить',()=>townDistricts(id,zone,requestedPage)),...(c?[action('Обзор города',()=>town(id))]:[])],false,
+    {key:'district:'+id+':'+zone+':'+requestedPage,refresh:()=>townDistricts(id,zone,requestedPage)});
+    return;
+  }
   const overview=action('Все участки',()=>townDistricts(id));
   const city=action('Обзор города',()=>town(id));
   const market=action('Рынок и ресурсы',()=>town(id,true));

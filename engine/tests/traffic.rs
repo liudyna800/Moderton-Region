@@ -342,3 +342,33 @@ fn dealership_stock_counts_customers_already_heading_to_shop() {
     assert!(w.visit_dealer(second));
     assert_eq!(w.people[second].goal,dealer);
 }
+
+#[test]
+fn closed_departure_driveway_cancels_pickup_without_boarding_or_moving_car() {
+    let mut w = test_city();
+    let home = w.place(kind::HOUSE, 21, 21, 1, 1.0).unwrap();
+    let work = w.place(kind::OFFICE, 39, 21, 1, 1.0).unwrap();
+    let lot = w.place(PARKING, 21, 18, 1, 1.0).unwrap();
+    w.place(PARKING, 39, 18, 1, 1.0).unwrap();
+    let driver = resident(&mut w, home);
+    let id = w.add_vehicle(Owner::Citizen(w.ph(driver)), lot).unwrap();
+    let at = (w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+    w.go(driver, work, Act::Work);
+    wait_until(&mut w, |w| w.traffic.vehicles[id].trip.is_some());
+    assert!(!w.traffic.vehicles[id].driving());
+    let access = w.b(lot).unwrap().access as usize;
+    assert!(w.set_road(access,false));
+    w.roads.rebuild(&w.map);
+    for _ in 0..20 {
+        w.update_people();
+        w.tick += 1;
+        if w.traffic.vehicles[id].trip.is_none() { break; }
+    }
+    assert!(w.traffic.vehicles[id].trip.is_none(), "pickup remains registered after its driveway was removed");
+    assert!(w.traffic.vehicles[id].bay.is_some());
+    assert_eq!((w.traffic.vehicles[id].x,w.traffic.vehicles[id].z),at);
+    assert!(!w.start_drive(driver,home,work,40), "a parked car cannot bypass its missing driveway");
+    assert!(w.set_road(access,true));
+    w.roads.rebuild(&w.map);
+    assert!(w.start_drive(driver,home,work,40), "opening the driveway permits another trip");
+}

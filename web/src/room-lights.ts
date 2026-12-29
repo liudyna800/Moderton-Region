@@ -24,6 +24,11 @@ export class RoomLights {
   private metadata=new Uint32Array(0);
   private data=new Uint32Array(0);
   private metaRows=0;
+  /** The exact mask packed for the facade shader, or dark when the slot
+   * has no allocated row. Instances reuse this immutable reference. */
+  mask(slot:number):Uint32Array|undefined {
+    return this.metadata[slot*4+3]?this.entries.get(slot)?.words:undefined;
+  }
   private pausedRoster:Uint32Array|undefined;
   private pausedSources:{slots:number[];sources:(Building|undefined)[]}|undefined;
   /** A paused camera sweep may receive identical light snapshots. The frame
@@ -114,9 +119,10 @@ export class RoomLights {
       // Resident order and activities may change without changing any lit
       // module. Avoid rebuilding the full atlas unless the packed output
       // can actually differ. Entries still retain the latest roster.
-      if(!old||!same(words,old.words)||b.x!==old.b.x||b.z!==old.b.z||bits(b.y)!==bits(old.b.y)
+      const unchanged=!!old&&same(words,old.words);
+      if(!old||!unchanged||b.x!==old.b.x||b.z!==old.b.z||bits(b.y)!==bits(old.b.y)
          ||b.w!==old.b.w||b.d!==old.b.d||b.floors!==old.b.floors)changed=true;
-      next.set(slot,{b,roster:people,words});
+      next.set(slot,{b,roster:people,words:unchanged?old.words:words});
     }
     changed ||= next.size!==this.entries.size;
     this.entries=next;

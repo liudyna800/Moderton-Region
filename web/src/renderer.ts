@@ -77,7 +77,7 @@ export class Renderer {
     for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick,false,!!((this.flags?.[at]??0)&2));}
   }
   updateOccupants(dt:number,tick:number):void {
-    for(const [slot,g] of this.occupantGroups){const r=this.rooms.get(slot);g.update(dt,tick,!!r,r?[r.from,r.from+2]:undefined);}
+    for(const [slot,g] of this.occupantGroups){const r=this.rooms.get(slot);g.update(dt,tick,!!r,r?[r.from,r.from+2]:undefined,this.roomLights?.mask(slot));}
   }
   // Existing near/far person model and powered/unpowered lamp combinations.
   private readonly indoorBatches = Array.from({length:4},()=>new OccupantBatch());

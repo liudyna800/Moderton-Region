@@ -50,6 +50,7 @@ pub(crate) struct Admissions {
     evacuation_tick: Option<u32>,
     evacuating: BTreeMap<Handle,u32>,
     incoming: BTreeMap<Handle,u32>,
+    preparing: BTreeMap<Handle,u32>, // residents still descending from a different building
     door_next: BTreeMap<Handle,u32>,
     exit_slots: BTreeMap<Handle,BTreeSet<(u32,Handle)>>,
     nearby: BTreeMap<usize,Vec<usize>>,
@@ -158,7 +159,9 @@ impl World {
     }
 
     fn forget_journey(&mut self,i:usize){
-        if self.indoor_journeys.remove(&self.ph(i)).is_some_and(|j|j.phase==3){
+        let old=self.indoor_journeys.remove(&self.ph(i));
+        if old.is_some_and(|j|j.phase==2){self.change_preparation(self.people[i].goal,0);}
+        if old.is_some_and(|j|j.phase==3){
             let place=self.people[i].place;
             if let Some(n)=self.admissions.evacuating.get_mut(&place){
                 *n=n.saturating_sub(1);
@@ -574,6 +577,15 @@ impl World {
         if self.admissions.incoming_tick==Some(self.tick) {return;}
         self.admissions.incoming_tick=Some(self.tick);
         self.admissions.incoming.clear();self.admissions.nearby.clear();
+        self.admissions.preparing.clear();
+        for (&h,j) in &self.indoor_journeys {
+            if j.phase==2 {
+                if let Some(p)=self.p(h).filter(|p|p.state==State::Inside && p.goal!=0 && p.goal!=p.place){
+                    let to=p.goal;
+                    *self.admissions.preparing.entry(to).or_default()+=1;
+                }
+            }
+        }
         for &id in &self.movers {
             let p=&self.people[id as usize];
             if p.alive&&matches!(p.state,State::Moving|State::Transit)&&p.goal!=0&&p.goal!=p.place{
@@ -588,12 +600,22 @@ impl World {
         if old!=0 {if let Some(n)=self.admissions.incoming.get_mut(&old){*n=n.saturating_sub(1);}}
         if new!=0 {*self.admissions.incoming.entry(new).or_default()+=1;}
     }
+    /// Keep outstanding trips in the count even before their actual door
+    /// crossing. This is derived from the same journeys after a reload.
+    fn change_preparation(&mut self,old:Handle,new:Handle){
+        if old==new||self.admissions.incoming_tick!=Some(self.tick){return;}
+        if old!=0 {if let Some(n)=self.admissions.preparing.get_mut(&old){*n=n.saturating_sub(1);}}
+        if new!=0 {*self.admissions.preparing.entry(new).or_default()+=1;}
+    }
     fn inbound_goal(&self,i:usize)->Handle{
         let p=&self.people[i];
         if p.alive&&matches!(p.state,State::Moving|State::Transit)&&p.goal!=p.place{p.goal}else{0}
     }
     fn clear_destination(&mut self,i:usize){
         let old=self.inbound_goal(i);
+        if self.people[i].state==State::Inside&&self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==2){
+            self.change_preparation(self.people[i].goal,0);
+        }
         let p=&mut self.people[i];p.goal=0;p.path.clear();p.leg=0;
         self.change_admission(old,0);
     }
@@ -776,6 +798,7 @@ impl World {
         // stretch its nominal travel time. This preserves the original
         // position/fraction until the slot without crowding the stairway.
         let start=if blocked{end}else{self.tick.max(end.saturating_sub(duration))};
+        self.change_preparation(if old.is_some_and(|j|j.phase==2){self.people[i].goal}else{0},if evac{0}else{to});
         self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start,end,from,floor});
         if evac {*self.admissions.evacuating.entry(h).or_default()+=1;}
         self.people[i].goal=to; self.people[i].leg=act as u16;
@@ -1079,6 +1102,17 @@ impl World {
             }
             return;
         };
+        // Stagger checks for genuinely delayed shoppers. Preserve their
+        // place at the actual threshold, and never turn anyone round in
+        // traffic. A changed choice uses the normal physical route.
+        let p=&self.people[i];
+        if p.act==Act::Shop && p.ride==Ride::Foot && p.waited>=30 && (self.tick+i as u32)%120==0
+            && !self.pedestrian_roadway((p.x,p.z))
+            && self.b(goal).is_some_and(|b|self.def(b).role==Role::Shop && self.def(b).style!=crate::traffic::DEALER
+                && {let a=self.door_approach(b); (p.x-a.0).hypot(p.z-a.1)>1.15}) {
+            let alt=self.choose_grocer(i,goal,true);
+            if alt!=goal {self.go(i,alt,Act::Shop);return;}
+        }
         // A host can go to sleep or leave after an invitation was accepted.
         // Cancel the now pointless visit before the guest walks across town,
         // but let a guest already crossing a road reach the pavement first.
@@ -1766,6 +1800,7 @@ impl World {
             let me=self.ph(i);
             if let Some(j)=self.indoor_journeys.get(&me).copied().filter(|j|j.phase==2){
                 self.release_exit_slot(i);
+                self.change_preparation(self.people[i].goal,0);
                 let from=j.progress(self.tick);let end=self.tick+((self.indoor_time(place,j.floor) as f32*(1.0-from)).ceil() as u32).max(4);
                 self.indoor_journeys.insert(me,IndoorJourney{phase:1,start:self.tick,end,from,floor:j.floor});
             }
@@ -2051,6 +2086,73 @@ impl World {
     }
 
     fn pick(&mut self, i: usize, role: Role) -> Handle {
+        let preferred=self.pick_preferred(i,role);
+        if role!=Role::Shop||preferred==0{return preferred;}
+        self.choose_grocer(i,preferred, false)
+    }
+
+    /// Keep a shopper's usual choice while the venue has room. Once
+    /// committed visitors occupy a full service batch, compare walking
+    /// distance plus estimated waiting time across usable grocers.
+    fn choose_grocer(&mut self,i:usize,preferred:Handle,walking:bool)->Handle{
+        self.prepare_crowd();
+        let load=|w:&World,h:Handle,b:&Building|{
+            let incoming=w.admissions.incoming.get(&h).copied().unwrap_or(0);
+            let preparing=w.admissions.preparing.get(&h).copied().unwrap_or(0);
+            (b.occupants as u32+incoming+preparing)
+                .saturating_sub(u32::from(w.people[i].goal==h && w.people[i].place!=h))
+        };
+        let Some(old)=self.b(preferred)else{return preferred;};
+        if self.def(old).style==crate::traffic::DEALER || self.def(old).role!=Role::Shop
+            || load(self,preferred,old)<crowd_capacity(old){return preferred;}
+        let access=old.access as usize;
+        self.roads.ensure_current(&self.map);
+        let net=self.roads.net.get(access).copied().unwrap_or(0);
+        // Switching to an alternate is optional; never trade a valid
+        // committed route for an unverified crossing of a river or island.
+        if net==0{return preferred;}
+        let p=&self.people[i];
+        let Some(city)=self.cities.get(p.city.wrapping_sub(1) as usize)else{return preferred;};
+        let price=city.price[FOOD];
+        if city.stock[FOOD]<1. || !price.is_finite() || price<=0.
+            || p.money<(price*1.25)as f64*1.05 || p.meals>=self.grocery_target(i) {return preferred;}
+        let origin=if p.state==State::Inside {self.b(p.place).map(|b|b.access as usize)}
+            else {self.map.at(p.x,p.z)};
+        let Some(origin)=origin else{return preferred;};
+        let on_net=|k:usize|self.map.road[k] && self.roads.net.get(k)==Some(&net);
+        let connected=if let Some(lot)=self.map.building[origin].checked_sub(1) {
+            self.buildings.get(lot as usize).is_some_and(|b|b.alive&&on_net(b.access as usize))
+        } else {on_net(origin) || !self.map.road[origin] && !self.map.is_water(origin)
+            && (0..4).any(|d|self.map.step(origin,d).is_some_and(on_net))};
+        let walk_rate=WALK;
+        let service_ticks=self.hour_ticks() as f32*0.4;
+        let cost=|h:Handle,b:&Building|{
+            let cap=crowd_capacity(b);
+            let n=load(self,h,b);
+            let distance=(p.x-b.door.0).hypot(p.z-b.door.1);
+            let wait=n as f32 * (service_ticks/cap as f32).max((ENTRY_GAP+EXIT_GAP) as f32);
+            distance+wait*walk_rate
+        };
+        let preferred_cost=cost(preferred,&self.buildings[slot(preferred)]);
+        let mut best=preferred;let mut best_cost=preferred_cost;
+        for &id in &city.buildings{
+            let b=&self.buildings[id as usize];let h=self.bh(id as usize);
+            if h==preferred||!b.alive||b.progress<1.||self.def(b).role!=Role::Shop
+                ||self.def(b).style==crate::traffic::DEALER||b.integrity()<0.55||!self.open_now(b)
+                ||self.unsafe_destination(h,b,Act::Shop)||self.civilian_venue_closed(h,b)
+                ||self.roads.net.get(b.access as usize)!=Some(&net){continue;}
+            let score=cost(h,b);
+            if score<best_cost && (connected||self.map.detour(origin,b.access as usize,1,2).is_some()){
+                best=h;best_cost=score;
+            }
+        }
+        // A shopper already waiting only leaves for a materially shorter
+        // outing, not for minor differences that swap every simulation tick.
+        if walking && preferred_cost-best_cost<service_ticks*walk_rate{return preferred;}
+        best
+    }
+
+    fn pick_preferred(&mut self, i: usize, role: Role) -> Handle {
         let p = &self.people[i];
         let Some(c) = self.cities.get(p.city.wrapping_sub(1) as usize) else { return 0 };
         // Small settlements distribute errands across their few businesses instead of
@@ -3379,5 +3481,120 @@ mod civilian_frontier_food015_tests {
         w.people[i].meals=1;w.people[i].money=100.;
         w.decide(i);
         assert_eq!((w.people[i].goal,w.people[i].act),(cafe,Act::Eat));
+    }
+}
+
+#[cfg(test)]
+mod civilian_grocer_queue013_tests {
+    use super::*;
+    use crate::{map::terrain,rng::Rng};
+
+    fn market(frontier:bool)->(World,Handle,Handle,Handle) {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();
+        // An empty founded town; same hand-built ordinary shopping district
+        // exercises both small-frontier and established-city choices.
+        w.frontier=true;w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        w.found_city(country,84,84,0).unwrap();w.frontier=frontier;
+        w.cities[0].stats.open_jobs.clear();
+        w.draw_road(8,20,68,20);w.roads.rebuild(&w.map);
+        w.tick=12*w.hour_ticks();
+        let home=w.place(kind::HOUSE,12,21,1,1.).unwrap();
+        let near=w.place(kind::SHOP,28,21,1,1.).unwrap();
+        let alt=w.place(kind::SHOP,30,21,1,1.).unwrap();
+        w.cities[0].stock[FOOD]=3000.;w.cities[0].price[FOOD]=2.;
+        (w,home,near,alt)
+    }
+    fn shopper(w:&mut World,home:Handle,seed:u32)->usize {
+        let i=w.spawn(1,35.,true,seed).unwrap();w.b_mut(home).unwrap().residents+=1;
+        let p=&mut w.people[i];p.home=home;p.has_car=false;p.meals=1;p.money=30.;p.hunger=0.6;p.energy=0.9;
+        w.put_inside(i,home,Act::Home,10000);i
+    }
+    fn prefer(w:&mut World,h:Handle) {
+        let bs=&w.cities[0].buildings;
+        let index=bs.iter().position(|&i|w.bh(i as usize)==h).unwrap();
+        w.rng=(0..10000).find_map(|seed|{let r=Rng::new(seed);let mut probe=r.clone();(probe.below(bs.len())==index).then_some(r)}).unwrap();
+    }
+    #[test]
+    fn full_batch_chooses_another_reachable_grocer_while_residents_are_still_on_the_stairs() {
+        for (frontier,reload) in [(true,false),(true,true),(false,true)] {
+            let (mut w,home,shop,alt)=market(frontier);
+            let visitor=shopper(&mut w,home,1000);let away=w.place(kind::HOUSE,52,21,1,1.).unwrap();
+            // Materialize this tick's derived index BEFORE the departures,
+            // so it must track committed trips, not just the previous tick.
+            w.prepare_crowd();
+            let cap=crowd_capacity(w.b(shop).unwrap());
+            for k in 0..cap{
+                let i=shopper(&mut w,away,100+k);w.go(i,shop,Act::Shop);
+                assert_eq!(w.people[i].place,away);
+                assert_eq!(w.indoor_journeys[&w.ph(i)].phase,2);
+            }
+            assert_eq!(w.b(shop).unwrap().occupants,0);
+            if reload {w=World::load(&w.save()).unwrap();}
+            prefer(&mut w,shop);let (to,act)=w.food_outing(visitor).unwrap();
+            assert_eq!(to,alt,"a full service batch is already on the way to the preferred shop");
+            assert_eq!(act,Act::Shop);w.go(visitor,to,act);
+            let mut bought=false;let mut prev=(w.people[visitor].x,w.people[visitor].z);
+            for _ in 0..4200 {
+                let previous_state=w.people[visitor].state;
+                w.tick+=1;w.update_people();
+                let p=&w.people[visitor];
+                if previous_state==State::Moving && p.state==State::Moving {
+                    assert!((p.x-prev.0).hypot(p.z-prev.1)<0.301);
+                }
+                prev=(p.x,p.z);
+                if p.meals>1 {
+                    assert_eq!(p.place,alt);assert!(p.money<30.);bought=true;break;
+                }
+            }
+            assert!(bought,"physical alternative-shop arrival and paid purchase");
+        }
+    }
+
+    #[test]
+    fn cancelled_stair_booking_releases_space_and_closed_outlets_are_not_substituted() {
+        let (mut w,home,shop,alt)=market(true);
+        let newcomer=shopper(&mut w,home,2000);
+        let mut ids=vec![];
+        for k in 0..crowd_capacity(w.b(shop).unwrap()){
+            let i=shopper(&mut w,home,100+k);w.go(i,shop,Act::Shop);ids.push(i);
+        }
+        w.prepare_crowd();
+        prefer(&mut w,shop);assert_eq!(w.food_outing(newcomer).unwrap().0,alt);
+        w.go(ids[0],home,Act::Home);
+        prefer(&mut w,shop);assert_eq!(w.food_outing(newcomer).unwrap().0,shop,"cancelled commitment leaves a real place");
+        w.go(ids[0],shop,Act::Shop);w.b_mut(alt).unwrap().progress=0.5;
+        prefer(&mut w,shop);assert_eq!(w.food_outing(newcomer).unwrap().0,shop,"don't abandon the only open grocer");
+    }
+
+    #[test]
+    fn stalled_saved_shopper_changes_destination_on_pavement_but_not_on_the_road() {
+        for safe in [true,false] {
+            let (mut w,home,shop,alt)=market(true);
+            let away=w.place(kind::HOUSE,52,21,1,1.).unwrap();
+            for k in 0..48{
+                let i=shopper(&mut w,away,100+k);w.go(i,shop,Act::Shop);
+            }
+            let i=w.spawn(1,35.,true,1024).unwrap();
+            let k=w.map.idx(25,20).unwrap();
+            let (x,z)=w.map.center(k);let p=&mut w.people[i];
+            p.home=home;p.has_car=false;p.meals=1;p.money=30.;p.hunger=0.6;p.energy=0.9;
+            (p.x,p.z)=(x,z+if safe{4.8}else{0.});
+            w.go(i,shop,Act::Shop);
+            assert_eq!(w.people[i].goal,shop);
+            w.people[i].waited=36;
+            w.tick+=(120-(w.tick+i as u32)%120)%120;
+            w=World::load(&w.save()).unwrap();w.index_pedestrians();
+            let p=&w.people[i];let prev=(p.x,p.z);assert_eq!(w.pedestrian_roadway(prev),!safe);
+            w.advance(i);
+            let p=&w.people[i];assert_eq!(p.goal,if safe{alt}else{shop});
+            assert!((p.x-prev.0).hypot(p.z-prev.1)<0.301,"no jump on a route change");
+            if safe{
+                let mut bought=false;
+                for _ in 0..2400{w.tick+=1;w.update_people();if w.people[i].meals>1{assert_eq!(w.people[i].place,alt);bought=true;break;}}
+                assert!(bought,"rerouted shopper completes the new purchase");
+            }
+        }
     }
 }

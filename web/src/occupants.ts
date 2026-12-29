@@ -40,7 +40,7 @@ export class Occupants {
   private slot = -1;
   private inside: Interior | null = null;
   private stamp = 0;
-  private pausedPicture?:{stamp:number;tick:number;showAll:boolean;from?:number;to?:number;settled:boolean};
+  private pausedPicture?:{stamp:number;tick:number;showAll:boolean;from?:number;to?:number;lights?:Uint32Array;settled:boolean};
   private lastList:Uint32Array=new Uint32Array(0);
   private atTick=0;
   private doors:Leaf[]=[];
@@ -1040,7 +1040,7 @@ export class Occupants {
       if(at.leaf&&at.doorMode==='cross'&&!this.doorOwners.has(at.leaf))this.doorOwners.set(at.leaf,id);
     }
   }
-  update(_dt: number, tick: number, showAll = true, visibleFloors?:[number,number]): void {
+  update(_dt: number, tick: number, showAll = true, visibleFloors?:[number,number],lights?:Uint32Array): void {
     // At pause the simulation supplies dt=0 and one unchanged tick.
     // A new roster or visibility window still gets its normal update, and
     // a second identical pass settles fresh arrivals/door ownership before
@@ -1048,9 +1048,9 @@ export class Occupants {
     const old=this.pausedPicture;
     if(_dt===0){
       const from=visibleFloors?.[0],to=visibleFloors?.[1];
-      const same=!!old&&old.stamp===this.stamp&&old.tick===tick&&old.showAll===showAll&&old.from===from&&old.to===to;
+      const same=!!old&&old.stamp===this.stamp&&old.tick===tick&&old.showAll===showAll&&old.from===from&&old.to===to&&old.lights===lights;
       if(same&&old!.settled)return;
-      this.pausedPicture={stamp:this.stamp,tick,showAll,from,to,settled:same};
+      this.pausedPicture={stamp:this.stamp,tick,showAll,from,to,lights,settled:same};
     }else this.pausedPicture=undefined;
     this.count = 0;this.atTick=tick;this.doorDemand.clear();this.refreshChats(tick);
     let crowded=false;for(const p of this.people.values())if(p.journey.phase||p.local){
@@ -1129,7 +1129,13 @@ export class Occupants {
         this.floats[o+2]=p.x+Math.sin(p.heading)*step;this.floats[o+3]=p.z+Math.cos(p.heading)*step;
       }
       this.words[o+4]=id;const emotion=p.info>>>24&63;this.words[o+5]=(p.info&0xc0fff000)|((p.act&31|((emotion&7)<3?32:0))<<24)|turn|p.pose<<8;this.floats[o+6]=p.y;
-      const j=index*4;this.motion[j]=p.heading;this.motion[j+1]=emotion|(chat?(speaker?64:128):0)|(gazeByte<<8);this.motion[j+2]=packGait(p.gait,p.gait);this.motion[j+3]=p.stride;
+      // Sample the actor's physical room, not the eventual destination: a
+      // sleeper, a walker on the stairs, and a person cooking in another
+      // flat can be under different lamps in the same powered building.
+      const cell=lights?i.cellAt(p.x,p.z):-1;
+      const bit=cell<0?-1:Math.floor((p.y-i.b.y+.005)/FLOOR)*i.layer+cell;
+      const lit=bit>=0 && lights && (lights[bit>>>5] & (1<<(bit&31)));
+      const j=index*4;this.motion[j]=p.heading;this.motion[j+1]=emotion|(chat?(speaker?64:128):0)|(gazeByte<<8)|(lit?65536:0);this.motion[j+2]=packGait(p.gait,p.gait);this.motion[j+3]=p.stride;
     }
   }
 }

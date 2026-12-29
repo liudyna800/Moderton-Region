@@ -423,7 +423,11 @@ void main(){
  bool indoors=a_y>-900.;float y=indoors?a_y:ground(w)+kerb(w);v_glow=0.;
  bool army=anim==3||anim==6,duty=anim>=8&&anim<12,held=anim==12,down=anim==4||anim==5||held;
  if(u_class<2){
-  v_glow=indoors?u_lamp:u_big>1.?.55:0.;
+  // Indoor motion bit 16 is sampled from the same module lamp mask
+  // that lights the room and its exterior windows. Preserve the previous
+  // no-lamp ambient, other actor classes, mood, gaze and model detail.
+  bool roomLit=u_motionMode!=2||(uint(a_motion.y+.5)&65536u)!=0u;
+  v_glow=indoors?(roomLit?u_lamp:.05):u_big>1.?.55:0.;
   float moved=distance(a_move.xy,a_move.zw);
   float gait=step(.004,moved);
   if(u_motionMode!=0){uint packedGait=uint(a_motion.z+.5);gait=mix(float(packedGait&255u)/255.,float(packedGait>>8u&255u)/255.,u_motionMode==1?u_alpha:1.);}

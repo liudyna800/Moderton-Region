@@ -2023,15 +2023,13 @@ impl World {
         if self.service_pedestrian_ahead(old,yaw,(t.x,t.z),t.yaw,half) {
             (t.x,t.z,t.next,t.yaw,t.v)=(old.0,old.1,next,yaw,0.0);t.wait=held.saturating_add(1);return false;
         }
-        // Frontier construction depends on the legacy low-speed recovery while its roads are still being laid.
-        if self.frontier && squeeze && !waiting_signal {
-            t.wait=SQUEEZE;
-            if (t.x-old.0).hypot(t.z-old.1)>0.01 && near.iter().all(|c|gap(now,c)>=2.0){t.wait=0;}
-            return t.next as usize>=t.way.len();
-        }
-        // A long jam can cancel a trip, but must not disable the final body check.
-        // Keep the wait counter growing when blocked so dispatch eventually replans it.
-        if self.service_body_blocked(t,old,yaw,(t.x,t.z),t.yaw) || near.iter().any(|c| {
+        // The frontier's low-speed crawl may use a smaller *extra* buffer
+        // than the normal road follower. It must still stop for the exact
+        // swept chassis, just as it stops for pedestrians above. Keep the
+        // real wait growing while physically blocked so a saved trip can
+        // eventually use its normal safe interruption instead of clipping.
+        let frontier_crawl=self.frontier && squeeze && !waiting_signal;
+        if self.service_body_blocked(t,old,yaw,(t.x,t.z),t.yaw) || !frontier_crawl && near.iter().any(|c| {
             let next = gap(now, c);
             next < 1.9 && next + 0.001 < gap(was, c)
         }) {
@@ -2041,6 +2039,7 @@ impl World {
         }
         if squeeze&&!waiting_signal {
             if (t.x-old.0).hypot(t.z-old.1)>0.01 && near.iter().all(|c|gap(now,c)>=2.0){t.wait=0;}
+            else if frontier_crawl{t.wait=SQUEEZE;}
             else{t.wait=held.saturating_add(1);}
         }
         t.next as usize >= t.way.len()
@@ -2844,8 +2843,15 @@ impl World {
             let (sin,cos)=t.yaw.sin_cos();
             let mut ends=Vec::with_capacity(5);
             if dist>12. {
-                ends.push((a.0+(rear.0-a.0)*8./dist,a.1+(rear.1-a.1)*8./dist));
-            }else{
+                let via=(a.0+(rear.0-a.0)*8./dist,a.1+(rear.1-a.1)*8./dist);
+                // A long pickup can approach the van from the front. Its
+                // straight intermediate waypoint may then be inside the
+                // chassis. No amount of detouring will reach a solid point.
+                // If the real loading positions are in the searched area,
+                // plan to them instead. Never relax the three body sweeps.
+                if dist+3.>radius || clear(via,via){ends.push(via);}
+            }
+            if ends.is_empty(){
                 for (across,back) in [(0.,0.),(0.,0.6),(0.7,0.85),(-0.7,0.85),(0.,1.1)]{
                     ends.push((rear.0+cos*across-sin*back,rear.1-sin*across-cos*back));
                 }
@@ -3644,6 +3650,109 @@ mod sidewalk_tests {
     fn parked_scene(duty:Duty,id:u32,road:u32,base:Handle,target:Handle,at:(f32,f32),yaw:f32)->Trip {
         Trip{id,duty,phase:Work,base,target,crew:vec![],road,aim:at,way:vec![],next:0,x:at.0,z:at.1,yaw,
             bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0}
+    }
+
+    #[test]
+    fn frontier_slow_crawl_still_passes_a_physically_clear_tight_lane(){
+        let mut w=World::new(64,7);
+        w.frontier=true;w.cfg.auto_war=false;
+        w.draw_road(10,20,50,20);w.roads.rebuild(&w.map);
+        let cell=w.map.idx(25,20).unwrap();
+        let (x,z)=w.map.center(cell);
+        let yaw=std::f32::consts::FRAC_PI_2;
+        // Actual half-widths .89 + .97 = 1.86m: a narrow but physically
+        // clear 1.88m separation. The normal rounded follow buffer is
+        // 1.9m; frontier creep should keep working without ignoring bodies.
+        let obstacle=parked_scene(Police,18,cell as u32,0,0,(x,z+LANE+1.88),yaw);
+        let mut truck=parked_scene(Loader,19,cell as u32,0,0,(x-3.,z+LANE),yaw);
+        truck.phase=Back;truck.wait=SQUEEZE;truck.way=vec![(x+12.,z+LANE)];truck.next=0;
+        let mut minimum=f32::MAX;
+        for _ in 0..300 {
+            w.tick+=1;w.survey(std::slice::from_ref(&obstacle));
+            let old=(truck.x,truck.z);let done=w.steer(&mut truck,World::speed(Loader));
+            let step=(truck.x-old.0).hypot(truck.z-old.1);
+            assert!(step<=World::speed(Loader)+0.001);
+            let gap=rectangle_gap(&World::service_body(&truck,(truck.x,truck.z),truck.yaw),&w.services.cars[0]);
+            minimum=minimum.min(gap);assert!(gap>=-0.0002);
+            if done{break;}
+        }
+        assert_eq!((truck.x,truck.z),(x+12.,z+LANE));
+        assert!((0.018..0.022).contains(&minimum),"tight but positive gap {minimum}");
+    }
+
+    fn frontier_blocked_return(duty:Duty,base_kind:u8){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        w.cfg.auto_war=false;w.cfg.auto_growth=false;w.frontier=true;
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.draw_road(32,18,32,26);w.roads.rebuild(&w.map);
+        let depot=w.place(base_kind,52,21,1,1.).unwrap();
+        let road=w.map.idx(15,20).unwrap() as u32;let (sx,sz)=w.map.center(road as usize);
+        let mut van=parked_scene(duty,17,road,depot,0,(sx,sz+KERB),std::f32::consts::FRAC_PI_2);
+        for k in 0..2 {
+            let i=w.spawn(1,25.,true,k+100).unwrap();w.people[i].state=State::Transit;
+            w.people[i].job=depot;van.crew.push(Hand{who:w.ph(i),..Hand::default()});
+        }
+        let patient=if duty==Medic {
+            let i=w.spawn(1,30.,true,88).unwrap();w.people[i].health=0.41;w.people[i].state=State::Transit;Some(i)
+        }else{None};
+        van.target=patient.map_or(depot,|i|w.ph(i));van.load=if duty==Medic{1}else{4};
+        let (target,cargo)=(van.target,van.load);w.drive_back(&mut van);
+        assert_eq!(van.phase,Back);
+        let cell=w.map.idx(32,20).unwrap();let center=w.map.center(cell);
+        // A municipal supply truck has stopped in a crossing ahead. Its side
+        // sits across the route; unlike a parallel kerb van it cannot be passed.
+        let truck=parked_scene(Supply,29,cell as u32,depot,0,center,0.);
+        let mut reached_squeeze=false;let mut last_moved=0;let mut closest=f32::MAX;
+        for t in 0..900 {
+            w.tick+=1;w.survey(std::slice::from_ref(&truck));
+            let old=(van.x,van.z);let old_yaw=van.yaw;
+            assert!(w.advance_trip(&mut van),"cannot finish while crossing is obstructed");
+            assert!((van.x-old.0).hypot(van.z-old.1)<=World::speed(duty)+0.001);
+            for f in [0.25,0.5,0.75,1.0] {
+                let pose=(old.0+(van.x-old.0)*f,old.1+(van.z-old.1)*f);
+                let a=World::service_body(&van,pose,old_yaw+(van.yaw-old_yaw)*f);
+                let gap=rectangle_gap(&a,&w.services.cars[0]);
+                closest=closest.min(gap);
+                assert!(gap>=-0.0002,"van drove into the occupied crossing at tick {t}, waited {}, gap {gap:.4}",van.wait);
+            }
+            if van.wait>=SQUEEZE {
+                reached_squeeze=true;
+            }
+            if (van.x-old.0).hypot(van.z-old.1)>0.001{last_moved=t;}
+            if t==500{
+                w.services.fleet.push(van);let save=w.save();w=World::load(&save).unwrap();
+                van=w.services.fleet.pop().unwrap();assert_eq!(van.target,target);assert_eq!(van.load,cargo);
+            }
+        }
+        assert!(reached_squeeze && van.phase==Back);
+        if let Some(i)=patient{assert_eq!(w.people[i].state,State::Transit);}
+        assert!(last_moved<850 && van.v==0. && van.x<center.0 && closest<2.0, "stops physically short of the truck");
+        assert_eq!(w.services.treated,0);
+        let mut moved=0.;let mut arrived=false;
+        for _ in 0..1400 {
+            w.tick+=1;w.survey(&[]);
+            let old=(van.x,van.z);let keep=w.advance_trip(&mut van);
+            let step=(van.x-old.0).hypot(van.z-old.1);assert!(step<=World::speed(duty)+0.001);moved+=step;
+            if !keep{arrived=true;break;}
+        }
+        assert!(arrived&&moved>200.);
+        if let Some(i)=patient {
+            assert_eq!(w.services.treated,1);assert_eq!(w.people[i].place,depot);assert_eq!(w.people[i].act,Act::Heal);
+        }else{
+            assert_eq!(w.services.dumped,cargo);assert_eq!(w.services.filled.get(&depot),Some(&cargo));
+        }
+        eprintln!("{duty:?} stayed at least {closest:.4}m clear; delivered its load, {moved:.2}m farther after the crossing reopened");
+    }
+
+    #[test]
+    fn frontier_ambulance_waits_for_a_blocking_van_then_finishes_its_real_trip(){
+        frontier_blocked_return(Medic,HOSPITAL);
+    }
+
+    #[test]
+    fn frontier_refuse_truck_never_pushes_through_a_crossing_vehicle(){
+        frontier_blocked_return(Haul,DUMP);
     }
 
     #[test]

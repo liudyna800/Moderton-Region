@@ -240,3 +240,32 @@ test('free camera pinch distance is independent of event subdivision and reversi
  const a=run([300]),b=run([225,250,275,300]);
  assert.ok(Math.hypot(...a.map((v,i)=>v-b[i]))<1e-7,'same pinch should move equally at different event rates');
 });
+
+test('browser shortcuts and focused text fields do not keep moving the game camera',()=>{
+ const {controls,handlers}=fixture();
+ class Element {
+  constructor(tag){this.tag=tag;}
+  matches(selector){return selector.split(',').includes(this.tag);}
+  closest(selector){return this.matches(selector)?this:null;}
+ }
+ globalThis.HTMLElement=Element;
+ const canvas=new Element('canvas'),input=new Element('input');
+ const press=(code,target=canvas,modifiers={})=>handlers.get('keydown')({code,target,preventDefault(){},...modifiers});
+ press('KeyW');
+ assert.equal(controls.held('KeyW'),true);
+ handlers.get('focusin')?.({target:input});
+ assert.equal(controls.held('KeyW'),false,'opening a text input must stop held movement');
+ press('KeyW',input);
+ assert.equal(controls.held('KeyW'),false);
+ press('KeyA',canvas,{ctrlKey:true});
+ assert.equal(controls.held('KeyA'),false,'browser select all must not strafe');
+ press('KeyS',canvas,{metaKey:true});
+ assert.equal(controls.held('KeyS'),false,'browser save must not reverse camera');
+ press('ArrowLeft',canvas,{altKey:true});
+ assert.equal(controls.held('ArrowLeft'),false,'browser back must not pan');
+ press('KeyW');
+ press('ControlLeft',canvas,{ctrlKey:true});
+ assert.equal(controls.held('KeyW'),false,'starting a shortcut clears held movement');
+ press('KeyD');
+ assert.equal(controls.held('KeyD'),true,'ordinary movement remains active');
+});

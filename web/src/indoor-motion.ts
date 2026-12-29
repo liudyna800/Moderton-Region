@@ -32,6 +32,13 @@ export function withDoorStops(points:IndoorPoint[],leaves:Leaf[],base:number):In
   }
   doorLegs.set(out,marks);return out;
 }
+/** A new immutable building snapshot may replace leaf objects without
+ * changing their geometry. Keep the path and its arc-length timing. */
+export function rebindRouteLeaves(points:IndoorPoint[],replacements:ReadonlyMap<Leaf,Leaf>):void {
+  for(const mark of doorLegs.get(points)?.values()??[]){
+    const leaf=replacements.get(mark.leaf);if(leaf)mark.leaf=leaf;
+  }
+}
 // Routes are immutable while a journey is active. Cache arc lengths, not one array per NPC per frame.
 const measures=new WeakMap<IndoorPoint[],{ends:Float64Array,total:number}>();
 function measure(points:IndoorPoint[]) {

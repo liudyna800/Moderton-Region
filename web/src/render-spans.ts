@@ -63,11 +63,23 @@ export function visibleSpans(vp: Mat4, spans: Float32Array | undefined, count: n
   if (!spans?.length) return [{ at: 0, count }];
   const runs: DrawRange[] = [];
   let last: DrawRange | undefined;
-  for (let i = 0; i < spans.length; i += 6) {
-    if (!visible(vp, spans[i],spans[i+1],spans[i+2],spans[i+3],spans[i+4],spans[i+5])) continue;
-    const at = i / 6 * SPAN_VERTICES, n = Math.min(SPAN_VERTICES, count-at);
-    if (last && last.at + last.count === at) last.count += n;
-    else runs.push(last = {at, count:n});
+  if(spans.length>=288){
+    // Interior meshes may contain hundreds of span bounds; reuse the
+    // six double-precision frustum planes for this entire visibility pass.
+    const testBox=boxVisibility(vp);
+    for(let i=0;i<spans.length;i+=6){
+      if(!testBox(spans[i],spans[i+1],spans[i+2],spans[i+3],spans[i+4],spans[i+5]))continue;
+      const at=i/6*SPAN_VERTICES,n=Math.min(SPAN_VERTICES,count-at);
+      if(last&&last.at+last.count===at)last.count+=n;
+      else runs.push(last={at,count:n});
+    }
+  }else{
+    for (let i = 0; i < spans.length; i += 6) {
+      if (!visible(vp, spans[i],spans[i+1],spans[i+2],spans[i+3],spans[i+4],spans[i+5])) continue;
+      const at = i / 6 * SPAN_VERTICES, n = Math.min(SPAN_VERTICES, count-at);
+      if (last && last.at + last.count === at) last.count += n;
+      else runs.push(last = {at, count:n});
+    }
   }
   // When a highly fragmented mesh would require many draws, join runs
   // across the smallest invisible gaps. Joined groups are still legal.

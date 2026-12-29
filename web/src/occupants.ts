@@ -3,7 +3,7 @@ import type { Building } from './buildings';
 import type { MeshWriter } from './mesh';
 import { hash } from './math';
 import { CELL, OCCUPANT_WORDS } from './protocol';
-import { journeyFraction, sampleRoute, withDoorStops, routeLength, type Journey, type IndoorPoint } from './indoor-motion';
+import { journeyFraction, sampleRoute, withDoorStops, routeLength, rebindRouteLeaves, type Journey, type IndoorPoint } from './indoor-motion';
 import { SpotReservations } from './crowd';
 import { IndoorTraffic } from './indoor-traffic';
 import { angleDelta, turnToward, strideFactor, wrapAngle, packGait } from './citizen-motion';
@@ -131,18 +131,32 @@ export class Occupants {
     const previous=this.inside,affected=inside.navigationDefects()||!!previous?.navigationDefects();
     const moved = this.slot !== b.slot || this.inside?.b.handle !== b.handle, changed = this.inside !== inside;
     const bytesSame=(a?:Uint8Array,b?:Uint8Array)=>a===b||!!a&&!!b&&a.length===b.length&&a.every((v,k)=>v===b[k]);
-    const navChanged=changed&&(!previous||previous.b.floors!==b.floors||!bytesSame(previous.b.modules,b.modules)||!bytesSame(previous.b.scars,b.scars)||!bytesSame(previous.b.glass,b.glass)||!bytesSame(previous.b.works,b.works));
+    const navChanged=changed&&(!previous||previous.b.floors!==b.floors||previous.b.x!==b.x||previous.b.z!==b.z||previous.b.y!==b.y||previous.b.w!==b.w||previous.b.d!==b.d||previous.b.side!==b.side||previous.b.style!==b.style||previous.b.kind!==b.kind||previous.b.seed!==b.seed||previous.b.progress!==b.progress||!bytesSame(previous.b.modules,b.modules)||!bytesSame(previous.b.scars,b.scars)||!bytesSame(previous.b.glass,b.glass)||!bytesSame(previous.b.works,b.works));
     if (moved) this.clear();
     this.slot = b.slot; this.inside = inside;
     this.atTick=tick;
     if(!immediate&&!changed&&!moved&&list.length===this.lastList.length&&list.every((n,k)=>n===this.lastList[k])&&
       !Array.from(this.people.values()).some(p=>p.routeBlocked&&tick>=(p.blockedRetry??0)))return;
     this.lastList=list;this.stamp++;
-    if(changed||moved)this.doors=inside.leaves(0,inside.top);
+    const sameGeometry=changed&&!moved&&!navChanged&&!affected;
+    if(changed||moved){
+      const old=this.doors;this.doors=inside.leaves(0,inside.top);
+      if(sameGeometry){
+        const key=(l:Leaf)=>l.floor+':'+l.cell+':'+l.side;
+        const by=new Map(this.doors.map(l=>[key(l),l])), replacements=new Map<Leaf,Leaf>();
+        for(const leaf of old){const next=by.get(key(leaf));if(next){next.open=leaf.open;replacements.set(leaf,next);}}
+        for(const p of this.people.values()){
+          rebindRouteLeaves(p.route,replacements);
+          if(p.local)rebindRouteLeaves(p.local.route,replacements);
+          if(p.cursor)rebindRouteLeaves(p.cursor.route,replacements);
+        }
+        for(const [leaf,id] of [...this.doorOwners]){this.doorOwners.delete(leaf);const next=replacements.get(leaf);if(next)this.doorOwners.set(next,id);}
+      }
+    }
     // Release assignments before placing new arrivals, so departed people do not reserve furniture.
     const ids = new Set<number>(); for(let k=0;k<list.length;k+=OCCUPANT_WORDS) ids.add(list[k]);
     for(const id of this.people.keys()) if(!ids.has(id)){this.people.delete(id);this.taken.release(id);}
-    if(changed) this.taken.clear();
+    if(changed&&!sameGeometry) this.taken.clear();
     const floats = new Float32Array(list.buffer,list.byteOffset,list.length);
     // During new paused placements, reservations cover task destinations as
     // well as actual bodies. Build the real position index once per such sync.
@@ -220,7 +234,7 @@ export class Occupants {
           p.act=act;p.info=info;p.journey=j;p.seen=this.stamp;
           continue;
         }
-        if(changed) {
+        if(changed&&!sameGeometry) {
           const same=inside.spotsOnFloor(p.spot.floor).filter(s=>s.cell===p!.spot.cell&&s.use===p!.spot.use).sort((a,b)=>Math.hypot(a.x-p!.spot.x,a.z-p!.spot.z)-Math.hypot(b.x-p!.spot.x,b.z-p!.spot.z))[0];
           const unsafe=inside.requiresFit(act)&&!inside.fit(p.spot.cell,p.spot.floor);
           if(unsafe&&!j.phase){
@@ -242,7 +256,7 @@ export class Occupants {
               c.laneChoice=undefined;c.laneUntil=undefined;c.waiting=0;c.retry=undefined;
             }
           }
-          if(!was || !p.route.length || changed) {
+          if(!was || !p.route.length || changed&&!sameGeometry) {
             const route=!was && j.phase!==1 && p.path.length ? this.doorRouteAt(p) : this.doorRoute(p.spot);
             if(route.length&&route!==p.route){p.route=route;p.cursor={route,fraction:j.phase===1?j.from:1,tick,offset:0};}
             p.local=undefined;

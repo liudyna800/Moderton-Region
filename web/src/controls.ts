@@ -74,8 +74,17 @@ export class Controls {
       if (!(r.width > 0 && r.height > 0)) return;
       this.zoom(Math.exp(clamp(e.deltaY, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
     }, { passive: false });
+    const editing = (target: EventTarget | null): boolean =>
+      target instanceof HTMLElement && (target.matches('input,select,textarea') || target.isContentEditable);
+    // Focus may move from the map to a search field while a movement key
+    // is held. Stop only keyboard input, leaving any touch gesture intact.
+    const stopKeys = (): void => { this.keys.clear(); this.yawTarget = null; };
+    addEventListener('focusin', (e) => { if (editing(e.target)) stopKeys(); });
     addEventListener('keydown', (e) => {
-      if (!this.enabled || e.target instanceof HTMLElement && (e.target.matches('input,select,textarea') || e.target.isContentEditable)) return;
+      if (!this.enabled) return;
+      // Ctrl/Cmd/Alt shortcuts belong to the browser or focused controls,
+      // not the city camera (e.g. Ctrl+A, Ctrl+S or Alt+Left).
+      if (editing(e.target) || e.ctrlKey || e.metaKey || e.altKey) { stopKeys(); return; }
       // Preserve the browser's native Space activation on focused HUD buttons.
       if (e.code === 'Space' && e.target instanceof HTMLElement && e.target.closest('button')) return;
       if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();

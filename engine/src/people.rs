@@ -2224,6 +2224,13 @@ impl World {
                     break;
                 }
             }
+            // Earlier admissions may fill most of the cached candidates.
+            // Keep the inexpensive randomized selection in the common case,
+            // but don't miss a real vacancy solely because sampling failed.
+            if to == 0 {
+                to = c.stats.open_homes.iter().copied()
+                    .find(|&h| self.has_room(h)).unwrap_or(0);
+            }
         }
         if to != 0 {
             self.leave_home(i);

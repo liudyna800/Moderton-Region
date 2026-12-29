@@ -63,3 +63,32 @@ fn normal_six_city_generation_uses_residential_variety_without_losing_residents(
     assert!(kinds.len()>=8, "a six-city world should have a genuinely varied housing stock, got {kinds:?}");
     assert_eq!(w.people.iter().filter(|p|p.alive&&p.home!=0).count(),5400);
 }
+
+#[test]
+fn available_home_is_not_missed_by_random_sampling_of_cached_vacancies() {
+    let mut w=World::new(128,57);
+    w.map.kind.fill(terrain::GRASS);
+    w.map.height.fill(4.0);
+    let country=w.add_country().unwrap();
+    w.found_city(country,64,64,0).unwrap();
+    w.draw_road(5,20,120,20);
+    let homes:Vec<_>=(0..12).map(|j|w.place(HOUSE,8+j*8,21,0,1.0).unwrap()).collect();
+    for &h in &homes {
+        let b=w.b(h).unwrap();
+        let d=w.def(b);
+        let cap=d.housing as u32*b.floors as u32/d.floors.max(1) as u32;
+        w.b_mut(h).unwrap().residents=cap as u16;
+    }
+    w.cities[0].stats.open_homes=homes.clone();
+    let p=w.spawn(1,35.,true,3).unwrap();
+    // The cache may list recently occupied houses. Exactly one vacancy
+    // exists at any moment; a home search must not leave the resident homeless.
+    for &vacancy in &homes {
+        w.b_mut(vacancy).unwrap().residents-=1;
+        w.find_home(p);
+        assert_eq!(w.people[p].home,vacancy,"real vacancy must be selected");
+        assert!(!w.has_room(vacancy));
+        w.leave_home(p);
+        w.b_mut(vacancy).unwrap().residents+=1;
+    }
+}

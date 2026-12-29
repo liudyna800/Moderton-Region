@@ -1777,10 +1777,15 @@ impl World {
             Act::Study => self.people[i].skill = (self.people[i].skill + 0.002).min(2.0),
             Act::Heal => {
                 let lit = self.b(place).is_some_and(|b| b.powered);
+                // The meal is provided at the actual hospital, not drawn
+                // from the visitor's registered home-city warehouse.
+                let meal_city = self.b(place).map(|b| b.city)
+                    .filter(|&city| city != 0 && self.cities.get(city as usize-1).is_some_and(|c|c.alive))
+                    .unwrap_or(me_city);
                 let c = &mut self.people[i];
                 c.health = (c.health + if lit { 0.35 } else { 0.12 }).min(1.0);
                 let want = (c.hunger / 0.5).floor().min(4.0);
-                let fed = self.food_aid(me_city, want) as f32;
+                let fed = self.food_aid(meal_city, want) as f32;
                 self.people[i].hunger = (self.people[i].hunger - fed * 0.5).max(0.0);
             }
             _ => {}
@@ -2474,11 +2479,12 @@ impl World {
         self.part(i);
         self.leave(i);
         self.release_lane(i);
+        // Release the old admission while the resident is still a mover.
+        // Changing state first would lose the destination's cached count.
+        self.clear_destination(i);
         let c = &mut self.people[i];
         c.state = State::Possessed;
         c.ride = Ride::Foot;
-        c.path.clear();
-        c.goal = 0;
         c.front = 0;
         if inside {
             self.movers.push(i as u32);
@@ -2807,6 +2813,26 @@ mod route51_tests {
     }
 
     #[test]
+    fn taking_control_of_a_walking_resident_releases_their_inbound_place() {
+        let(mut w,i)=fixture();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let job=w.place(crate::catalog::kind::OFFICE,39,21,1,1.0).unwrap();
+        let from=w.map.idx(15,20).unwrap();let access=w.b(job).unwrap().access as usize;
+        let path=w.roads.route(&w.map,from,access).unwrap();
+        let (x,z)=w.map.center(from);
+        let c=&mut w.people[i];c.goal=job;c.act=Act::Work;c.ride=Ride::Foot;c.state=State::Moving;
+        c.path=path;c.leg=0;c.x=x;c.z=z+4.8;
+        let at=(c.x,c.z);
+        w.prepare_crowd();
+        assert_eq!(w.admissions.incoming.get(&job),Some(&1));
+        assert!(w.possess(w.ph(i)));
+        assert_eq!(w.people[i].state,State::Possessed);
+        assert_eq!((w.people[i].x,w.people[i].z),at);
+        assert_eq!(w.admissions.incoming.get(&job).copied().unwrap_or(0),0,
+            "player-controlled resident must no longer reserve the abandoned errand during this tick");
+    }
+
+    #[test]
     fn foot_search_never_promises_a_route_through_unwalkable_water() {
         let(mut w,_)=fixture();
         let from=w.map.idx(30,20).unwrap();
@@ -2929,5 +2955,55 @@ mod family_pantry67_tests {
         assert_eq!((w.people[mother].meals,w.people[child].meals),(9,16));
         let loaded=World::load(&w.save()).unwrap();
         assert_eq!((loaded.people[mother].meals,loaded.people[child].meals),(9,16));
+    }
+}
+
+#[cfg(test)]
+mod civilian_hospital_meal013_tests {
+    use super::*;
+    use crate::map::terrain;
+
+    #[test]
+    fn visiting_patient_eats_from_hospital_city_not_home_city() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.);
+        let country=w.add_country().unwrap();
+        w.found_city(country,24,24,0).unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        w.cfg.auto_growth=false;
+        w.cfg.auto_war=false;
+        w.draw_road(10,70,100,70);
+        w.roads.rebuild(&w.map);
+        let hospital=w.place(crate::catalog::kind::HOSPITAL,64,71,2,1.).unwrap();
+        let i=w.spawn(1,30.,true,1).unwrap();
+        w.put_inside(i,hospital,Act::Heal,600);
+        w.people[i].day=w.day();
+        w.people[i].hunger=1.5;
+        w.people[i].health=0.5;
+        w.cities[0].stock[FOOD]=0.;
+        w.cities[1].stock[FOOD]=20.;
+        assert_eq!(w.b(hospital).unwrap().city,2);
+        assert_eq!(w.people[i].city,1);
+        w.finish_activity(i);
+        assert_eq!(w.cities[0].stock[FOOD],0.);
+        assert_eq!(w.cities[1].stock[FOOD],17.);
+        assert!(w.people[i].hunger<0.1);
+        assert!(w.people[i].health>0.5);
+        let bytes=w.save();
+        let mut w=World::load(&bytes).unwrap();
+        assert_eq!(w.cities[0].stock[FOOD],0.);
+        assert_eq!(w.cities[1].stock[FOOD],17.);
+        assert!(w.people[i].hunger<0.1);
+        let stable=w.save();assert!(World::load(&stable).unwrap().save()==stable);
+        // The opposite shortage must not withdraw food from the home city
+        // when the hospital's own warehouse has no meals left.
+        w.people[i].hunger=1.5;
+        w.cities[0].stock[FOOD]=20.;
+        w.cities[1].stock[FOOD]=0.;
+        w.finish_activity(i);
+        assert_eq!(w.cities[0].stock[FOOD],20.);
+        assert_eq!(w.cities[1].stock[FOOD],0.);
+        assert_eq!(w.people[i].hunger,1.5);
     }
 }

@@ -482,3 +482,25 @@ fn spouse_can_use_the_other_family_car_when_own_driveway_is_closed() {
     assert_eq!((w.traffic.vehicles[own_id].x,w.traffic.vehicles[own_id].z),before);
     assert_eq!(w.traffic.vehicles[shared_id].owner,Owner::Citizen(bh));
 }
+
+#[test]
+fn spouse_can_use_nearby_family_car_when_own_car_is_far_away() {
+    let mut w=test_city();
+    let home=w.place(kind::HOUSE,21,21,1,1.0).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    let shared=w.place(PARKING,21,18,1,1.0).unwrap();
+    let own=w.place(PARKING,52,18,1,1.0).unwrap();
+    w.place(PARKING,39,18,1,1.0).unwrap();
+    let a=resident(&mut w,home);let b=resident(&mut w,home);
+    let (ah,bh)=(w.ph(a),w.ph(b));
+    w.people[a].spouse=bh;w.people[b].spouse=ah;
+    let own_id=w.add_vehicle(Owner::Citizen(ah),own).unwrap();
+    let shared_id=w.add_vehicle(Owner::Citizen(bh),shared).unwrap();
+    let before=(w.traffic.vehicles[own_id].x,w.traffic.vehicles[own_id].z);
+    w.go(a,work,Act::Work);
+    wait_until(&mut w,|w|w.active_car(ah)==Some(shared_id)||w.people[a].place==work);
+    assert_eq!(w.active_car(ah),Some(shared_id),"unused accessible family vehicle should be selected");
+    wait_until(&mut w,|w|w.people[a].place==work&&w.people[a].state==State::Inside);
+    assert_eq!((w.traffic.vehicles[own_id].x,w.traffic.vehicles[own_id].z),before);
+    assert_eq!(w.traffic.vehicles[shared_id].owner,Owner::Citizen(bh));
+}

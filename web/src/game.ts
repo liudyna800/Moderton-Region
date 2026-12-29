@@ -197,13 +197,22 @@ function followTrip(id: number): void {
 async function dispatcher(): Promise<void> {
   group('');
   const token = beginCard();
-  const s = await engine.describe(Subject.Services), list = trips().sort((a, b) => a.duty - b.duty);
-  if (token !== cardEpoch) return;
-  card('Службы города', [
-    ['Машин на выезде', num(list.length)], ['Завалов осталось', num(s.rubble)], ['Вывезено на свалку', num(s.dumped)], ['Спасено людей', num(s.rescued)],
-    ['Получили помощь врачей', num(s.treated)], ['Похоронено', num(s.buried)], ['Разобрано домов', num(s.demolished)], ['Рейсов с материалами', num(s.shipments)],
-  ], [{ label: 'Обновить', run: dispatcher }, ...list.slice(0, 40).map((t) => ({ label: t.label, run: () => followTrip(t.id) }))]);
-  $('#card').dataset.list = 'true'; $('#card').scrollTop = 0;
+  const action=(label:string,run:()=>unknown):Action=>({label,run:()=>token===cardEpoch?run():undefined});
+  const unavailable = ():void => {
+    if(token!==cardEpoch)return;
+    card('Службы города',[['Статус','Не удалось загрузить службы города']], [action('Повторить',dispatcher)]);
+  };
+  try {
+    const s = await engine.describe(Subject.Services);
+    if (token !== cardEpoch) return;
+    if (!s) return unavailable();
+    const list = trips().sort((a, b) => a.duty - b.duty);
+    card('Службы города', [
+      ['Машин на выезде', num(list.length)], ['Завалов осталось', num(s.rubble)], ['Вывезено на свалку', num(s.dumped)], ['Спасено людей', num(s.rescued)],
+      ['Получили помощь врачей', num(s.treated)], ['Похоронено', num(s.buried)], ['Разобрано домов', num(s.demolished)], ['Рейсов с материалами', num(s.shipments)],
+    ], [action('Обновить',dispatcher), ...list.slice(0, 40).map((t) => action(t.label,()=>followTrip(t.id)))]);
+    $('#card').dataset.list = 'true'; $('#card').scrollTop = 0;
+  } catch { unavailable(); }
 }
 $('#tracking').onclick=stopTracking;
 $('#dispatch').onclick=()=>void dispatcher();

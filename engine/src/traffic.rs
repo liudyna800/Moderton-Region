@@ -589,22 +589,28 @@ impl World {
                     car.trip.is_none() && car.bay.is_none_or(|bay| self.bay_road(bay).is_some())
                 })
         };
-        let Some(id) = idle(&h).or_else(|| idle(&self.people[i].spouse)) else {
-            return false;
-        };
-        let c = &self.people[i];
-        let car = &self.traffic.vehicles[id];
-        let start = (car.x, car.z);
-        let walk = distance((c.x, c.z), start);
-        if car.trip.is_some()
-            || self.age(c) < 18.0
-            || walk > REACH + 10.0
-            || walk > NEAR + 10.0 && walk * 2.0 > foot_distance as f32 * CELL
-            || foot_distance < 10 && (goal != c.home || foot_distance < 1)
-        {
-            return false;
+        // Availability of the driveway alone is insufficient: a car can
+        // still be too far away or disconnected from the intended trip.
+        // Try the other household car before falling back to walking.
+        let candidates = [idle(&h), idle(&self.people[i].spouse)];
+        for id in candidates.into_iter().flatten() {
+            let c = &self.people[i];
+            let car = &self.traffic.vehicles[id];
+            let start = (car.x, car.z);
+            let walk = distance((c.x, c.z), start);
+            if car.trip.is_some()
+                || self.age(c) < 18.0
+                || walk > REACH + 10.0
+                || walk > NEAR + 10.0 && walk * 2.0 > foot_distance as f32 * CELL
+                || foot_distance < 10 && (goal != c.home || foot_distance < 1)
+            {
+                continue;
+            }
+            if self.plan_drive(i, id, from, goal, false) {
+                return true;
+            }
         }
-        self.plan_drive(i, id, from, goal, false)
+        false
     }
 
     fn plan_drive(

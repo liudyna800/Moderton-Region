@@ -223,3 +223,20 @@ test('coincident pinch contacts do not snap the isometric camera around',()=>{
  fire('pointerup',2,110,90);
  fire('pointerup',1,100,100);
 });
+
+test('free camera pinch distance is independent of event subdivision and reversible',()=>{
+ const run=points=>{
+  const {controls,fire}=fixture(), camera=new Camera();
+  camera.mode='free';camera.eye=[100,200,100];camera.lookYaw=.3;camera.lookPitch=-.4;
+  controls.engine.camera=camera;
+  const initial=[...camera.eye];
+  fire('pointerdown',1,100,100);fire('pointerdown',2,200,100);
+  for(const x of points)fire('pointermove',2,x,100);
+  const end=[...camera.eye];
+  fire('pointermove',2,200,100);
+  assert.ok(Math.hypot(...camera.eye.map((v,i)=>v-initial[i]))<1e-7,'returning to initial separation must return the camera');
+  return end;
+ };
+ const a=run([300]),b=run([225,250,275,300]);
+ assert.ok(Math.hypot(...a.map((v,i)=>v-b[i]))<1e-7,'same pinch should move equally at different event rates');
+});

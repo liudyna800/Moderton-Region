@@ -1037,7 +1037,10 @@ export class Occupants {
     }
     if(crowded)this.prepareTraffic();
     for (const [id,p] of this.people) {
-      if(p.unplaced||!showAll&&!p.journey.phase&&!p.local)continue;
+      if(p.unplaced)continue;
+      // A full building may have stationary visitors waiting outdoors.
+      // Closing the interior must hide its rooms, not that exterior queue.
+      if(!showAll&&!p.journey.phase&&!p.local&&this.inside!.cellAt(p.x,p.z)>=0)continue;
       const oldHeading=p.heading,oldX=p.x,oldZ=p.z;
       let walking=false,waiting=false,opening=false;
       let travelling=false;

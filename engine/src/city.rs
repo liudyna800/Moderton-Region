@@ -783,15 +783,30 @@ impl World {
             }
             let from = self.people[i].city;
             let Some(country) = self.cities.get(from.wrapping_sub(1) as usize).map(|c| c.country) else { continue };
-            let to = (0..self.cities.len()).find(|&k| {
+            let to = (0..self.cities.len()).find_map(|k| {
                 let c = &self.cities[k];
-                k as u16 + 1 != from && c.alive && c.country == country && c.stats.open_homes.len() > 1 && c.stats.open_jobs.len() > 1
+                let city = k as u16 + 1;
+                if city == from || !c.alive || c.country != country || c.stats.open_homes.len() <= 1 || c.stats.open_jobs.len() <= 1 {
+                    return None;
+                }
+                // The availability snapshot is shared by all residents;
+                // earlier moves may have taken its last actual room.
+                let vacancy = c.stats.open_homes.iter().copied().find(|&h| {
+                    self.b(h).is_some_and(|b| b.city == city) && self.has_room(h)
+                })?;
+                Some((k, vacancy))
             });
-            if let Some(k) = to {
+            if let Some((k, vacancy)) = to {
                 self.leave_home(i);
                 self.quit_job(i);
                 self.people[i].city = k as u16 + 1;
                 self.find_home(i);
+                // Preserve ordinary family-first selection. If all four
+                // sampled homes were full, use the confirmed vacant home.
+                if self.people[i].home == 0 {
+                    self.people[i].home = vacancy;
+                    self.b_mut(vacancy).expect("checked vacancy").residents += 1;
+                }
                 self.find_job(i);
             }
         }
@@ -857,6 +872,50 @@ impl World {
 #[cfg(test)]
 mod civilian_migration82_tests {
     use super::*;
+
+    #[test]
+    fn migration_retains_current_house_when_cached_destination_vacancies_are_full() {
+        let mut w=World::new(128,93);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        assert_eq!(w.found_city(country,32,32,0),Some(1));
+        assert_eq!(w.found_city(country,88,88,0),Some(2));
+        w.cfg.auto_growth=false;
+        w.cfg.auto_war=false;
+        w.draw_road(12,20,36,20);
+        w.draw_road(60,70,112,70);
+        let old=w.place(HOUSE,20,21,2,1.).unwrap();
+        let homes=[w.place(HOUSE,68,71,2,1.).unwrap(),w.place(HOUSE,76,71,2,1.).unwrap()];
+        let jobs=[w.place(OFFICE,84,71,2,1.).unwrap(),w.place(OFFICE,96,71,2,1.).unwrap()];
+        for h in jobs { w.found_company(slot(h),0); }
+        let adult=w.spawn(1,35.,true,3).unwrap();
+        w.people[adult].home=old;
+        w.b_mut(old).unwrap().residents=1;
+        // The city's cached lists have not been refreshed since its homes
+        // filled during ordinary admissions.
+        w.cities[1].stats.open_homes=homes.to_vec();
+        w.cities[1].stats.open_jobs=jobs.to_vec();
+        for h in homes {
+            let b=w.b(h).unwrap();
+            let d=w.def(b);
+            let cap=d.housing as u32*b.floors as u32/d.floors.max(1) as u32;
+            w.b_mut(h).unwrap().residents=cap as u16;
+        }
+        for _ in 0..256 { w.migrate(); }
+        assert_eq!(w.people[adult].city,1,"don't migrate to a full destination");
+        assert_eq!(w.people[adult].home,old);
+        assert_eq!(w.b(old).unwrap().residents,1);
+        // Release one real home. Migration is now allowed, even if
+        // the other listed vacancy still contains no available room.
+        w.b_mut(homes[1]).unwrap().residents-=1;
+        for _ in 0..256 { w.migrate(); }
+        assert_eq!(w.people[adult].city,2);
+        assert_eq!(w.people[adult].home,homes[1]);
+        assert_eq!(w.b(old).unwrap().residents,0);
+        let loaded=World::load(&w.save()).unwrap();
+        assert_eq!(loaded.people[adult].home,homes[1]);
+    }
 
     #[test]
     fn homeless_children_and_retirees_relocate_without_taking_jobs() {

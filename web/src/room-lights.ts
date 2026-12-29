@@ -42,14 +42,33 @@ export class RoomLights {
   invalidatePaused():void { if(this.pausedRoster){this.pausedRoster=undefined;this.pausedSources=undefined;} }
   update(roster:Uint32Array,buildings:ReadonlyMap<number,Building>, flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
     const groups=new Map<number,number[]>();
-    for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){
-      const slot=roster[k];
-      let g=groups.get(slot);
-      if(!g){
-        if(slot>=SLOTS||!(flags[slot]&1)||!buildings.has(slot))continue;
-        groups.set(slot,g=[]);
+    // Consecutive records for one building can reuse the current group.
+    // For scattered packets keep the simple map loop. Inspect a bounded
+    // prefix to avoid paying an extra branch for every unrelated record.
+    let repeats=0,pairs=0;
+    for(let k=LIGHT_WORDS;k+LIGHT_WORDS<=Math.min(roster.length,192);k+=LIGHT_WORDS){
+      pairs++;if(roster[k]===roster[k-LIGHT_WORDS])repeats++;
+    }
+    if(repeats*2>pairs){
+      let previous=-1,g:number[]|undefined;
+      for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){
+        const slot=roster[k];
+        if(slot!==previous){
+          previous=slot;g=groups.get(slot);
+          if(!g&&slot<SLOTS&&(flags[slot]&1)&&buildings.has(slot))groups.set(slot,g=[]);
+        }
+        if(g)g.push(roster[k+1],roster[k+2]);
       }
-      g.push(roster[k+1],roster[k+2]);
+    }else{
+      for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){
+        const slot=roster[k];
+        let g=groups.get(slot);
+        if(!g){
+          if(slot>=SLOTS||!(flags[slot]&1)||!buildings.has(slot))continue;
+          groups.set(slot,g=[]);
+        }
+        g.push(roster[k+1],roster[k+2]);
+      }
     }
     let changed=false;
     const next=new Map<number,Entry>();

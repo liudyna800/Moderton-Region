@@ -117,11 +117,14 @@ export class Controls {
     const l = Math.max(1, Math.hypot(x, z)); return [x / l, z / l];
   }
 
-  private zoom(f: number, u: number, v: number): void {
+  private zoom(f: number, u: number, v: number, pinch = false): void {
     const { camera: c } = this.engine;
     if (c.mode === 'person') return;
     if (c.mode === 'free') {
-      const s = (1 - f) * 260, d = c.lookDirection();
+      // Use the logarithm of the scale ratio: adjacent pinch increments
+      // add to the same distance regardless of browser event batching,
+      // and reversing the gesture exactly reverses its camera movement.
+      const s = (pinch ? -Math.log(f) : 1 - f) * 260, d = c.lookDirection();
       c.eye = [c.eye[0] + d[0] * s, c.eye[1] + d[1] * s, c.eye[2] + d[2] * s];
       return;
     }
@@ -159,7 +162,7 @@ export class Controls {
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y);
-      if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
+      if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height, true);
       // Turning two fingers turns the city.
       // A coincident pair has no direction. Rebase when it separates,
       // rather than turning the city towards an arbitrary atan2(0, 0).

@@ -198,3 +198,21 @@ test('overlapping awake residents only check presence once for each already-lit 
  assert.ok(cells.size>0);assert.equal(calls,cells.size);
  for(let y=0;y<b.floors;y++)for(let c=0;c<i.layer;c++)assert.equal(at(actual,b,c,y),cells.has(y*i.layer+c));
 });
+
+test('consecutive resident records reuse group eligibility, but interleaved slots and restored power are still handled',()=>{
+ class CountedMap extends Map { hasCalls=0;has(k){this.hasCalls++;return super.has(k);} }
+ const world=new CountedMap([[1,make(1)],[2,make(2)]]),flags=new Uint8Array(4);flags.fill(1);
+ const records=[];
+ // Six runs, including a slot that is not yet streamed.
+ for(const slot of [1,3,2,3,1,2])for(let j=0;j<180;j++)records.push(...packet(slot,records.length+1,1,j%5,12));
+ const roster=Uint32Array.from(records),a=new RoomLights();
+ const before=a.update(roster,world,flags);assert.ok(before);
+ assert.equal(world.hasCalls,4,'two present groups and two missing runs, not one lookup per missing resident');
+ assert.equal(before.meta[3*4+3],0);
+ // Later frame: newly streamed slot and power change must invalidate eligibility.
+ world.set(3,make(3));flags[2]=0;world.hasCalls=0;
+ const after=a.update(roster,world,flags);assert.ok(after);assert.equal(world.hasCalls,2);
+ assert.equal(after.meta[2*4+3],0);assert.ok(after.meta[3*4+3]);
+ assert.deepEqual(after,new RoomLights().update(roster,world,flags));
+ flags[2]=1;assert.deepEqual(a.update(roster,world,flags),new RoomLights().update(roster,world,flags));
+});

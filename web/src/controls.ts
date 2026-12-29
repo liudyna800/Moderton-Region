@@ -56,7 +56,10 @@ export class Controls {
       this.beginPair();
       if (this.enabled && p && e.type === 'pointerup' && this.moved < 6 && this.lockMove < 6 && p.button === 0) {
         const r = c.getBoundingClientRect();
-        this.onTap(document.pointerLockElement === c ? 0.5 : (e.clientX - r.left) / r.width, document.pointerLockElement === c ? 0.5 : (e.clientY - r.top) / r.height);
+        if (document.pointerLockElement === c) { this.onTap(0.5, 0.5); return; }
+        if (!(r.width > 0 && r.height > 0)) return;
+        const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+        if (u >= 0 && u <= 1 && v >= 0 && v <= 1) this.onTap(u, v);
       }
     };
     c.addEventListener('pointerup', up);
@@ -68,6 +71,7 @@ export class Controls {
       if (!this.enabled) return;
       e.preventDefault();
       const r = c.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return;
       this.zoom(Math.exp(clamp(e.deltaY, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
     }, { passive: false });
     addEventListener('keydown', (e) => {
@@ -145,12 +149,16 @@ export class Controls {
     if (document.pointerLockElement === canvas) { this.lockMove += Math.abs(e.movementX) + Math.abs(e.movementY); return look(e.movementX, e.movementY); }
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
+    const r = canvas.getBoundingClientRect();
+    // A resize can collapse the canvas while a contact is captured. End
+    // that gesture instead of dividing by zero or painting outside the map.
+    if (!(r.width > 0 && r.height > 0 && canvas.clientHeight > 0)) { this.reset(); return; }
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
     p.x = e.clientX; p.y = e.clientY;
     this.moved += Math.abs(dx) + Math.abs(dy);
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
-      const d = Math.hypot(a.x - b.x, a.y - b.y), r = canvas.getBoundingClientRect();
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
       if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
       // Turning two fingers turns the city.
       const angle = Math.atan2(b.y - a.y, b.x - a.x);
@@ -161,7 +169,7 @@ export class Controls {
       return;
     }
     if (this.pointers.size > 2) return;
-    if (!this.multiGesture && this.brush && p.button === 0 && c.mode !== 'person') { const r = canvas.getBoundingClientRect(); return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
+    if (!this.multiGesture && this.brush && p.button === 0 && c.mode !== 'person') { return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
     if (c.mode === 'person' || c.mode === 'free') return e.pointerType === 'touch' ? look(dx * 1.6, dy * 1.6) : look(dx, dy);
     if (p.button === 2 && c.mode === 'iso') {
       this.yawTarget = null;

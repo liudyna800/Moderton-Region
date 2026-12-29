@@ -556,13 +556,19 @@ function endTalk(notify = true): void {
   talkingTo = speaker = 0;
 }
 async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promise<void> {
-  beginCard();
+  const cardToken = beginCard();
   const me = engine.controlling ? engine.followed_ : 0;
   if (me === id) return say('Нельзя разговаривать с собой');
   if (talkingTo !== id) endTalk();
   const token = ++talkSerial;
+  const stale = (): boolean => {
+    if (token !== talkSerial) return true;
+    if (cardToken === cardEpoch) return false;
+    endTalk();
+    return true;
+  };
   const p = await engine.describe(Subject.Citizen, id);
-  if (token !== talkSerial) return;
+  if (stale()) return;
   if (!p || p.state === 'Corpse' || p.health <= 0) { closeCard(); return say('С ним уже не поговорить'); }
   if (p.state === 'Hurt' || p.state === 'Transit') { closeCard(); return say('Сейчас он не может разговаривать'); }
   if (p.act === 'Sleep') return say(`${p.name} спит, не стоит будить`);
@@ -571,7 +577,11 @@ async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promi
     const inside = engine.renderer.occupants.people.get(id);
     if (!inside) {
       const ok = await engine.command(25, me, id, 1200);
-      if (token !== talkSerial) { if (ok) void engine.command(25, me, 0).catch(report); return; }
+      if (token !== talkSerial || cardToken !== cardEpoch) {
+        if (ok) void engine.command(25, me, 0).catch(report);
+        if (token === talkSerial) endTalk(!ok);
+        return;
+      }
       if (!ok) { closeCard(); return say('Подойди ближе: житель ушёл или не может говорить'); }
       speaker = me;
     }
@@ -580,7 +590,7 @@ async function talk(id: number, topic: Topic = 'greet', said: Row[] = []): Promi
   const names = async (l: number[]): Promise<string> => (await Promise.all(l.filter(Boolean).map(who))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [job, family, friends] = await Promise.all([p.job ? engine.describe(Subject.Building, p.job) : null, names([p.spouse, p.mother, p.father]), names(p.friends)]);
   const current = await engine.describe(Subject.Citizen,id);
-  if (token !== talkSerial) return;
+  if (stale()) return;
   if (!canSpeak(current)) { closeCard(); return say('Разговор прерван: житель недоступен'); }
   const reply = answer(topic, current, { job: job ? nameOfBuilding(job) ?? 'завод' : '', family, friends, aim: AIMS[p.aim] ?? 'жить спокойно' }, Math.floor(performance.now()));
   const rows: Row[] = [...said, ['Ты', ASK.find((a) => a[0] === topic)![1]], [p.name.split(' ')[0], reply]].slice(-8) as Row[];

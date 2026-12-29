@@ -2290,13 +2290,19 @@ impl World {
         let home=p.home;
         if home==0 {return;}
         let kin=if child {[p.mother,p.father]}else{[p.spouse,0]};
+        // Draw the remaining portion from the second parent if needed,
+        // without increasing the total three-meal sharing limit.
+        let mut remaining=3u8;
         for h in kin {
             if let Some(p)=self.p_mut(h).filter(|p|p.home==home&&p.state!=State::Corpse&&p.health>0.0) {
                 let reserve=if child{0}else{2};
-                let n=p.meals.saturating_sub(reserve).min(3);
-                if n>0 {p.meals-=n;self.people[i].meals=n;return;}
+                let n=p.meals.saturating_sub(reserve).min(remaining);
+                p.meals-=n;
+                remaining-=n;
+                if remaining==0 {break;}
             }
         }
+        self.people[i].meals=3-remaining;
     }
 
     // ---- daily life -----------------------------------------------------------------------
@@ -2531,6 +2537,32 @@ mod life50_tests {
         w.decide(i);
         assert_eq!(w.people[i].act,Act::Eat);
         assert!(w.people[i].goal==home||w.people[i].place==home);
+    }
+
+    #[test]
+    fn hungry_child_draws_both_household_pantries_up_to_three_meals() {
+        let mut w=civilian_city();
+        let child=w.spawn(1,10.,false,1200).unwrap();
+        let mother=w.spawn(1,32.,false,1200).unwrap();
+        let father=w.spawn(1,34.,true,1200).unwrap();
+        let home=w.people.iter().find(|p|p.home!=0).unwrap().home;
+        for i in [child,mother,father] {w.people[i].home=home;}
+        w.people[child].mother=w.ph(mother);
+        w.people[child].father=w.ph(father);
+        w.people[child].meals=0;
+        w.people[mother].meals=1;
+        w.people[father].meals=5;
+        w.share_meals(child);
+        assert_eq!((w.people[child].meals,w.people[mother].meals,w.people[father].meals),(3,0,3));
+        // A second request with an existing supply cannot transfer more.
+        w.share_meals(child);
+        assert_eq!((w.people[child].meals,w.people[mother].meals,w.people[father].meals),(3,0,3));
+        // Parents at another address cannot give food through this local sharing path.
+        w.people[child].meals=0;
+        w.people[mother].meals=1;
+        w.people[father].home=0;
+        w.share_meals(child);
+        assert_eq!((w.people[child].meals,w.people[mother].meals,w.people[father].meals),(1,0,3));
     }
 
     #[test]

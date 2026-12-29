@@ -148,3 +148,32 @@ test('a drag ending before a pointermove event is delivered cannot become a map 
  fire('pointerup',3,102,101);
  assert.deepEqual(taps,[[102/400,101/400]],'small tap jitter still selects');
 });
+
+test('a captured pointer released just outside the map does not select anything',()=>{
+ const {fire,taps}=fixture();
+ fire('pointerdown',1,1,100);
+ fire('pointerup',1,-1,100);
+ fire('pointerdown',2,399,100);
+ fire('pointerup',2,401,100);
+ assert.deepEqual(taps,[]);
+ fire('pointerdown',3,1,100);
+ fire('pointerup',3,2,100);
+ assert.deepEqual(taps,[[2/400,100/400]]);
+});
+
+test('a canvas hidden during held input does not produce invalid camera coordinates or taps',()=>{
+ const {fire,handlers,controls,camera,taps}=fixture();
+ controls.brush=null;
+ fire('pointerdown',1,100,100);
+ controls.engine.canvas.clientHeight=0;
+ controls.engine.canvas.getBoundingClientRect=()=>({left:0,top:0,width:0,height:0});
+ fire('pointermove',1,110,110);
+ assert.equal(camera.x,200);assert.equal(camera.z,200);
+ fire('pointerup',1,110,110);
+ fire('pointerdown',2,0,0);
+ fire('pointerup',2,0,0);
+ assert.deepEqual(taps,[]);
+ const before=camera.zoom;
+ handlers.get('wheel')({deltaY:120,clientX:0,clientY:0,preventDefault(){}});
+ assert.equal(camera.zoom,before);
+});

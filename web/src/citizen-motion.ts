@@ -1,12 +1,19 @@
 import { AGENT_WORDS, HEADER } from './protocol';
 export const TAU=Math.PI*2;
-export const angleDelta=(from:number,to:number):number=>((to-from+Math.PI)%TAU+TAU)%TAU-Math.PI;
-export const wrapAngle=(a:number):number=>((a%TAU)+TAU)%TAU;
+export function wrapAngle(a:number):number {
+  // Preserve the rounding of the old modulo expression, not just its
+  // mathematical value. Most character headings are already within one turn.
+  if(a>=0&&a<TAU){const sum=a+TAU;return sum>=2*TAU?0:sum-TAU;}
+  if(a<0&&a>-TAU){const sum=a+TAU;return sum>=TAU?0:sum;}
+  return ((a%TAU)+TAU)%TAU;
+}
+export const angleDelta=(from:number,to:number):number=>wrapAngle(to-from+Math.PI)-Math.PI;
 export function turnToward(from:number,to:number,dt:number,rate=5.8):number {
   const limit=Math.max(0,Math.min(.25,dt))*rate;
   return wrapAngle(from+Math.max(-limit,Math.min(limit,angleDelta(from,to))));
 }
-export const strideFactor=(child:boolean,run:boolean):number=>TAU/(child?(run?1.12:.83):(run?1.62:1.18));
+const STRIDE_CHILD_RUN=TAU/1.12,STRIDE_CHILD_WALK=TAU/.83,STRIDE_ADULT_RUN=TAU/1.62,STRIDE_ADULT_WALK=TAU/1.18;
+export const strideFactor=(child:boolean,run:boolean):number=>child?(run?STRIDE_CHILD_RUN:STRIDE_CHILD_WALK):(run?STRIDE_ADULT_RUN:STRIDE_ADULT_WALK);
 export const packGait=(a:number,b:number):number=>Math.round(Math.max(0,Math.min(1,a))*255)+256*Math.round(Math.max(0,Math.min(1,b))*255);
 export const unpackGait=(p:number):[number,number]=>[(p&255)/255,(p>>>8&255)/255];
 
@@ -41,12 +48,13 @@ export class CitizenMotion {
       const at=HEADER+k*AGENT_WORDS,id=words[at+4],slot=id&0xfffff,info=words[at+5],rawTarget=(info&255)/256*TAU,anim=info>>>8&15;
       this.grow(slot);
       const same=this.ids[slot]===id&&this.seen[slot]===serial-1;
-      const dx=floats[at+2]-floats[at],dz=floats[at+3]-floats[at+1],distance=Math.hypot(dx,dz);
+      const dx=floats[at+2]-floats[at],dz=floats[at+3]-floats[at+1],distance=dx===0&&dz===0?0:Math.hypot(dx,dz);
       const civilian=anim===0||anim===1;
       const moving=civilian&&distance>=.014;
+      const bearing=moving?Math.atan2(dx,dz):0;
       // When streaming a new or returning actor there is no previous visible
       // turn to preserve. Start aligned to actual motion, not its last step.
-      const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:moving?Math.atan2(dx,dz):rawTarget;
+      const old=same?this.from[slot]+(this.to[slot]-this.from[slot])*a:moving?bearing:rawTarget;
       const yaw=wrapAngle(old);
       // A heading field is the *last* simulation step. A 100ms snapshot
       // can contain several short avoidance steps, so face their net travel.
@@ -54,7 +62,6 @@ export class CitizenMotion {
       let target=rawTarget;
       if(same&&distance<.014&&(civilian||anim===2))target=this.to[slot];
       else if(civilian&&distance>=.014){
-        const bearing=Math.atan2(dx,dz);
         const prior=same?this.desired[slot]:bearing;
         const weight=Math.min(.88,.27+distance*5.2);
         target=wrapAngle(prior+angleDelta(prior,bearing)*weight);

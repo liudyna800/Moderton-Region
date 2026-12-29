@@ -182,10 +182,10 @@ export class Occupants {
         this.people.set(id,p);
         this.taken.reserve(id,spot);
         if((affected||apartmentOwner)&&!selected){p.routeBlocked=true;p.unplaced=j.phase!==1;p.noInitialPosition=p.unplaced;p.fresh=false;p.blockedRetry=tick+12;}
-        else if(!selected&&!j.phase){
+        else if(!selected&&j.phase<=1){
           // A full ordinary building may stream an exterior waiting body.
-          // Retry when indoor space frees instead of treating the queue
-          // position as its permanent activity destination.
+          // Retry when indoor space frees, including during arrival,
+          // instead of treating the queue as a permanent task destination.
           p.routeBlocked=true;p.fresh=false;p.blockedRetry=tick+12;
         }
         else if(j.phase){p.route=this.doorRoute(spot);if(p.route.length){const fraction=journeyFraction(j,tick),sample=sampleRoute(p.route,fraction,j.phase!==1);p.heading=sample.heading;[p.x,p.y,p.z]=sample.point;p.cursor={route:p.route,fraction,tick,offset:0};}

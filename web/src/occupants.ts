@@ -211,7 +211,7 @@ export class Occupants {
           const changedDirection=(was===1)!==(j.phase===1)||!was!==!j.phase;
           const changedPause=paused!==pausedExit(p.journey);
           const changedSchedule=scheduled!==scheduledExit(p.journey,tick)||scheduled&&j.start!==p.journey.start;
-          if(navChanged||p.routeBlocked&&tick>=(p.blockedRetry??0)||changedDirection||changedPause||changedSchedule||p.act!==act){
+          if(navChanged||p.routeBlocked&&tick>=(p.blockedRetry??0)||changedDirection||changedPause||changedSchedule||p.act!==act||newFlatDestination&&((p.info&4095)!==flat||p.journey.floor!==j.floor)){
             if(p.noInitialPosition)indexPlacement();
             this.recover(p,id,act,info,j);
             if(placementIndexed&&!p.unplaced)this.traffic.register(id,p);
@@ -389,7 +389,12 @@ export class Occupants {
       if(way.length)route=this.throughDoor(outside?way:[...way,...this.entrance().reverse()].reverse());
     }else{
       const old=p.spot,fit=old.floor<i.b.floors&&i.present(old.cell,old.floor)&&(!i.requiresFit(act)||i.fit(old.cell,old.floor))&&i.support(old.x,old.z,old.y)!==null;
-      const keep=p.act===act&&fit&&i.cellAt(old.x,old.z)>=0&&this.taken.free(old,id);
+      // A recovery cursor may outlive a household reassignment. Keep its
+      // old destination only when it still belongs to the assigned flat.
+      const flat=info&4095,privateHome=flat>0&&(i.b.style===1||i.b.style===2);
+      const assigned=privateHome?i.flatUnit(flat,j.floor):null,room=assigned?i.room(old.cell,old.floor):null;
+      const privateValid=!privateHome||!!assigned&&old.floor===assigned[0]&&!!room&&(room.unit<=0||room.unit===assigned[1]);
+      const keep=p.act===act&&fit&&privateValid&&i.cellAt(old.x,old.z)>=0&&this.taken.free(old,id);
       if(!j.phase&&!wasLocal&&keep&&Math.hypot(p.x-old.x,p.y-old.y,p.z-old.z)<.06){
         p.routeBlocked=false;p.unplaced=false;this.taken.reserve(id,old);return;
       }

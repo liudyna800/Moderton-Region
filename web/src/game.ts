@@ -242,10 +242,11 @@ async function house(id: number, focus = false): Promise<void> {
   const token = beginCard();
   const b = await engine.describe(Subject.Building, id);
   if (!b || token !== cardEpoch) return;
-  if (focus) {
-    const shape = engine.renderer.buildings.get(id & 0xfffff);
-    if (shape) look((shape.x + shape.w/2)*CELL, (shape.z + shape.d/2)*CELL);
-  }
+  // A new building may reuse a slot before its render update arrives.
+  // Do not focus or name it using the previous building's geometry.
+  const cached = engine.renderer.buildings.get(id & 0xfffff);
+  const shape = cached?.handle === id ? cached : undefined;
+  if (focus && shape) look((shape.x + shape.w/2)*CELL, (shape.z + shape.d/2)*CELL);
   const rows: Row[] = [['Этажей', `${b.floors}`], ['Внутри людей', `${b.occupants}`], ['Живёт', `${b.residents}`], ['Сотрудников', `${b.workers}`], ['Свет', b.powered ? 'есть' : 'нет']];
   if (b.workers && b.style > 2) rows.push(['Работает ночью', b.nights ? 'да, посменно' : b.locked ? 'нет, закрыто на ключ' : 'нет']);
   if (b.condemned) {
@@ -264,7 +265,7 @@ async function house(id: number, focus = false): Promise<void> {
   if (b.reactor) rows.push(['Температура реактора', `${Math.round(b.reactor.temp)}°`]);
   if (b.style === 29) rows.unshift(['Занято и забронировано', `${b.parking} из 14`]);
   if (b.style === 27 || b.style === 28) rows.unshift(['Машин в наличии', num(b.cars)]);
-  const parkName = b.style === 21 ? PARKS[hash(engine.renderer.buildings.get(id & 0xfffff)?.seed ?? 0) % 5] : null;
+  const parkName = b.style === 21 && shape ? PARKS[hash(shape.seed) % 5] : null;
   if (b.owner) rows.push(['Владелец', b.owner]);
   if (b.locked) rows.push(['Вход', 'Закрыто']);
   card(parkName ?? nameOfBuilding(b) ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : [], false,

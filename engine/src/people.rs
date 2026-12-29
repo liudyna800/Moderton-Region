@@ -2371,6 +2371,13 @@ impl World {
         let male = self.rng.chance(0.51);
         let Some(k) = self.spawn(city, 0.0, male, family) else { return };
         self.people[i].children += 1;
+        // Newborns count toward both parents' grocery target, just as
+        // children in initially populated households do.
+        if father != mother {
+            if let Some(p) = self.p_mut(father) {
+                p.children = p.children.saturating_add(1);
+            }
+        }
         self.people[k].mother = mother;
         self.people[k].father = father;
         self.people[k].has_car = false;
@@ -2537,6 +2544,32 @@ mod life50_tests {
         w.decide(i);
         assert_eq!(w.people[i].act,Act::Eat);
         assert!(w.people[i].goal==home||w.people[i].place==home);
+    }
+
+    #[test]
+    fn newborn_counts_toward_both_parents_household_grocery_target() {
+        let mut w=civilian_city();
+        let home=w.people.iter().find(|p|p.home!=0).unwrap().home;
+        let mother=w.spawn(1,31.,false,1201).unwrap();
+        let father=w.spawn(1,33.,true,1201).unwrap();
+        let mh=w.ph(mother);
+        let fh=w.ph(father);
+        w.people[mother].home=home;
+        w.people[father].home=home;
+        w.people[mother].spouse=fh;
+        w.people[father].spouse=mh;
+        let before=w.births;
+        w.birth(mother,fh,1201);
+        assert_eq!(w.births,before+1);
+        assert_eq!(w.people[mother].children,1);
+        assert_eq!(w.people[father].children,1,"the newborn is a dependant of both parents");
+        assert_eq!(w.grocery_target(mother),21);
+        assert_eq!(w.grocery_target(father),21);
+        let child=w.people.iter().find(|p|p.alive&&p.mother==mh&&p.father==fh).unwrap();
+        assert_eq!(child.home,home);
+        let loaded=World::load(&w.save()).unwrap();
+        assert_eq!(loaded.p(mh).unwrap().children,1);
+        assert_eq!(loaded.p(fh).unwrap().children,1);
     }
 
     #[test]

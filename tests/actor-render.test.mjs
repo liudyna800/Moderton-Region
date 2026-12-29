@@ -142,3 +142,31 @@ test('dense and sparse civilian runs preserve every packed attribute and motion 
   verify([0,1,2],true);
   batch.select(a,m,vp,.5,1,ground,[0,1,2]);assert.equal(batch.changed,false);
 });
+
+test('shared scalar plane coefficients retain exact reference selection across crowded cameras',()=>{
+  const [a,m]=frame([2200,3200,980,0]), f=new Float32Array(a.buffer), batch=new ActorBatch();
+  let seed=0x8421;
+  const rnd=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
+  for(let k=0;k<6380;k++){
+    const j=HEADER+k*AGENT_WORDS;f[j]=(rnd()-.5)*500;f[j+1]=(rnd()-.5)*500;
+    f[j+2]=f[j]+(rnd()-.5)*2;f[j+3]=f[j+1]+(rnd()-.5)*2;
+  }
+  const ground=(x,z)=>Math.sin(x*.02)*8+Math.cos(z*.031)*3;
+  for(let k=0;k<24;k++){
+    const alpha=rnd(),big=k%2?1:1.6,angle=rnd()*Math.PI*2;
+    const vp=mul(k%2?ortho(80+k*14,60+k*14,.1,400):perspective(.7+rnd(),1.4,.1,400),
+      lookTo([(rnd()-.5)*200,40+rnd()*80,(rnd()-.5)*200],[Math.cos(angle),-.65,Math.sin(angle)]));
+    const classes=k%3===0?[2]:k%3===1?[0,1,2]:[1];
+    batch.select(a,m,vp,alpha,big,ground,classes);
+    const p=[];
+    for(let l=0;l<6;l++){const j=l>>1,s=l&1?-1:1, nx=vp[3]+s*vp[j],ny=vp[7]+s*vp[4+j],nz=vp[11]+s*vp[8+j],d=Math.hypot(nx,ny,nz)||1;p.push([nx/d,ny/d,nz/d,(vp[15]+s*vp[12+j])/d]);}
+    const expected=[];
+    for(let i=0;i<6380;i++){
+      const c=i<2200?0:i<5400?1:2;if(!classes.includes(c))continue;
+      const j=HEADER+i*AGENT_WORDS,x=f[j]+(f[j+2]-f[j])*alpha,z=f[j+1]+(f[j+3]-f[j+1])*alpha,y=ground(x,z),r=c===2?3.4:3.5*big+.4;
+      if(!p.some(q=>q[0]*x+q[1]*y+q[2]*z+q[3]<-r))expected.push(i);
+    }
+    assert.equal(batch.total,expected.length);
+    for(let j=0;j<expected.length;j++){const i=expected[j];assert.deepEqual(batch.words.subarray(j*AGENT_WORDS,(j+1)*AGENT_WORDS),a.subarray(HEADER+i*AGENT_WORDS,HEADER+(i+1)*AGENT_WORDS));assert.deepEqual(batch.motion.subarray(j*4,j*4+4),m.subarray(i*4,i*4+4));}
+  }
+});

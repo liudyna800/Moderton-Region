@@ -7,10 +7,10 @@ import ts from 'typescript';
 const source=readFileSync(new URL('../web/src/atlas.ts',import.meta.url),'utf8');
 const code=ts.transpileModule(source.slice(source.indexOf('type Town')).replace('export function atlas','function atlas'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 function fixture(){
- const nodes=new Map(),calls=[],pending=[],updates=[],errors=[];
+ const nodes=new Map(),calls=[],pending=[],updates=[],errors=[],locations=[],towns=[];
  const make=()=>({hidden:false,textContent:'',value:'',style:{},dataset:{},children:[],scrollTop:0,onclick:null,
   setAttribute(){},append(b){this.children.push(b)},replaceChildren(){this.children=[]},querySelectorAll(){return this.children.filter(c=>c.tag==='button')},querySelector(){return this.children.find(c=>c.className==='searchEmpty')},
-  getContext(){return new Proxy({measureText:()=>({width:1})},{get:(t,k)=>t[k]??(()=>{})})}});
+  getBoundingClientRect(){return {left:10,top:20,width:100,height:100}},getContext(){return new Proxy({measureText:()=>({width:1})},{get:(t,k)=>t[k]??(()=>{})})}});
  const document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)},createElement:tag=>({...make(),tag}),hidden:false,pointerLockElement:null};
  const window={setInterval(){},addEventListener(){}};
  const Subject={Territories:1,World:2,City:3,Country:4};
@@ -18,9 +18,9 @@ function fixture(){
   calls.push([what,id]);return new Promise((resolve,reject)=>pending.push({what,id,resolve,reject}));
  }};
  const build=new Function('document','window','Subject','CELL','Path2D','console',code+';return atlas;');
- const map=build(document,window,Subject,12,class{moveTo(){}lineTo(){}},{error:e=>errors.push(e)})(engine,()=>{},()=>{},()=>{});
+ const map=build(document,window,Subject,12,class{moveTo(){}lineTo(){}},{error:e=>errors.push(e)})(engine,(x,z)=>locations.push([x,z]),id=>towns.push(id),()=>{});
  const el=id=>document.getElementById(id);el('atlas').hidden=false;
- return {map,el,engine,calls,pending,updates,errors,Subject};
+ return {map,el,engine,calls,pending,updates,errors,Subject,locations,towns};
 }
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
@@ -63,4 +63,39 @@ test('an incomplete map response is reported instead of leaving the atlas stuck 
  const retry=f.map.refresh();f.pending.shift().resolve(new Uint16Array([1,1,0,0]));await settle();
  f.pending.shift().resolve({cities:[],countries:[],population:0,buildings:0,companies:0});await retry;
  assert.match(f.el('mapStats').textContent,/Жителей 0/);
+});
+
+async function populated(f){
+ const query=f.map.refresh();f.pending.shift().resolve(new Uint16Array([1,1,0,0]));await settle();
+ f.pending.shift().resolve({cities:[0],countries:[0],population:120,buildings:40,companies:2});await settle();
+ f.pending.shift().resolve({id:0,name:'Джонсон',people:120,country:0,x:6,z:6});
+ f.pending.shift().resolve({id:0,name:'Модертон',capital:0});await query;
+}
+
+test('refresh temporarily disables stale atlas selections, including callbacks queued before refresh',async()=>{
+ const f=fixture();await populated(f);
+ const button=f.el('places').children.find(b=>b.textContent.includes('Джонсон'));
+ const oldClick=f.el('geo').onclick;
+ const refresh=f.map.refresh();
+ try {
+  assert.equal(button.disabled,true);
+  assert.equal(f.el('geo').onclick,null);
+  button.onclick();oldClick({clientX:35,clientY:45});
+  assert.deepEqual(f.locations,[]);assert.equal(f.el('atlas').hidden,false);
+ } finally { f.pending.shift().reject(new Error('temporary'));await refresh; }
+ await populated(f);f.el('places').children.find(b=>b.textContent.includes('Джонсон')).onclick();
+ assert.deepEqual(f.locations,[[6,6]]);assert.deepEqual(f.towns,[0]);
+});
+
+test('atlas clicks outside or at a collapsed map neither move camera nor close the atlas',async()=>{
+ const f=fixture();await populated(f);
+ const geo=f.el('geo');
+ geo.onclick({clientX:111,clientY:45});geo.onclick({clientX:9,clientY:45});
+ assert.deepEqual(f.locations,[]);assert.equal(f.el('atlas').hidden,false);
+ geo.getBoundingClientRect=()=>({left:10,top:20,width:0,height:0});
+ geo.onclick({clientX:10,clientY:20});
+ assert.deepEqual(f.locations,[]);assert.equal(f.el('atlas').hidden,false);
+ geo.getBoundingClientRect=()=>({left:10,top:20,width:100,height:100});
+ geo.onclick({clientX:35,clientY:45});
+ assert.deepEqual(f.locations,[[6,6]]);assert.deepEqual(f.towns,[0]);assert.equal(f.el('atlas').hidden,true);
 });

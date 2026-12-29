@@ -44,6 +44,13 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   async function refresh() {
     const token=++serial, n=r.size;
     if(!engine.active || !n || (panel.hidden && !enabled())) return;
+    if(!panel.hidden){
+      // Until new data arrives, the previous map is only a visual preview.
+      // Its city IDs and positions may no longer describe the live world.
+      canvas.onclick=null;
+      for(const b of el('places').querySelectorAll<HTMLButtonElement>('button')) b.disabled=true;
+      el('mapStats').textContent='Обновляю карту…';
+    }
     try {
       await refreshWorld(token,n);
     } catch (e) {
@@ -75,7 +82,7 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
     places.replaceChildren();
     function row(text:string,fn:()=>void, words:string, color?:string) {
       const b=document.createElement('button');
-      b.textContent=text; b.onclick=fn; b.dataset.search=words.toLocaleLowerCase('ru');
+      b.textContent=text; b.onclick=()=>{if(current()&&!panel.hidden)fn();}; b.dataset.search=words.toLocaleLowerCase('ru');
       if(color) b.style.color=color;
       places.append(b);
     }
@@ -138,9 +145,12 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
       }
     }
     canvas.onclick=e=>{
-      const box=canvas.getBoundingClientRect(), x=(e.clientX-box.left)*n/box.width,z=(e.clientY-box.top)*n/box.height;
+      if(!current() || panel.hidden) return;
+      const box=canvas.getBoundingClientRect();
+      if(!(box.width > 0 && box.height > 0)) return;
+      const x=(e.clientX-box.left)*n/box.width,z=(e.clientY-box.top)*n/box.height;
+      if(!(x >= 0 && z >= 0 && x < n && z < n)) return;
       visit(x*CELL,z*CELL);
-      if (x < 0 || z < 0 || x >= n || z >= n) return;
       const c=byId.get(grid[Math.floor(z)*n+Math.floor(x)]);
       if(c) void town(c.id);
     };

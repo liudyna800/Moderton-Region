@@ -85,6 +85,7 @@ export class ActorBatch {
       const length = Math.hypot(nx, ny, nz) || 1;
       p[at] = nx / length; p[at + 1] = ny / length; p[at + 2] = nz / length; p[at + 3] = (vp[15] + s * vp[12 + j]) / length;
     }
+    const a0=p[0],b0=p[1],c0=p[2],d0=p[3],a1=p[4],b1=p[5],c1=p[6],d1=p[7],a2=p[8],b2=p[9],c2=p[10],d2=p[11],a3=p[12],b3=p[13],c3=p[14],d3=p[15],a4=p[16],b4=p[17],c4=p[18],d4=p[19],a5=p[20],b5=p[21],c5=p[22],d5=p[23];
     let n = 0, first = 0;
     for (let k = 0; k < 3; k++) {
       const count = words[4 + k];
@@ -103,11 +104,11 @@ export class ActorBatch {
             y = ground(x, z);
             this.groundAlpha[index] = alpha; this.groundY[index] = y;
           }
-          let keep = true;
-          for (let q = 0; q < 24; q += 4) {
-            if (p[q] * x + p[q + 1] * y + p[q + 2] * z + p[q + 3] < -radius) { keep = false; break; }
-          }
-          if (!keep) continue;
+          // Planes are constant for this pass; keep their coefficients in
+          // scalar locals and short-circuit the six exact sphere tests.
+          if(a0*x+b0*y+c0*z+d0 < -radius || a1*x+b1*y+c1*z+d1 < -radius ||
+             a2*x+b2*y+c2*z+d2 < -radius || a3*x+b3*y+c3*z+d3 < -radius ||
+             a4*x+b4*y+c4*z+d4 < -radius || a5*x+b5*y+c5*z+d5 < -radius)continue;
           if (!this.changed && this.selection[n] !== index) this.changed = true;
           this.selection[n++] = index;
         }

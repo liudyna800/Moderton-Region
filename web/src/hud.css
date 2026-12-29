@@ -25,6 +25,16 @@ h1{letter-spacing:-.4px}h1 small{margin-left:6px;letter-spacing:0}
 #card{z-index:1;max-height:calc(100dvh - 161px);padding:16px}
 #body{bottom:calc(80px + var(--base))}
 #stick,#lift{bottom:calc(80px + var(--base))}
+/* Keep the release-body button clear of the large on-screen movement pad.
+ * On a narrow touch screen the centered button was partly covered by the
+ * later-painted stick, so a tap on "Отпустить жителя" moved the citizen. */
+@media(pointer:coarse){
+ [data-view=walk] #body{left:auto;right:max(18px,env(safe-area-inset-right));transform:none;
+  max-width:calc(100vw - max(18px,env(safe-area-inset-left)) - 124px - 10px - max(18px,env(safe-area-inset-right)))}
+ /* The view picker occupies the same control band. Its targets must not
+  * cover a movement control (or leave a held contact hidden underneath). */
+ body:has(#modes:not([hidden])) :is(#body,#stick,#lift){display:none}
+}
 [data-view=walk] [data-group],[data-view=watch] [data-group]{display:none}
 body:has(#tray:not([hidden])) :is(#stick,#lift){bottom:calc(155px + var(--base))}
 #note{top:74px;width:max-content}

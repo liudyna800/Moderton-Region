@@ -1325,7 +1325,7 @@ impl World {
                 Funeral | RoadBuild => 1,
                 _ => 2,
             } * kinds.iter().filter_map(|&k| bases.get(&(city,k))).map(Vec::len).max().unwrap_or(1);
-            let available = |h:Handle| {
+            let eligible = |h:Handle| {
                 let b=&self.buildings[slot(h)];
                 // Person and building handles live in separate arenas. Their
                 // numbers can match without the patient being the hospital.
@@ -1334,9 +1334,9 @@ impl World {
                         let minimum = if matches!(duty,Medic|Morgue|Funeral|RoadBuild) { 2 } else { 1 };
                         s.len() >= minimum
                     })
-                    && self.roads.net.get(b.access as usize)==Some(&net)
                     && streets.get(&(duty,b.city)).copied().unwrap_or(0)<limit(b.city)
             };
+            let available = |h:Handle| eligible(h) && self.roads.net.get(self.buildings[slot(h)].access as usize)==Some(&net);
             let distance = |h:Handle| {
                 let (x,z)=self.map.xz(self.buildings[slot(h)].access as usize);
                 (x-rx).abs()+(z-rz).abs()
@@ -1351,6 +1351,29 @@ impl World {
                 kinds.iter().find_map(|&kind|bases.get(&(city,kind))?.iter().copied()
                     .filter(|&h|available(h)).min_by_key(|&h|distance(h)))
             };
+            // The initial medical kerb was chosen from all completed
+            // clinics, before the actual shift and gate capacity were known.
+            // A clinic on that network may have no available pair while a
+            // team on another nearby, walkable street is free. Re-evaluate
+            // only an unassigned living patient, using the same eligibility
+            // rules after previous calls in this scan have reserved crews.
+            let (base,road) = if base.is_none() && duty==Medic {
+                let country=self.countries_of_city(city);
+                let staffed_nets:BTreeSet<_>=hospitals.iter().copied()
+                    .filter(|&(_,h,c,_)|Some(c)==country&&eligible(h))
+                    .map(|(_,_,c,n)|(c,n)).collect();
+                if staffed_nets.is_empty() {continue;}
+                let Some(alt)=self.medical_road(city,aim,Some(road),&staffed_nets) else{continue;};
+                let Some(alt_net)=self.roads.net.get(alt as usize).copied().filter(|&n|n!=0&&n!=net) else{continue;};
+                let (ax,az)=self.map.xz(alt as usize);
+                let fallback=hospitals.iter().copied()
+                    .filter(|&(_,h,c,n)|Some(c)==country&&n==alt_net&&eligible(h))
+                    .min_by_key(|&(bc,h,_,_)|{
+                        let (x,z)=self.map.xz(self.buildings[slot(h)].access as usize);
+                        (bc!=city,(x-ax).abs()+(z-az).abs())
+                    }).map(|(_,h,_,_)|h);
+                (fallback,alt)
+            } else {(base,road)};
             let Some(base)=base else{continue;};
             let out=streets.entry((duty,self.buildings[slot(base)].city)).or_default();
             *out += 1;

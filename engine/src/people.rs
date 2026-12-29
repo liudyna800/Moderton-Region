@@ -836,7 +836,18 @@ impl World {
                     if !self.frontier && (self.tick + i as u32) % 600 == 0 {
                         self.update_needs(i);
                         if self.people[i].health <= 0.0 { self.kill(i); }
-                        else if self.people[i].act != Act::Shelter && self.active_car(self.ph(i)).is_none() && (self.people[i].hunger > 1.8 || self.people[i].energy < 0.08) { self.part(i); self.decide(i); }
+                        else if self.people[i].act != Act::Shelter && self.active_car(self.ph(i)).is_none()
+                            && (self.people[i].hunger > 1.8 || self.people[i].energy < 0.08) {
+                            let c=&self.people[i];
+                            // Urgent needs still accumulate normally, but a new
+                            // destination can reverse the route in traffic.
+                            // Keep an active foot journey until the walker is
+                            // safely off the carriageway. The next ordinary
+                            // needs scan can reconsider it from the pavement.
+                            if c.ride!=Ride::Foot || c.goal==0 || !self.pedestrian_roadway((c.x,c.z)) {
+                                self.part(i); self.decide(i);
+                            }
+                        }
                     }
                     if self.people[i].alive && self.people[i].state == State::Moving { self.advance(i); }
                     matches!(self.people[i].state, State::Moving) || self.people[i].alive && self.people[i].state != State::Inside
@@ -1585,6 +1596,9 @@ impl World {
                 }
                 // Use the nearest useful entrance to the road network,
                 // rather than blindly taking the northern road first.
+                // Route refreshes a dirty graph, but this prefilter must
+                // choose the accessible street before it calls route.
+                self.roads.ensure_current(&self.map);
                 let goal_net=self.roads.net.get(access).copied().unwrap_or(0);
                 let (gx,gz)=self.map.center(access);
                 (0..4).filter_map(|d|self.map.step(k,d)).filter(|&j|self.map.road[j])

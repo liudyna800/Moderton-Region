@@ -186,3 +186,138 @@ fn unreachable_medical_bank_does_not_consume_crew_and_can_retry_after_reopening(
     }
     assert!(assigned,"the same resident must remain eligible when the local clinic reopens");
 }
+
+fn parallel_clinics(staffed_near:usize,staffed_far:usize)->(World,Handle,Handle,usize) {
+    let mut w=World::new(128,42);
+    w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+    let country=w.add_country().unwrap();
+    w.found_city(country,84,84,0).unwrap();
+    // Two quiet disconnected streets within walking distance of a patient.
+    w.draw_road(10,18,60,18);
+    w.draw_road(10,22,60,22);
+    w.roads.rebuild(&w.map);
+    let near=w.place(HOSPITAL,36,16,1,1.).unwrap();
+    let far=w.place(HOSPITAL,36,23,1,1.).unwrap();
+    w.roads.rebuild(&w.map);
+    assert_ne!(w.roads.net[w.b(near).unwrap().access as usize],w.roads.net[w.b(far).unwrap().access as usize]);
+    w.tick=9*w.hour_ticks();
+    for (base,seed,count) in [(near,100,staffed_near),(far,200,staffed_far)] {
+        for j in 0..count {
+            let i=w.spawn(1,30.,true,seed+j as u32).unwrap();
+            w.people[i].job=base;
+            w.put_inside(i,base,Act::Work,100_000);
+        }
+    }
+    let i=w.spawn(1,28.,true,300).unwrap();
+    let cell=w.map.idx(30,20).unwrap();
+    let at=w.map.center(cell);
+    w.people[i].state=State::Moving;w.people[i].ride=Ride::Foot;
+    (w.people[i].x,w.people[i].z)=(at.0,at.1-5.);
+    w.people[i].health=0.25;
+    w.collapse_person(i);
+    assert_eq!(w.people[i].state,State::Hurt);
+    let start=w.map.at(w.people[i].x,w.people[i].z).unwrap();
+    let close=w.nearest_road(w.people[i].x,w.people[i].z).unwrap();
+    assert_eq!(w.roads.net[close],w.roads.net[w.b(near).unwrap().access as usize]);
+    assert!(w.map.detour(start,close,1,2).is_some());
+    assert!(w.map.detour(start,w.map.idx(30,22).unwrap(),1,2).is_some());
+    (w,near,far,i)
+}
+
+#[test]
+fn ambulance_uses_staffed_street_when_nearer_clinic_cannot_send_medics() {
+    for staffed_near in [0,1] {
+        let (w,near,far,i)=parallel_clinics(staffed_near,4);
+        let h=w.ph(i);
+        let mut w=World::load(&w.save()).unwrap();
+        let mut assigned=false;let mut loaded=false;
+        for _ in 0..9000 {
+            w.tick+=1;w.update_people();w.update_services();
+            for t in w.services.fleet.iter().filter(|t|t.duty==Duty::Medic&&t.target==h){
+                assert_ne!(t.base,near);assert_eq!(t.base,far);
+                assigned=true;loaded|=t.load>0;
+            }
+            if loaded && w.people[i].state==State::Inside && w.people[i].place==far && w.people[i].act==Act::Heal {break;}
+        }
+        eprintln!("staff={staffed_near}: assigned={assigned} loaded={loaded} state={:?} health={}",w.people[i].state,w.people[i].health);
+        assert!(assigned&&loaded,"an available team on a different nearby street must not be ignored");
+        assert_eq!(w.people[i].place,far);
+        assert_eq!(w.people[i].act,Act::Heal);
+    }
+}
+
+#[test]
+fn simultaneous_patients_use_free_alternate_gate_without_double_booking() {
+    let (mut w,near,far,first)=parallel_clinics(4,2);
+    // Three requests, each in range of both streets. The first patient
+    // gets the normal near clinic. Its gate is now occupied during this
+    // same dispatch scan; the second should use the distant team. Neither
+    // gate may accept a third van until it is physically available.
+    w.people[first].health=0.21;
+    let mut patients=vec![w.ph(first)];
+    for (x,health) in [(27,0.25),(33,0.30)] {
+        let i=w.spawn(1,30.,true,800+x as u32).unwrap();
+        let q=w.map.center(w.map.idx(x,20).unwrap());
+        w.people[i].state=State::Moving;
+        w.people[i].ride=Ride::Foot;
+        (w.people[i].x,w.people[i].z)=(q.0,q.1-5.);
+        w.people[i].health=health;
+        w.collapse_person(i);
+        assert_eq!(w.people[i].state,State::Hurt);
+        patients.push(w.ph(i));
+    }
+    let mut w=World::load(&w.save()).unwrap();
+    w.tick+=30-w.tick%30;
+    w.update_services();
+    let claims:Vec<_>=w.services.fleet.iter().filter(|t|t.duty==Duty::Medic)
+        .map(|t|(t.target,t.base)).collect();
+    eprintln!("first medical scan: {claims:?}");
+    assert_eq!(claims,vec![(patients[0],near),(patients[1],far)]);
+    let mut loaded=[false;2];
+    let mut delivered=[false;2];
+    for _ in 0..9000 {
+        w.tick+=1;w.update_people();w.update_services();
+        let mut claims=std::collections::BTreeSet::new();
+        let mut staff=std::collections::BTreeSet::new();
+        for t in w.services.fleet.iter().filter(|t|t.duty==Duty::Medic){
+            for crew in &t.crew {assert!(staff.insert(crew.who),"same medic booked onto two vehicles");}
+            if t.load>0 {
+                assert!(claims.insert(t.target),"same patient loaded onto two vehicles");
+                for j in 0..2 {if t.target==patients[j]{loaded[j]=true;}}
+            }
+        }
+        for j in 0..2 {
+            let p=w.p(patients[j]).unwrap();
+            delivered[j]|=p.state==State::Inside&&p.act==Act::Heal&&p.place==[near,far][j];
+        }
+        if delivered==[true,true]{break;}
+    }
+    assert_eq!(loaded,[true,true]);
+    assert_eq!(delivered,[true,true]);
+}
+
+#[test]
+fn empty_clinics_leave_patient_queued_until_a_real_pair_reports_for_work() {
+    let (mut w,near,far,i)=parallel_clinics(1,0);
+    let h=w.ph(i);
+    for _ in 0..120 {
+        w.tick+=1;w.update_people();w.update_services();
+        assert!(!w.services.fleet.iter().any(|t|t.duty==Duty::Medic&&t.target==h));
+    }
+    assert_eq!(w.people[i].state,State::Hurt);
+    for k in 0..2 {
+        let j=w.spawn(1,30.,true,910+k).unwrap();
+        w.people[j].job=far;
+        w.put_inside(j,far,Act::Work,100_000);
+    }
+    for _ in 0..180 {
+        w.tick+=1;w.update_people();w.update_services();
+        if let Some(t)=w.services.fleet.iter().find(|t|t.duty==Duty::Medic&&t.target==h) {
+            assert_eq!(t.base,far);
+            assert_ne!(t.base,near);
+            assert_eq!(t.crew.len(),2);
+            return;
+        }
+    }
+    panic!("a real available pair must be dispatched after the shift starts");
+}

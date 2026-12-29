@@ -791,7 +791,9 @@ all('#groups button, #modes button, #layer, #dispatch, #open').forEach(decorate)
 $('#states').onclick = () => { group(''); closeCard(); map.open(); };
 $('#views').onclick = () => {
   const open = $('#modes').hidden;
-  group(''); closeCard(); $('#modes').hidden=!open;
+  group(''); closeCard();
+  if (open && phone) engine.controls.reset(); // cancel held touch input before hiding the walk/flight controls
+  $('#modes').hidden=!open;
   $('#views').setAttribute('aria-pressed',String(open));
   $('#hand').setAttribute('aria-pressed',String(!open));
 };

@@ -43,7 +43,7 @@ function frame(): void {
   if (buildings) transfer.push(buildings.buffer as ArrayBuffer);
   frames.sent();
   gate.sent(speed,chunkCount>0||buildingCount>0||ticks>0);
-  scope.postMessage({ type: 'frame', fleet, words, length, flags, chunks, buildings, cost: performance.now() - start, ticks }, transfer);
+  scope.postMessage({ type: 'frame', follow: view.follow, fleet, words, length, flags, chunks, buildings, cost: performance.now() - start, ticks }, transfer);
 }
 
 function loop(): void {
@@ -63,6 +63,7 @@ function loop(): void {
 self.onmessage = async ({ data: m }: MessageEvent<ToWorker>) => {
   try {
     if (m.type === 'init') {
+      speed = m.speed ?? 1;
       sim = await Simulation.create(await fetch(wasmUrl), m.options);
       scope.postMessage({ type: 'ready', size: sim.size });
       next = performance.now();

@@ -209,7 +209,11 @@ impl World {
         if n[CITY_HALL as usize] < 1.0 {
             return Some(CITY_HALL);
         }
-        if housing < people * 1.08 + 4.0 {
+        // Plan one arrival group ahead. Looking only at current
+        // residents lets a full settlement stop creating jobs until
+        // after its next housing project, or vice versa.
+        let arrivals = if self.frontier { Self::arrival_group(c.stats.people) as f32 } else { 0. };
+        if housing < (people + arrivals) * 1.08 + 4.0 {
             let baseline = match people as u32 {
                 0..=250 => HOUSE,
                 251..=2500 if hash(c.buildings.len() as u32) % 3 != 0 => APARTMENT,
@@ -236,6 +240,16 @@ impl World {
             (DUMP, 50.0, 2400.0), (POLICE, 70.0, 1500.0), (CEMETERY, 80.0, 5000.0), (FUNERAL, 80.0, 3000.0),
         ] {
             if people >= threshold && n[kind as usize] < (people / per).ceil() { return Some(kind); }
+        }
+        if self.frontier {
+            // Each staffed warehouse supports four concurrent deliveries.
+            // Allow a new depot when the active site limit outgrows them.
+            if n[WAREHOUSE as usize] * 4.0 < Self::site_limit(c.stats.people) as f32 {
+                return Some(WAREHOUSE);
+            }
+            if jobs < workers + arrivals {
+                return Some(if n[OFFICE as usize] <= n[FACTORY as usize] * 1.5 { OFFICE } else { FACTORY });
+            }
         }
         let capital = self.countries[c.country as usize].capital == k as u16 + 1;
         let quota: [(u8, f32); 18] = [
@@ -618,6 +632,9 @@ impl World {
         }
     }
 
+    fn arrival_group(population: u32) -> u32 { 4 + population / 18 }
+    fn site_limit(population: u32) -> usize { 3 + population as usize / 600 }
+
     pub fn update_cities(&mut self) {
         if self.tick % 100 == 0 {
             self.refresh_stats();
@@ -629,7 +646,7 @@ impl World {
                         let s = &self.cities[k].stats;
                         let space = s.housing.saturating_sub(s.people);
                         if s.people > 0 && space > 0 && s.jobs > s.adults && !s.open_homes.is_empty() {
-                            self.settle(k, space.min(4 + s.people / 18));
+                            self.settle(k, space.min(Self::arrival_group(s.people)));
                         }
                     }
                 }
@@ -754,7 +771,7 @@ impl World {
             *stock += (adults * 0.025).min(12.0).min((1800.0 - *stock).max(0.0));
         }
         let building = self.cities[k].buildings.iter().filter(|&&i| self.buildings[i as usize].progress < 1.0).count();
-        if building > 2 + people as usize / 600 {
+        if building >= Self::site_limit(self.cities[k].stats.people) {
             return;
         }
         let normal = self.wanted(k, people * 1.03, adults);
@@ -958,5 +975,30 @@ mod civilian_migration82_tests {
             assert_eq!(loaded.people[i].job,w.people[i].job);
         }
         assert_eq!(loaded.b(work1).unwrap().workers+loaded.b(work2).unwrap().workers,1);
+    }
+}
+
+#[cfg(test)]
+mod frontier_capacity94_tests {
+    use super::*;
+    #[test]
+    fn frontier_plans_housing_before_next_arrival_group() {
+        let mut w=World::new(128,93);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.frontier=true;
+        w.found_city(country,64,64,0).unwrap();
+        for kind in [HOUSE,HOUSE,HOUSE,HOUSE,HOUSE,HOUSE,HOUSE,HOUSE,WAREHOUSE,FARM,SHOP,CITY_HALL] {
+            assert!(w.build(0,kind,1.0).is_some());
+        }
+        // Isolate housing choice from the independent utilities decision.
+        for def in &mut w.defs {def.demand=0.0;}
+        let housing:f32=w.cities[0].buildings.iter().map(|&i|{
+            let b=&w.buildings[i as usize];let d=w.def(b);
+            d.housing as f32*b.floors as f32/d.floors.max(1) as f32
+        }).sum();
+        let people=(housing-4.0)/1.08-0.1;
+        assert!(people>=20.0);w.cities[0].stats.people=people as u32;
+        let next=w.wanted(0,people,people*0.6).unwrap();
+        assert_eq!(w.defs[next as usize].role,Role::Home,"build homes in advance of admitted settlers");
     }
 }

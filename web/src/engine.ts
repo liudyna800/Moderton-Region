@@ -55,6 +55,7 @@ export class ModertonEngine {
   private running = false;
   private speedValue = 1;
   private followId = 0;
+  private cameraRequest = 0;
   private possessed = false;
   private heading = 0;
   private body: { x: number; y: number; z: number; bob: number; eye: number } | null = null;
@@ -107,7 +108,7 @@ export class ModertonEngine {
           else fail(new Error(m.message));
         } catch (e) { fail(e instanceof Error ? e : new Error(String(e))); }
       };
-      try { this.send({ type: 'init', options }); } catch (e) { fail(e instanceof Error ? e : new Error(String(e))); }
+      try { this.send({ type: 'init', options, speed: this.speedValue }); } catch (e) { fail(e instanceof Error ? e : new Error(String(e))); }
     });
   }
 
@@ -161,18 +162,28 @@ export class ModertonEngine {
   // ---- camera and possession ----------------------------------------------------------------------
 
   setMode(mode: CameraMode): void {
+    ++this.cameraRequest;
     if (mode !== 'person' && this.camera.mode === 'person') this.follow(0);
     this.camera.switchTo(mode, this.renderer.ground);
+  }
+  /** The camera may start indoors when nobody is out yet. Ordinary
+   * map taps retain the street-only selection used by citizenNear(). */
+  async liveNearby(): Promise<boolean> {
+    if (!this.active) return false;
+    const request = ++this.cameraRequest;
+    const id = await this.command(21, this.camera.x, this.camera.z, 3000, 1);
+    return request === this.cameraRequest && this.live(id, false);
   }
   /** Looks through the eyes of a citizen; `control` hands the body over to the player. */
   async live(id: number, control: boolean): Promise<boolean> {
     if (!id || !this.active) return false;
+    const request = ++this.cameraRequest;
     const worker = this.worker, person = await this.describe(Subject.Citizen, id);
-    if (worker !== this.worker || !person || person.state === 'Corpse') return false;
+    if (request !== this.cameraRequest || worker !== this.worker || !person || person.state === 'Corpse') return false;
     this.follow(id);
     this.camera.switchTo('person', this.renderer.ground);
     if (control) await this.control(true);
-    return true;
+    return worker === this.worker && id === this.followId;
   }
   async control(on: boolean): Promise<void> {
     if (!this.followId) return;
@@ -186,6 +197,7 @@ export class ModertonEngine {
   }
   get controlling(): boolean { return this.possessed; }
   private follow(id: number, release = true): void {
+    ++this.cameraRequest;
     if (release && this.possessed) void this.command(13, this.followId).catch(() => {});
     this.keys = { home: 0, job: 0, flat: 0 };
     this.controls.reset();
@@ -306,11 +318,13 @@ export class ModertonEngine {
   }
 
   private personCamera(dt: number): void {
-    const f = this.current ? new Float32Array(this.current.words.buffer) : null, u = this.current?.words;
-    if (!f || !u || !this.followId) return;
+    // The frame queue may still describe the previous resident. Never
+    // move this body, release control or report death using someone else's frame.
+    if (!this.followId || this.current?.follow !== this.followId) return;
+    const u = this.current.words, f = new Float32Array(u.buffer, u.byteOffset, HEADER);
     const c = this.camera;
     if (u[15] === 0 || u[15] === CORPSE) {
-      if (this.followed || u[15] === CORPSE) { this.followed = null; this.onLost(); }
+      this.followed = null; this.onLost();
       return;
     }
     const prev = this.followed;
@@ -375,7 +389,7 @@ export class ModertonEngine {
     else if (c.mode === 'iso') { x = c.x; z = c.z; near = c.zoom < 260 ? (high?130:low?45:75) : 0; far = Math.min(high?1600:low?850:1150, c.zoom * 1.5 + 60); }
     else { const l = norm([c.dir[0], 0, c.dir[2]]); dx = l[0]; dz = l[2]; if (c.eye[1] - this.renderer.ground(x, z) > 160) near = 0; }
     this.send({ type: 'view', view: { x, z, dx, dz, near, far, follow: person ? this.followId : 0, limit: high ? 60000 : 20000 } });
-    if (this.possessed && this.body) this.send({ type: 'command', id: 0, args: [14, this.followId, this.body.x, this.body.z, c.lookYaw, 0] });
+    if (this.possessed && this.body && this.speedValue !== 0) this.send({ type: 'command', id: 0, args: [14, this.followId, this.body.x, this.body.z, c.lookYaw, 0] });
   }
 
   private readonly tick = (now: number): void => {
@@ -396,7 +410,8 @@ export class ModertonEngine {
     if (this.current) this.renderer.updateOccupants(this.speedValue?dt:0,this.current.words[0]+(this.speedValue?alpha*this.current.ticks:0));
     if (this.camera.mode === 'person') this.personCamera(dt);
     this.view(now);
-    this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? (this.current?.words[28] || this.followId) : 0);
+    const vehicle = this.current?.follow === this.followId ? this.current.words[28] : 0;
+    this.renderer.render(this.camera, dt, alpha, this.camera.mode === 'person' ? (vehicle || this.followId) : 0);
     const s = this.status, h = this.renderer.hud;
     s.fps = h.fps; s.draws = h.draws; s.triangles = h.triangles;
     } catch (e) {

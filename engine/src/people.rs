@@ -977,7 +977,13 @@ impl World {
             self.clear_destination(i);
             return;
         }
-        if self.tick%30==i as u32%30 && self.activity_closed(goal,self.people[i].act) {
+        // A late pupil can be waiting outside for the entire dismissal
+        // queue. Reuse the individual end of class, but always finish a
+        // crossing before changing destination.
+        let p = &self.people[i];
+        let class_over = p.act == Act::Study && self.hour() >= self.school_end(i)
+            && !self.pedestrian_roadway((p.x, p.z));
+        if class_over || self.tick%30==i as u32%30 && self.activity_closed(goal,p.act) {
             self.clear_destination(i);
             self.decide(i);
             return;
@@ -1654,7 +1660,7 @@ impl World {
                 let into = (hour - self.work_start(i)).rem_euclid(24.0);
                 if into < 8.0 { 8.0 - into } else { 1.0 }
             }
-            Act::Study => (14.0 + self.schedule_fraction(i, 0x1863_4ab1, false) * 0.8 - hour).clamp(0.5, 7.0),
+            Act::Study => (self.school_end(i) - hour).clamp(1.0 / h, 7.0),
             Act::Sleep => ((1.0 - c.energy) / 0.125).clamp(1.0, 10.0),
             Act::Home => self.rng.range(0.5, 1.5),
             Act::Eat => 0.6,
@@ -1947,6 +1953,10 @@ impl World {
 
     fn school_start(&self, i: usize) -> f32 {
         if self.frontier { 7.0 } else { 7.0 + self.schedule_fraction(i, 0xb437_1acf, false) * 1.5 }
+    }
+
+    fn school_end(&self, i: usize) -> f32 {
+        14.0 + self.schedule_fraction(i, 0x1863_4ab1, false) * 0.8
     }
 
     pub fn on_shift(&self, i: usize) -> bool {

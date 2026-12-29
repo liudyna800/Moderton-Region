@@ -10,6 +10,8 @@ pub const FACTORY: u8 = 27;
 pub const DEALER: u8 = 28;
 pub const PARKING: u8 = 29;
 pub const MAX_CARS: usize = 50_000;
+/// Half-length including clearance for a pedestrian at either bumper.
+pub(crate) const CAR_HALF: f32 = 2.42;
 const PRICE: f64 = 360.0;
 const PARTS: f32 = 12.0;
 const SEATS: usize = 3;
@@ -937,7 +939,7 @@ impl World {
     pub fn car_clearance(point: Point, center: Point, heading: f32) -> f32 {
         let (sin, cos) = heading.sin_cos();
         let (dx, dz) = (point.0 - center.0, point.1 - center.1);
-        ((dx * cos - dz * sin).abs() - 1.20).max((dx * sin + dz * cos).abs() - 2.42)
+        ((dx * cos - dz * sin).abs() - 1.20).max((dx * sin + dz * cos).abs() - CAR_HALF)
     }
 
     /// Test a proposed walking step against actual oriented parked and moving cars in nearby cells.
@@ -953,10 +955,10 @@ impl World {
                 let(s,c)=self.pedestrian_obstacles.private_heading(id as usize,car.heading);
                 let local=|p:Point|{let(x,z)=(p.0-car.x,p.1-car.z);(x*c-z*s,x*s+z*c)};
                 let a=local(from);let b=local(to);
-                let gap=|p:Point|(p.0.abs()-1.20).max(p.1.abs()-2.42);
+                let gap=|p:Point|(p.0.abs()-1.20).max(p.1.abs()-CAR_HALF);
                 let end=gap(b);let start=gap(a);
                 if end<0.0&&(start>=0.0||end<=start+0.00001){return false;}
-                if start>=0.0&&end>=0.0&&enters_car_rectangle(a,b,1.20,2.42){return false;}
+                if start>=0.0&&end>=0.0&&enters_car_rectangle(a,b,1.20,CAR_HALF){return false;}
                 true
             }else{
                 let Some(car)=self.services.fleet.get((id&0x7fff_ffff) as usize)else{return true};
@@ -1022,7 +1024,7 @@ impl World {
                 let v=self.traffic.vehicles.get(raw as usize)?;
                 if v.trip.as_ref().is_some_and(|t|t.speed>0.03){return None;}
                 let (sin,cos)=v.heading.sin_cos();
-                Some(((v.x,v.z),sin,cos,1.20,2.42))
+                Some(((v.x,v.z),sin,cos,1.20,CAR_HALF))
             }));
         let bodies=bodies.into_iter().map(|(center,sin,cos,half)|(center,sin,cos,1.55,half))
             .chain(private.into_iter().flatten());
@@ -1252,14 +1254,21 @@ impl World {
         // A stationary or opposing blocker is not a leader: the full
         // steering search below remains available for those encounters.
         if !meeting&&direct_terrain&&!overlapping&&c.waited<12{
+            // On a crossing or a detour around a service vehicle, two
+            // staggered files need room to merge. Keep the wider following
+            // distance for a single queue approaching a building entrance.
+            let passing = !allow_lot && (!self.pedestrian_chat_safe(from)
+                || self.map.at(from.0, from.1).is_some_and(|cell|
+                    self.pedestrian_obstacles.iter(cell).any(|id| id & 0x8000_0000 != 0)));
+            let (width, alignment) = if passing { (0.24, 0.94) } else { (0.43, 0.82) };
             let mut lead=f32::INFINITY;
             for n in &near{
                 if !n.mobile{continue;}
                 let (nx,nz)=(n.p.0-from.0,n.p.1-from.1);
                 let forward=nx*ux+nz*uz;
-                if !(0.05..1.45).contains(&forward)||(nx*uz-nz*ux).abs()>0.43{continue;}
+                if !(0.05..1.45).contains(&forward) || (nx * uz - nz * ux).abs() > width { continue; }
                 let(s,q)=n.heading.sin_cos();
-                if s*ux+q*uz>0.82{lead=lead.min(forward);}
+                if s*ux+q*uz>alignment{lead=lead.min(forward);}
             }
             if lead.is_finite(){
                 let step=(lead-0.68).clamp(0.0,len);
@@ -1497,6 +1506,7 @@ impl World {
     pub(crate) fn index_pedestrians(&mut self) {
         self.pedestrian_cells.reset(self.map.n*self.map.n);
         self.service_cells.clear();
+        self.index_service_bodies();
         self.pedestrian_obstacles.reset(self.map.n*self.map.n,self.tick);
         self.pedestrian_obstacles.private_heading.truncate(self.traffic.vehicles.len());
         for (id,car) in self.traffic.vehicles.iter().enumerate(){
@@ -1513,6 +1523,37 @@ impl World {
                 if let Some(k) = self.map.at(c.x, c.z) { self.pedestrian_cells.cell_mut(k).push(i); }
             }
         }
+    }
+
+    /// People who started on green may still be in the road on a car
+    /// phase. Check both arms of the actual turn before entering, including
+    /// the far zebra that the normal per-step collision check cannot see.
+    fn crossing_occupied(&self, cell: usize, from: Point, exit: usize) -> bool {
+        // The private lane table does not contain dispatch vehicles.
+        // Their positions were indexed at the start of this tick.
+        if self.service_cells.contains_key(&cell) { return true; }
+        let (x, z) = self.map.center(cell);
+        let (dx, dz) = (x - from.0, z - from.1);
+        let incoming = if dx.abs() > dz.abs() { (dx.signum(), 0.) } else { (0., dz.signum()) };
+        let outgoing = (DIRS[exit].0 as f32, DIRS[exit].1 as f32);
+        // The grid is built before the movers advance. Include bodies
+        // which have taken a step across a cell boundary on this tick.
+        std::iter::once(cell).chain((0..4).filter_map(|d| self.map.step(cell, d)))
+            .filter_map(|k| self.pedestrian_cells.get(&k)).flatten().any(|&i| {
+                let p = &self.people[i as usize];
+                if !p.alive || p.ride != Ride::Foot || !matches!(p.state,
+                    State::Moving | State::Possessed | State::Duty | State::Hurt | State::Corpse) {
+                    return false;
+                }
+                let (u, v) = (p.x - x, p.z - z);
+                let in_arm = |(a, b): Point, side: f32| {
+                    let along = (u * a + v * b) * side;
+                    // A walker on the other half of the same zebra can
+                    // reach this lane before a turning car has cleared it.
+                    (-2.0..=7.0).contains(&along) && (v * a - u * b).abs() < 3.6
+                };
+                in_arm(incoming, -1.) || in_arm(outgoing, 1.)
+            })
     }
 
     fn pedestrian_ahead(&self, driver: Handle, at: Point, heading: f32, next: Point, yaw: f32) -> bool {
@@ -1779,7 +1820,19 @@ impl World {
         let mut blocked = false;
         let mut waiting_signal=false;
         if d > 1e-4 {
-            let wanted = dx.atan2(dz);
+            // Start steering into the turn before reaching its lane anchor.
+            // Otherwise the car slides sideways for the next few metres and
+            // its front corner gets stuck on people waiting on the pavement.
+            let mut wanted = dx.atan2(dz);
+            if t.stage == Stage::Road && d < 3.6 && !straight && leg + 1 < self.people[i].path.len() {
+                let out = self.waypoint(i, leg + 1, 1.8);
+                let (ox, oz) = (out.0 - target.0, out.1 - target.1);
+                let length = ox.hypot(oz);
+                if length > 0.01 && (dx * ox + dz * oz).abs() < 0.1 * d * length {
+                    let ahead = (3.6 - d) / length;
+                    wanted = (dx + ox * ahead).atan2(dz + oz * ahead);
+                }
+            }
             let delta = wanted - heading;
             let turn = if t.stage != Stage::Road && delta.cos() < -0.5 {
                 (-delta.sin()).atan2(-delta.cos())
@@ -1789,30 +1842,31 @@ impl World {
             let yaw = heading + turn.clamp(-0.18, 0.18);
             let on_street =
                 t.stage == Stage::Road || t.stage == Stage::Exit && t.next + 1 == t.turns.len();
-            let crossing = next_cell.filter(|&k| self.protected_cell(k));
-            // A queued vehicle must leave the zebra clear even while its
-            // centre is still in the preceding road cell. Test the full
-            // pedestrian-clearance length at the prospective front bumper
-            // before checking capacity on the far side of a junction.
-            let approach=crossing.or_else(||{
-                if !on_street{return None;}
-                let nose=(next.0+dx/d*2.42,next.1+dz/d*2.42);
-                self.map.at(nose.0,nose.1).filter(|&k|crate::signals::signalized(&self.map,k))
-            });
             let held = self.traffic.crossing.get(&h).copied();
+            let entry = if on_street { self.vehicle_entry(at, next, (dx, dz)) } else { None };
+            // The reservation is serialized with the trip. Do not stop a
+            // committed car on amber while its centre is still upstream.
+            // Keep a following car outside until the rear leaves the zebra.
+            let crossing = entry.or_else(|| next_cell.filter(|&k| self.protected_cell(k)))
+                .or_else(|| held.filter(|&k| {
+                    on_street && crate::signals::signalized(&self.map, k)
+                        && self.map.at(next.0 - dx / d * CAR_HALF, next.1 - dz / d * CAR_HALF) == Some(k)
+                }));
+            waiting_signal = entry.is_some_and(|k| Some(k) != held && !self.approach_signal_open(k, at));
             let road_end = self.bay_road(t.bay);
             let entering_lot = t.stage == Stage::Road && next_cell == road_end;
-            let no_exit = approach.is_some_and(|k| {
+            let no_exit = !waiting_signal && crossing.is_some_and(|k| {
                 if Some(k) == held || t.stage == Stage::Park {
                     return false;
                 }
-                if entering_lot {
+                if t.stage == Stage::Road && Some(k) == road_end {
                     return self.parking_is_busy(t.bay.lot, id);
                 }
                 let path = &self.people[i].path;
                 self.road_exit(path, if t.stage == Stage::Exit { 0 } else { leg }, k)
                     .is_some_and(|(next, dir)| {
                         !self.lane_open(i, next, dir)
+                            || entry == Some(k) && self.crossing_occupied(k, at, dir)
                             || self
                                 .traffic
                                 .intersections
@@ -1820,13 +1874,8 @@ impl World {
                                 .is_some_and(|&other| other != h)
                     })
             });
-            // Reserve the junction at successful bumper entry. A car admitted
-            // on green must finish clearing even if amber begins before its
-            // centre reaches the junction. New arrivals still need green.
-            let committed = approach.is_some_and(|k| Some(k)==held && self.map.at(at.0,at.1)!=Some(k) && crate::signals::signalized(&self.map,k));
-            waiting_signal=on_street&&!committed&&!self.vehicle_signal_open(at,next,(dx,dz));
             blocked = waiting_signal || no_exit
-                || approach.is_some_and(|k| {
+                || crossing.is_some_and(|k| {
                     self.traffic
                         .intersections
                         .get(&k)
@@ -1841,9 +1890,9 @@ impl World {
                 if entering_lot {
                     self.traffic.rules.parking.insert(t.bay.lot, id);
                 }
-                if approach != self.traffic.crossing.get(&h).copied() {
+                if crossing != held {
                     self.release_crossing(h);
-                    if let Some(k) = approach {
+                    if let Some(k) = crossing {
                         self.traffic.intersections.insert(k, h);
                         self.traffic.crossing.insert(h, k);
                     }

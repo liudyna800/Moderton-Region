@@ -1298,7 +1298,13 @@ impl World {
             }
             let start = self.site(self.buildings[slot(base)].access, self.buildings[slot(base)].door);
             let (door, out) = (start.at(9.5, 0.0), angle((-start.n.0, -start.n.1)));
-            let mut load = if duty == Supply { CAPACITY } else { 0 };
+            // Never dispatch a full truck for the last two pallets. Once
+            // the site opens its entrance can become inaccessible to a
+            // crew still trying to deliver surplus material.
+            let mut load = if duty == Supply {
+                let delivered = self.services.delivered.get(&target).copied().unwrap_or(0);
+                self.pallets(slot(target)).saturating_sub(delivered).min(CAPACITY)
+            } else { 0 };
             if duty == Repair {
                 let now = self.tick;
                 if self.services.plans.get(&target).is_none() {
@@ -1638,6 +1644,10 @@ impl World {
         let mut waiting_signal=false;
         let mut probe = 1.0f32;
         let here = self.map.at(t.x, t.z);
+        // A long truck can have crossed the stop line several ticks
+        // before its centre does. Finish that crossing on a phase change.
+        let front = self.map.at(t.x + t.yaw.sin() * (half - 0.01), t.z + t.yaw.cos() * (half - 0.01));
+        const PROBE_STEP: f32 = 1.2;
         for k in t.next as usize..t.way.len() {
             let p = t.way[k];
             let (dx, dz) = (p.0 - at.0, p.1 - at.1);
@@ -1666,8 +1676,10 @@ impl World {
                     // Civilian construction, delivery and maintenance trucks
                     // obey the same signals. Emergency responders may proceed
                     // but still yield to other vehicles and pedestrians.
-                    if !emergency&&!self.approach_signal_open(c,(t.x,t.z)){
-                        free=(probe-half-1.0).max(0.0);
+                    if !emergency && Some(c) != front && !self.approach_signal_open(c, (t.x, t.z)) {
+                        // The previous sample, not the first one inside the
+                        // junction, is the known-clear limit for the bumper.
+                        free = (probe - half - PROBE_STEP).max(0.0);
                         waiting_signal=true;
                     }else if t.wait<200{
                         // One at a time over a crossing.
@@ -1683,7 +1695,7 @@ impl World {
                 if hit && free == f32::MAX && !(probe < half - 0.5 && tight) {
                     free = (probe - half - if tight { 0.0 } else { 0.4 }).max(0.0);
                 }
-                probe += 1.2;
+                probe += PROBE_STEP;
             }
             s += l;
             at = p;
@@ -1872,6 +1884,15 @@ impl World {
         self.services.cars.iter().take_while(|c|c.id!=0)
             .filter(|c|(c.x-from.0).abs()<10.0&&(c.z-from.1).abs()<10.0)
             .map(|c|((c.x,c.z),c.sin,c.cos,c.half+0.32)).collect()
+    }
+
+    /// The collision snapshot is transient. A loaded car must see the
+    /// same trucks on its first step as it would in uninterrupted play.
+    pub(crate) fn index_service_bodies(&mut self) {
+        self.services.cars.clear();
+        self.services.cars.extend(self.services.fleet.iter()
+            .filter(|t| t.phase != Unload)
+            .map(|t| Self::service_body(t, (t.x, t.z), t.yaw)));
     }
 
     /// Everything on wheels, service vehicles first.
@@ -2086,12 +2107,23 @@ impl World {
             }
             Supply => {
                 let site = self.b(h).is_some_and(|b| b.progress < 1.0);
+                // A finished or removed site (including an older save with
+                // surplus cargo), or an unreachable unloading point, must
+                // release the crew. Only pallets actually set down count.
+                if !site || t.timer > SHIFT {
+                    for hand in &mut crew {
+                        if hand.carry == PLANKS { t.load += 1; }
+                        (hand.step, hand.carry) = (0, 0);
+                    }
+                    t.crew = crew;
+                    return true;
+                }
                 let mut busy = false;
                 for (k, w) in crew.iter_mut().enumerate() {
                     let side = k as f32 - 1.0;
                     w.t += 1;
                     match w.step {
-                        0 if site && t.load > 0 => {
+                        0 if t.load > 0 => {
                             if self.walk(w.who, (rear.0 + s.n.0 * side * 0.6, rear.1 + s.n.1 * side * 0.6)) && w.t > 8 {
                                 t.load -= 1;
                                 (w.step, w.t, w.carry) = (1, 0, PLANKS);
@@ -2105,8 +2137,8 @@ impl World {
                     }
                     busy |= w.step != 0;
                 }
-                let done = !busy && (t.load == 0 || !site);
-                self.services.shipments += (done && t.load == 0) as u32;
+                let done = !busy && t.load == 0;
+                self.services.shipments += done as u32;
                 done
             }
             Repair => {
@@ -3190,6 +3222,49 @@ mod sidewalk_tests {
         for _ in 0..160{w.services.crossings.clear();if w.steer(&mut t,1.1){arrived=true;break;}}
         assert!(arrived,"ordinary truck resumes its route on green");
     }
+    #[test]
+    fn supply_releases_a_crew_with_a_pallet_when_the_site_is_gone() {
+        let mut w = World::new(64, 7);
+        let road = w.map.idx(25, 27).unwrap() as u32;
+        let (x, z) = w.map.center(road as usize);
+        let site = w.site(road, (x, z + 6.));
+        let hand = Hand { step: 1, carry: PLANKS, ..Default::default() };
+        let mut t = Trip { id: 1, duty: Supply, phase: Work, base: 0, target: 0, crew: vec![hand],
+            road, aim: (x, z + 6.), way: vec![], next: 0, x, z, yaw: 0., bay: 0, load: 0,
+            timer: 15, step: 0, rounds: 0, v: 0., wait: 0 };
+        assert!(w.work(&mut t, &site));
+        assert_eq!((t.load, t.crew[0].carry, t.crew[0].step), (1, 0, 0));
+        assert!(w.services.delivered.is_empty());
+        assert_eq!(w.services.shipments, 0);
+    }
+
+    #[test]
+    fn truck_clears_a_junction_after_its_front_enters_on_green() {
+        use crate::signals::{signal_phase, NORTH_SOUTH_GREEN_END, SIGNAL_CYCLE};
+        let mut w = World::new(64, 7);
+        let cell = w.map.idx(25, 27).unwrap();
+        w.map.road[cell] = true;
+        for d in 0..4 {
+            let a = w.map.step(cell, d).unwrap();
+            w.map.road[a] = true;
+        }
+        let (x, z) = w.map.center(cell);
+        let offset = signal_phase(0, 25, 27);
+        w.tick = (SIGNAL_CYCLE + NORTH_SOUTH_GREEN_END - 1 - offset) % SIGNAL_CYCLE;
+        let mut t = Trip { id: 99, duty: Supply, phase: Out, base: 0, target: 0, crew: vec![],
+            road: cell as u32, aim: (x, z + 12.), way: vec![(x, z + 12.)], next: 0,
+            x, z: z - 10.5, yaw: 0., bay: 0, load: 0, timer: 0, step: 0, rounds: 0, v: 1., wait: 0 };
+        w.steer(&mut t, 1.1);
+        assert!(t.z + World::half(Supply) > z - 6. && t.z < z - 6.);
+        for _ in 0..30 {
+            w.tick += 1;
+            w.services.crossings.clear();
+            w.steer(&mut t, 1.1);
+            if t.z - World::half(Supply) > z + 6. { return; }
+        }
+        panic!("truck stranded on the zebra at {}", t.z - z);
+    }
+
     #[test]
     fn sidewalk_crowd_bypasses_long_parked_truck_without_crossing_bodies(){
         let mut w=World::new(128,42);

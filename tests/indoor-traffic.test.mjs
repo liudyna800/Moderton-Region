@@ -395,3 +395,21 @@ test('a visitor turning back abandons the forward detour instead of walking fart
  const entrance=g.entrance()[0];
  assert.ok(Math.hypot(p.x-entrance[0],p.y-entrance[1],p.z-entrance[2])<.05,'visitor reaches exterior');
 });
+
+test('unplaced resident cannot answer a private apartment door before appearing',()=>{
+ const b=building(1,2,2,3),i=Interior.of(b),g=new Occupants();
+ const l=i.leaves(0,0).find(l=>l.unit>0);
+ assert.ok(l);
+ const c=Array.from({length:i.layer},(_,c)=>c).find(c=>i.room(c,l.floor)?.unit===l.unit&&i.standingSpots(c,l.floor).length);
+ assert.notEqual(c,undefined);
+ const spot=i.standingSpots(c,l.floor)[0];
+ g.sync(b,Uint32Array.of(101,0,0,13,0,0,0,0,0),0);
+ const p=g.people.get(101);Object.assign(p,{x:spot.x,y:spot.y,z:spot.z,spot,act:0,unplaced:false,noInitialPosition:false});
+ assert.equal(g.answers(l),true,'an actual awake resident can answer');
+ p.unplaced=true;p.noInitialPosition=true;
+ assert.equal(g.answers(l),false,'an unplaced placeholder is not a physical resident');
+ p.unplaced=false;p.noInitialPosition=false;
+ assert.equal(g.answers(l),true,'access returns upon actual placement');
+ p.act=1;
+ assert.equal(g.answers(l),false,'sleeping resident does not answer');
+});

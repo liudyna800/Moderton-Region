@@ -2300,7 +2300,9 @@ impl World {
             let mut remaining = 14u8.saturating_sub(self.people[i].meals).min(3);
             let mut allowance_paid = false;
             for h in [m, f] {
-                let Some(parent) = self.p_mut(h) else { continue };
+                // A corpse handle remains valid until collection, but a
+                // deceased parent can no longer provide daily assistance.
+                let Some(parent) = self.p_mut(h).filter(|p| p.state != State::Corpse && p.health > 0.0) else { continue };
                 let n = parent.meals.min(remaining);
                 parent.meals -= n;
                 let gift = if !allowance_paid {
@@ -2615,6 +2617,29 @@ mod route51_tests {
 #[cfg(test)]
 mod family_pantry67_tests {
     use super::*;
+
+    #[test]
+    fn daily_assistance_uses_living_parent_not_deceased_persons_pantry() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let mother=w.spawn(1,30.0,false,1001).unwrap();
+        let father=w.spawn(1,30.0,true,1001).unwrap();
+        let child=w.spawn(1,7.0,true,1001).unwrap();
+        w.people[child].mother=w.ph(mother);w.people[child].father=w.ph(father);
+        w.people[mother].meals=10;w.people[father].meals=10;w.people[child].meals=0;
+        w.people[mother].money=0.;w.people[father].money=100.;w.people[child].money=100.;
+        // The mother has passed away outdoors; her identity remains until
+        // municipal collection, but her pantry is not a source of daily aid.
+        w.people[mother].state=State::Corpse;
+        w.people[mother].health=0.0;
+        let total=w.total_money();
+        let mut w=World::load(&w.save()).unwrap();
+        w.daily(child,1);
+        assert_eq!((w.people[mother].meals,w.people[father].meals,w.people[child].meals),(10,7,3));
+        assert_eq!((w.people[mother].money,w.people[father].money,w.people[child].money),(0.,90.,110.));
+        assert_eq!(w.total_money(),total);
+    }
 
     #[test]
     fn daily_parent_transfer_uses_both_pantry_reserves_without_double_allowance() {

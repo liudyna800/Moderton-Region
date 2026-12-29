@@ -18,3 +18,23 @@ export function bindStick(pad: HTMLElement, steer: (x:number,y:number)=>void): v
     steer(0,0);
   };
 }
+
+/** The two vertical-flight buttons share a single active contact, just
+ * like the movement stick. A different finger (or delayed capture loss)
+ * must never change the held direction or cancel it. */
+export function bindLift(rise: HTMLElement, sink: HTMLElement, steer: (v:number)=>void): void {
+  let owner: {id:number;button:HTMLElement} | null = null;
+  for (const [button,v] of [[rise,1],[sink,-1]] as const) {
+    button.onpointerdown = e => {
+      if (owner !== null) return;
+      button.setPointerCapture(e.pointerId);
+      owner = {id:e.pointerId,button};
+      steer(v);
+    };
+    button.onpointerup = button.onpointercancel = button.onlostpointercapture = e => {
+      if (owner?.id !== e.pointerId || owner.button !== button) return;
+      owner = null;
+      steer(0);
+    };
+  }
+}

@@ -15,7 +15,10 @@ export async function exportWorld(
 }
 
 function downloadWorld(data: Uint8Array): void {
-  const url = URL.createObjectURL(new Blob([data.slice().buffer as ArrayBuffer], {type: 'application/octet-stream'}));
+  // Blob snapshots the supplied view itself, including only its byte range.
+  // Avoid allocating a second full-sized backup on ordinary mobile exports.
+  const part = data.buffer instanceof ArrayBuffer ? data as Uint8Array<ArrayBuffer> : data.slice();
+  const url = URL.createObjectURL(new Blob([part], {type: 'application/octet-stream'}));
   const a = document.createElement('a');
   a.href = url;
   a.download = 'moderton-' + new Date().toISOString().slice(0,19).replace(/[:T]/g,'-') + '.moderton';

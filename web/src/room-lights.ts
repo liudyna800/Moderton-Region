@@ -44,8 +44,11 @@ export class RoomLights {
     const groups=new Map<number,number[]>();
     for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){
       const slot=roster[k];
-      if(slot>=SLOTS||!(flags[slot]&1)||!buildings.has(slot))continue;
-      let g=groups.get(slot);if(!g)groups.set(slot,g=[]);
+      let g=groups.get(slot);
+      if(!g){
+        if(slot>=SLOTS||!(flags[slot]&1)||!buildings.has(slot))continue;
+        groups.set(slot,g=[]);
+      }
       g.push(roster[k+1],roster[k+2]);
     }
     let changed=false;

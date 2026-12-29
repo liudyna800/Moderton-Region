@@ -1,4 +1,4 @@
-import { bindStick } from './touch-controls';
+import { bindStick, bindLift } from './touch-controls';
 import { hash } from './math';
 import { intParam } from './lifecycle';
 import { store } from './world-store';
@@ -694,11 +694,7 @@ $('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value)
 const pad = $('#stick'), knob = $('#knob');
 const steer = (x: number, y: number): void => { engine.controls.stick.x = x; engine.controls.stick.y = y; knob.style.transform = `translate(${x * 34}px,${y * 34}px)`; };
 bindStick(pad, steer);
-for (const [id, v] of [['#rise', 1], ['#sink', -1]] as const) {
-  const b = $(id);
-  b.onpointerdown = (e) => { b.setPointerCapture(e.pointerId); engine.controls.lift = v; };
-  b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => { engine.controls.lift = 0; };
-}
+bindLift($('#rise'), $('#sink'), v => { engine.controls.lift = v; });
 for (const e of ['gesturestart', 'dblclick']) document.addEventListener(e, (x) => x.preventDefault());
 
 setInterval(() => {

@@ -160,3 +160,20 @@ test('an unchanged paused 5400-resident frame checks each referenced building on
  atlas.invalidatePaused();assert.ok(atlas.update(Uint32Array.from(records),world,flags));
  assert.ok(atlas.updatePaused(roster,world,flags));
 });
+
+test('active roster checks a powered building only once before grouping its residents',()=>{
+ class CountedMap extends Map { hasCalls=0;has(k){this.hasCalls++;return super.has(k);} }
+ const world=new CountedMap(),flags=new Uint8Array(31),records=[];
+ for(let slot=1;slot<=30;slot++){
+  world.set(slot,make(slot,1,12,5,4));flags[slot]=1;
+  for(let j=0;j<180;j++)records.push(packet(slot,slot*180+j,1+j%5,j%12,12));
+ }
+ const roster=Uint32Array.from(records.flat()),a=new RoomLights();
+ const first=a.update(roster,world,flags);assert.ok(first);assert.equal(world.hasCalls,30);
+ world.hasCalls=0;
+ assert.equal(a.update(Uint32Array.from(records.slice().reverse().flat()),world,flags),null);
+ assert.equal(world.hasCalls,30);
+ flags[12]=0;
+ const off=a.update(roster,world,flags);assert.ok(off);assert.equal(off.meta[12*4+3],0);
+ flags[12]=1;const restored=a.update(roster,world,flags);assert.deepEqual(restored,first);
+});

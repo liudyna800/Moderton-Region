@@ -101,7 +101,7 @@ export class Occupants {
   /** Whether somebody of the flat is at home and awake to open the door. */
   answers(l: Leaf): boolean {
     const i = this.inside;
-    for (const p of this.people.values()) if (i && !p.journey.phase && p.act !== Act.Sleep && Math.round((p.y - i.b.y) / FLOOR) === l.floor && i.room(i.cellAt(p.x, p.z), l.floor)?.unit === l.unit) return true;
+    for (const p of this.people.values()) if (i && !p.unplaced && !p.noInitialPosition && !p.journey.phase && p.act !== Act.Sleep && Math.round((p.y - i.b.y) / FLOOR) === l.floor && i.room(i.cellAt(p.x, p.z), l.floor)?.unit === l.unit) return true;
     return false;
   }
 

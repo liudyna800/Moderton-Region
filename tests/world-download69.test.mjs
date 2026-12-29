@@ -27,3 +27,24 @@ test('export rejects an unrelated binary file even when it is long enough',async
  await assert.rejects(exportWorld(false,async()=>bytes,async()=>invalid,download),/повреждено/);
  assert.equal(calls,0);
 });
+
+test('download copies only the visible bytes into the Blob, without an extra full backup allocation',async()=>{
+ const backing=new Uint8Array(32);backing.fill(0xaa);backing.set(bytes,7);
+ const view=backing.subarray(7,7+bytes.length);
+ view.slice=()=>assert.fail('ordinary ArrayBuffer backup must not be copied before Blob');
+ const origDoc=globalThis.document, origCreate=URL.createObjectURL, origRevoke=URL.revokeObjectURL, origTimer=globalThis.setTimeout;
+ let blob,clicked=0,removed=0,release;
+ try{
+  globalThis.document={createElement:()=>({click(){clicked++},remove(){removed++}}),body:{append(){}}};
+  URL.createObjectURL=b=>{blob=b;return 'blob:backup'};
+  URL.revokeObjectURL=()=>{};
+  globalThis.setTimeout=fn=>{release=fn;return 1};
+  assert.equal(await exportWorld(true,async()=>view,async()=>null),true);
+  backing.fill(0);
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()),bytes);
+  assert.equal(clicked,1);assert.equal(removed,1);release();
+ } finally {
+  if(origDoc===undefined)delete globalThis.document;else globalThis.document=origDoc;
+  URL.createObjectURL=origCreate;URL.revokeObjectURL=origRevoke;globalThis.setTimeout=origTimer;
+ }
+});

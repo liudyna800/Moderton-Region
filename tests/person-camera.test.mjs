@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { rolldown } from 'rolldown';
+
+globalThis.matchMedia = () => ({ matches: false });
+globalThis.document = { pointerLockElement: null };
+const bundle = await rolldown({ input: new URL('../web/src/engine.ts', import.meta.url).pathname });
+const { output } = await bundle.generate({ format: 'esm' });
+const { ModertonEngine } = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'));
+
+function engine() {
+  return Object.assign(Object.create(ModertonEngine.prototype), {
+    running: true, worker: {}, cameraRequest: 0, followId: 0, lastView: 0,
+    camera: {
+      mode: 'iso', x: 34, z: 50, eye: [34, 5, 50], dir: [0, 0, 1], lookYaw: 0,
+      switchTo(mode) { this.mode = mode; }
+    },
+    renderer: { ground: () => 0 },
+    controls: { reset() {} },
+    describe: async () => ({ state: 'Inside' })
+  });
+}
+
+test('a late citizen lookup cannot undo the next camera choice', async () => {
+  const e = engine();
+  const pending = Promise.withResolvers();
+  e.command = (...args) => {
+    assert.deepEqual(args, [21, 34, 50, 3000, 1]);
+    return pending.promise;
+  };
+  const lookup = e.liveNearby();
+  e.setMode('pixel');
+  pending.resolve(8);
+  assert.equal(await lookup, false);
+  assert.equal(e.camera.mode, 'pixel');
+  assert.equal(e.followed_, 0);
+});
+
+test('switching residents ignores a delayed description and death frames of the previous resident', async () => {
+  const e = engine();
+  const pending = Promise.withResolvers();
+  e.describe = (_, id) => id === 8 ? pending.promise : { state: 'Inside' };
+  const old = e.live(8, false);
+  assert.equal(await e.live(9, false), true);
+  pending.resolve({ state: 'Moving' });
+  assert.equal(await old, false);
+  assert.equal(e.followed_, 9);
+  let lost = 0;
+  e.onLost = () => lost++;
+  e.current = { words: new Uint32Array(64), follow: 8 };
+  e.current.words[15] = 5;
+  e.personCamera(0.016);
+  assert.equal(lost, 0);
+  e.current.follow = 9;
+  e.current.words[15] = 0;
+  e.personCamera(0.016);
+  assert.equal(lost, 1);
+});
+
+test('paused first person requests frames but does not publish body movement', async () => {
+  const e = engine();
+  await e.live(8, false);
+  const sent = [];
+  e.send = m => sent.push(m);
+  e.possessed = true;
+  e.body = { x: 35, z: 49 };
+  e.speedValue = 0;
+  e.view(100);
+  assert.deepEqual(sent.map(m => m.type), ['view']);
+  assert.equal(sent[0].view.follow, 8);
+  e.speedValue = 1;
+  e.view(200);
+  assert.deepEqual(sent[2].args, [14, 8, 35, 49, 0, 0]);
+});

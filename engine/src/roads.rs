@@ -39,6 +39,16 @@ fn is_node(mask: u8) -> bool {
 }
 
 impl Roads {
+    /// Validate indices before using the loaded graph, even when a road
+    /// edit is pending and the graph intentionally lags the terrain.
+    pub(crate) fn valid_indices(&self, cells: usize) -> bool {
+        let node = |id: u32| id == NONE || (id as usize) < self.nodes.len();
+        self.net.len() == cells && self.node_at.len() == cells
+            && self.node_at.iter().all(|&id| node(id))
+            && self.nodes.iter().all(|n| (n.cell as usize) < cells
+                && n.link.iter().all(|&(id, _)| node(id)))
+    }
+
     pub fn rebuild(&mut self, map: &Map) {
         let cells = map.n * map.n;
         self.dirty = false;

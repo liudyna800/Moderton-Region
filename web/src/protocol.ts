@@ -28,7 +28,7 @@ export interface WorldOptions {
 }
 
 export type ToWorker =
-  | { type: 'init'; options: WorldOptions }
+  | { type: 'init'; options: WorldOptions; speed: number }
   | { type: 'speed'; value: number }
   | { type: 'view'; view: ViewRequest }
   | { type: 'command'; id: number; args: number[] }
@@ -40,6 +40,8 @@ export type ToWorker =
 
 export interface Frame {
   type: 'frame';
+  /** The resident this snapshot describes, even if they have since died. */
+  follow: number;
   words: Uint32Array;
   length: number;
   fleet: Float32Array;

@@ -30,3 +30,24 @@ fn daily_home_occupancy_and_departures() {
     assert!(longest<n/6,"too many simultaneous departures: {longest}/{n}");
     assert!(worked&&studied&&walked,"residents must still attend work, school and leisure");
 }
+
+#[test]
+fn a_late_pupil_does_not_keep_queuing_after_dismissal() {
+    use moderton_engine::catalog::kind::SCHOOL;
+    let mut w = World::new(192, 7);
+    w.populate(1, 1, 900);
+    let school = w.buildings.iter().position(|b| b.alive && b.kind == SCHOOL).unwrap();
+    let goal = w.bh(school);
+    let (x, z) = w.door_approach(&w.buildings[school]);
+    let i = w.spawn(1, 12., true, 123).unwrap();
+    w.tick = w.hour_ticks() * 15;
+    let p = &mut w.people[i];
+    p.x = x;
+    p.z = z;
+    p.goal = goal;
+    p.act = Act::Study;
+    p.leg = 1;
+    w.update_people();
+    assert_ne!(w.people[i].place, goal);
+    assert_ne!(w.people[i].goal, goal);
+}

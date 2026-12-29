@@ -166,8 +166,13 @@ fn a_damaged_house_is_boarded_in_days_and_rebuilt_in_months() {
 #[test]
 fn service_vehicles_steer_smoothly_and_do_not_overlap() {
     let mut w = town();
-    for n in 0..4 {
-        let i = w.buildings.iter().enumerate().filter(|(_, b)| b.alive && b.kind == APARTMENT).nth(n).unwrap().0;
+    // The housing catalog now includes several apartment designs. Pick
+    // four distinct apartment blocks before the first incident changes them.
+    let sites: Vec<_> = w.buildings.iter().enumerate()
+        .filter(|(_, b)| b.alive && w.def(b).role == moderton_engine::catalog::Role::Home && b.floors >= 4)
+        .map(|(i, _)| i).take(4).collect();
+    assert_eq!(sites.len(), 4);
+    for i in sites {
         let (x, z) = w.center_of(i);
         w.explode(x + 9.0, w.buildings[i].y + 5.0, z, 14.0, 620.0);
         w.ignite(i, 100.0);

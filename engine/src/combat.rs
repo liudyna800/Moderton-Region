@@ -410,9 +410,15 @@ impl World {
     }
 
     fn update_air_defense(&mut self) {
-        if self.projectiles.is_empty() || self.tick % 5 != 0 {
+        if self.tick % 5 != 0 {
             return;
         }
+        // Cooldowns count simulation intervals, even when there are no
+        // targets. A counter reaching zero is ready on this update.
+        for b in &mut self.buildings {
+            b.cooldown = b.cooldown.saturating_sub(1);
+        }
+        if self.projectiles.is_empty() { return; }
         let mut threats: Vec<(u32, u16, [f32; 3])> = self
             .projectiles
             .iter()
@@ -443,7 +449,6 @@ impl World {
                 continue;
             }
             if b.cooldown > 0 {
-                self.buildings[i].cooldown -= 1;
                 continue;
             }
             let Some(country) = self.country_of(b.city) else { continue };
@@ -489,7 +494,9 @@ impl World {
                     if p.kind == Shot::Interceptor {
                         match list.iter().find(|q| q.id == p.chase && !gone.contains(&q.id)) {
                             Some(q) => aim = q.pos,
-                            None => p.life = 0,
+                            // A vanished target must not yield a second
+                            // event at its last known position.
+                            None => { gone.push(p.id); continue; }
                         }
                     } else {
                         let flat = ((aim[0] - p.pos[0]).powi(2) + (aim[2] - p.pos[2]).powi(2)).sqrt();

@@ -192,6 +192,7 @@ fn clear_people(from:Point,to:Point,near:&[LocalPerson])->bool{
     let len2=dx*dx+dz*dz;
     if len2<1e-9{return true;}
     near.iter().all(|n|{
+        #[cfg(test)] STEERING_BODY_CHECKS.with(|n|n.set(n.get()+1));
         let (x,z)=(from.0-n.p.0,from.1-n.p.1);
         let old=x*x+z*z;
         let end=gap2(to,n.p);
@@ -231,7 +232,10 @@ fn separation_gain(from:Point,to:Point,near:&[LocalPerson])->Option<f32>{
     (gain>0.000002).then_some(gain)
 }
 #[cfg(test)]
-thread_local! {static STEERING_LOOKAHEAD:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+thread_local! {
+    static STEERING_LOOKAHEAD:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static STEERING_BODY_CHECKS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
 fn room_at(p:Point,near:&[LocalPerson])->f32{
     near.iter().map(|n|gap2(p,n.p)).fold(FOLLOW_GAP*FOLLOW_GAP,f32::min)
 }
@@ -1280,15 +1284,22 @@ impl World {
     /// through the encounter, and give a narrow passage to the lower-ID
     /// walker rather than having both directions reverse every few ticks.
     pub(crate) fn pedestrian_step(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
-        self.pedestrian_step_search::<true>(i,desired,allow_lot)
+        self.pedestrian_step_search::<true,true>(i,desired,allow_lot)
     }
 
-    fn pedestrian_step_search<const PRUNE:bool>(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
+    fn pedestrian_step_search<const PRUNE:bool,const NEAREST_FIRST:bool>(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
         let c=&self.people[i];let from=(c.x,c.z);
         let (dx,dz)=(desired.0-from.0,desired.1-from.1);let len=dx.hypot(dz);
         if len<0.0001{return Some(from);}
-        let near=self.nearby_people(i,from,len+2.05);
-        let starting_room=room_at(from,&near);
+        let mut near=self.nearby_people(i,from,len+2.05);
+        let mut nearest=0;
+        let mut starting_room=FOLLOW_GAP*FOLLOW_GAP;
+        if NEAREST_FIRST{
+            for (k,n) in near.iter().enumerate(){
+                let d=gap2(from,n.p);
+                if d<starting_room{starting_room=d;nearest=k;}
+            }
+        }else{starting_room=room_at(from,&near);}
         let overlapping=starting_room<PERSON_GAP*PERSON_GAP-0.000001;
         if overlapping{
             if let Some(p)=self.separate_pedestrians(i,from,len,allow_lot,&near){return Some(p);}
@@ -1297,6 +1308,13 @@ impl World {
             if self.pedestrian_roadway(from){return Some(self.pedestrian_retreat(i,from,len,allow_lot,&near).unwrap_or(from));}
             return Some(self.yield_to_crossing(i,from,len,allow_lot,&near).unwrap_or(from));
         }
+        // The overlap solver sums penetration energy in the original
+        // order, and the crossing exit chooses among potentially tied
+        // approaching walkers; both ran above with untouched neighbours.
+        // The ordinary steering search below uses this list only for
+        // boolean collision/presence tests and finite non-negative minima.
+        // Check the closest likely blocker first in each swept-body test.
+        if NEAREST_FIRST&&nearest!=0{near.swap(0,nearest);}
         let terrain_clear=|p:Point|self.pedestrian_surface(i,p,allow_lot)&&self.pedestrian_clear(from,p)&&self.pedestrian_signal_open(from,p);
         let direct_terrain=self.pedestrian_surface(i,desired,allow_lot)&&self.pedestrian_clear(from,desired);
         let direct_person=clear_people(from,desired,&near);
@@ -2191,14 +2209,17 @@ impl World {
                         continue;
                     };
                     while sent < need {
-                        let (Some(&i), Some(&id)) = (workers.last(), cars.last()) else {
+                        let Some(&i) = workers.last() else { break; };
+                        // Preserve the usual newest-first stock order, but
+                        // a blocked driveway or unreachable pickup for one
+                        // vehicle must not starve every usable factory car.
+                        // Keep failed candidates in stock for other dealers
+                        // and future market passes, including reopened roads.
+                        let Some(index) = cars.iter().rposition(|&id| self.plan_drive(i, id, h, dealer, true, None)) else {
                             break;
                         };
-                        if !self.plan_drive(i, id, h, dealer, true, None) {
-                            break;
-                        }
                         workers.pop();
-                        cars.pop();
+                        cars.remove(index);
                         self.leave(i);
                         let p = &mut self.people[i];
                         p.state = State::Moving;
@@ -3146,6 +3167,7 @@ mod steering_prune016_tests {
         let mut seed=391u32;
         let mut rng=|| {seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);(seed>>8) as f32/16777216.};
         let mut old_queries=0;let mut new_queries=0;let mut checked=0;
+        let mut prior_bodies=0;let mut new_bodies=0;
         for t in 0..320 {
             let (x,z)=(100.,100.);
             // Mix conflicting headings, bottlenecks, old overlapping bodies
@@ -3166,17 +3188,25 @@ mod steering_prune016_tests {
                 let (s,c)=angle.sin_cos();let d=0.03+rng()*0.30;
                 let goal=(p.x+s*d,p.z+c*d);
                 STEERING_LOOKAHEAD.with(|n|n.set(0));
-                let old=w.pedestrian_step_search::<false>(i,goal,t%2==0);
+                let old=w.pedestrian_step_search::<false,false>(i,goal,t%2==0);
                 old_queries+=STEERING_LOOKAHEAD.with(|n|n.get());
                 STEERING_LOOKAHEAD.with(|n|n.set(0));
-                let candidate=w.pedestrian_step_search::<true>(i,goal,t%2==0);
+                STEERING_BODY_CHECKS.with(|n|n.set(0));
+                let candidate=w.pedestrian_step_search::<true,true>(i,goal,t%2==0);
                 new_queries+=STEERING_LOOKAHEAD.with(|n|n.get());
+                new_bodies+=STEERING_BODY_CHECKS.with(|n|n.get());
+                STEERING_BODY_CHECKS.with(|n|n.set(0));
+                let previous=w.pedestrian_step_search::<true,false>(i,goal,t%2==0);
+                prior_bodies+=STEERING_BODY_CHECKS.with(|n|n.get());
+                assert_eq!(previous.map(|p|(p.0.to_bits(),p.1.to_bits())),candidate.map(|p|(p.0.to_bits(),p.1.to_bits())));
                 assert_eq!(old.map(|p|(p.0.to_bits(),p.1.to_bits())),candidate.map(|p|(p.0.to_bits(),p.1.to_bits())));
                 checked+=1;
             }
             w.tick+=1;
         }
         println!("{} exact decisions, lookahead queries old={} new={}",checked,old_queries,new_queries);
+        println!("Exact prior-pruned body checks {}, nearest-first {}",prior_bodies,new_bodies);
+        assert!(new_bodies<prior_bodies,"fewer per-body swept tests expected");
         assert!(old_queries>10000&&new_queries*4<old_queries*3,"expected >25% fewer expensive lookahead checks");
     }
 }

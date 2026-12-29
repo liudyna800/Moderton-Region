@@ -959,7 +959,7 @@ impl World {
         for i in 0..self.people.len() {
             let age = self.age(&self.people[i]);
             if self.people[i].alive && self.people[i].city == id && (18.0..65.0).contains(&age) {
-                self.find_job(i);
+                self.find_initial_job(i);
                 if i % 512 == 511 {
                     self.refresh_stats();
                 }

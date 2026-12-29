@@ -957,7 +957,18 @@ impl World {
         if self.talking(i) { return; }
         let look = self.look(i);
         let goal = self.people[i].goal;
-        let Some(door) = self.b(goal).map(|b| b.door) else {
+        let door = self.b(goal).map(|b| b.door);
+        // Removing a civilian destination does not remove the street.
+        // A walker already crossing it still has a usable route anchor.
+        // Follow only those existing road legs until reaching pavement;
+        // never invent a new doorway for the removed destination.
+        let p=&self.people[i];
+        let finish_crossing=door.is_none()&&goal!=0&&p.ride==Ride::Foot&&p.place!=goal
+            && self.pedestrian_roadway((p.x,p.z))
+            && p.path.get(p.leg as usize).is_some_and(|&cell|self.map.road[cell as usize]);
+        let door=if let Some(door)=door {door}
+        else if finish_crossing {self.footstep(i,p.leg as usize)}
+        else {
             // Destination is gone (or was never chosen): think again right on the street.
             if goal != 0 || self.tick % 10 == i as u32 % 10 {
                 // Moving park visitors keep their visit place until the
@@ -966,10 +977,12 @@ impl World {
                 if goal!=0 && self.people[i].place==goal {
                     self.people[i].place=0;
                     self.people[i].wake=0;
-                    self.people[i].leg=0;
                 }
-                self.people[i].goal = 0;
-                self.people[i].path.clear();
+                if goal!=0 {
+                    self.clear_destination(i);
+                } else {
+                    self.people[i].path.clear();
+                }
                 self.decide(i);
                 if self.people[i].alive && self.people[i].state == State::Moving && self.people[i].goal == 0 {
                     self.wander(i);
@@ -1019,6 +1032,15 @@ impl World {
         let mut left = look.speed;
         for _ in 0..5 {
             let leg = self.people[i].leg as usize;
+            if finish_crossing {
+                let p=&self.people[i];
+                if !self.pedestrian_roadway((p.x,p.z))
+                    || !p.path.get(leg).is_some_and(|&cell|self.map.road[cell as usize]) {
+                    // Replan on the next tick, without consuming leftover
+                    // movement or advancing toward a nonexistent entrance.
+                    return;
+                }
+            }
             // A one-cell route has no incoming or outgoing direction. Its
             // generic waypoint is on the east side even for a north-facing
             // entrance. If already on the entrance-side sidewalk, take the
@@ -2318,6 +2340,18 @@ impl World {
     }
 
     pub fn find_job(&mut self, i: usize) {
+        self.find_job_impl(i, true);
+    }
+
+    /// Founding a prebuilt city also consumes the generator used for its
+    /// streets and neighbouring towns. Preserve its established initial
+    /// employment allocation; municipal fallback remains available during
+    /// the resident's first ordinary decision or later arrivals.
+    pub(crate) fn find_initial_job(&mut self, i: usize) {
+        self.find_job_impl(i, false);
+    }
+
+    fn find_job_impl(&mut self, i: usize, municipal: bool) {
         // Every hiring entry point, including relocation to a new city,
         // uses the same working-age limits as the resident's daily routine.
         // Finding housing must not reserve an office job for a child or a retiree.
@@ -2336,12 +2370,21 @@ impl World {
         // filled most of the listed civilian employers, including schools
         // and hospitals.
         // If sampling missed a vacancy, check the remaining civilian jobs.
+        // The additional municipal fallback must not put a hungry
+        // resident on a new shift just before their normal meal decision.
+        let person=&self.people[i];
+        let municipal=municipal && person.hunger<=0.5;
         let vacancy=self.cities[city.wrapping_sub(1) as usize].stats.open_jobs.iter().copied().find(|&h|{
             self.b(h).is_some_and(|b|{
                 let d=self.def(b);
+                // A public service can be the only remaining vacancy after
+                // a group of residents has filled the cached jobs. Builders
+                // are private materials producers but also staff city works.
                 b.city==city && (matches!(d.role,Role::Shop|Role::Meal|Role::School|Role::Hospital)
+                    || municipal && d.public && matches!(d.role,Role::CityHall|Role::Depot|Role::Fire)
                     || d.role==Role::Producer && matches!(b.kind,kind::FARM|kind::FACTORY|kind::OFFICE)
-                        && matches!(d.output as usize,FOOD|GOODS|SERVICE))
+                        && matches!(d.output as usize,FOOD|GOODS|SERVICE)
+                    || municipal && d.role==Role::Producer && b.kind==kind::BUILDERS && d.output as usize==MATERIALS)
                     && self.job_vacant(h,b)
             })
         });

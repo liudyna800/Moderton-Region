@@ -688,8 +688,8 @@ void main(){vec2 u=v_uv;float r=length(u);
 
 /** Turns the small picture into pixel art: few shades per colour, dark contours, hard pixels. */
 export const BLIT_FS = `
-out vec4 o;uniform sampler2D u_src,u_depth;uniform vec2 u_shift;uniform float u_size,u_density;
-float at(ivec2 p){return texelFetch(u_depth,p,0).r*3000.;}
+out vec4 o;uniform sampler2D u_src,u_depth;uniform vec2 u_shift;uniform float u_size,u_density,u_depthRange;
+float at(ivec2 p){return texelFetch(u_depth,p,0).r*u_depthRange;}
 void main(){ivec2 p=ivec2(floor((gl_FragCoord.xy+u_shift)/u_size))+1;vec3 c=texelFetch(u_src,p,0).rgb;
  float d=at(p),l=at(p+ivec2(-1,0)),r=at(p+ivec2(1,0)),b=at(p+ivec2(0,-1)),t=at(p+ivec2(0,1));
  // Second difference: slopes and flat ground give nothing, only steps between things do.

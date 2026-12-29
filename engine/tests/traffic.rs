@@ -600,3 +600,95 @@ fn a_car_commute_is_not_reserved_when_parking_requires_more_walking_than_the_dir
     assert_eq!(w.traffic.vehicles[id].bay,initial);
     assert_eq!((w.traffic.vehicles[id].x,w.traffic.vehicles[id].z),old);
 }
+
+#[test]
+fn edited_bend_never_routes_through_a_closed_cell_before_the_next_tick() {
+    let mut w=test_city();
+    w.draw_road(30,20,30,30);
+    w.draw_road(30,30,50,30);
+    w.roads.rebuild(&w.map);
+    let start=w.map.idx(20,20).unwrap();
+    let end=w.map.idx(50,30).unwrap();
+    let cut=w.map.idx(30,25).unwrap();
+    assert!(w.roads.route(&w.map,start,end).is_some());
+    assert!(w.set_road(cut,false));
+    assert!(w.roads.dirty);
+    // Saving a freshly edited map does not require a query/rebuild.
+    let save=w.save();
+    let mut w=World::load(&save).unwrap();
+    assert_eq!(w.save(),save);
+    assert!(w.roads.dirty);
+    assert!(w.roads.route(&w.map,start,end).is_none(),
+        "a compressed edge was still traversable after a real ordinary street closure");
+    // Reopen the only connection; a query in this same tick sees it
+    // without waiting for the periodic road update.
+    assert!(w.set_road(cut,true));
+    let path=w.roads.route(&w.map,start,end).expect("new connection must be usable now");
+    let crosses=path.windows(2).any(|p|{
+        let (a,b)=(w.map.xz(p[0] as usize),w.map.xz(p[1] as usize));
+        let c=w.map.xz(cut);
+        a.0==b.0&&a.0==c.0&&(a.1.min(b.1)..=a.1.max(b.1)).contains(&c.1)
+    });
+    assert!(crosses);
+}
+
+#[test]
+fn trip_booking_respects_a_just_edited_connection_in_both_directions() {
+    let mut w=test_city();
+    w.draw_road(10,30,60,30);
+    w.draw_road(30,20,30,30);
+    w.roads.rebuild(&w.map);
+    let home=w.place(kind::HOUSE,21,21,1,1.).unwrap();
+    let work=w.place(kind::OFFICE,39,31,1,1.).unwrap();
+    let lot=w.place(PARKING,21,18,1,1.).unwrap();
+    let destination=w.place(PARKING,39,28,1,1.).unwrap();
+    let i=resident(&mut w,home);
+    let h=w.ph(i);
+    let id=w.add_vehicle(Owner::Citizen(h),lot).unwrap();
+    let initial=(w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+    let cut=w.map.idx(30,25).unwrap();
+    assert!(w.set_road(cut,false));
+    assert!(w.roads.dirty);
+    assert!(!w.start_drive(i,home,work,30),
+        "the car must not reserve a journey over a freshly disconnected graph");
+    assert_eq!(w.active_car(h),None);
+    assert!(w.traffic.vehicles[id].trip.is_none());
+    assert_eq!(w.parking_count(destination),0);
+    assert_eq!((w.traffic.vehicles[id].x,w.traffic.vehicles[id].z),initial);
+    // A genuine reopening is available without an explicit rebuild.
+    assert!(w.set_road(cut,true));
+    w.go(i,work,Act::Work);
+    wait_until(&mut w,|w|w.active_car(h)==Some(id)||w.people[i].place==work);
+    assert_eq!(w.active_car(h),Some(id),"must choose legitimate new street connection");
+    wait_until(&mut w,|w|w.people[i].place==work&&w.people[i].state==State::Inside);
+    assert_eq!(w.parking_count(destination),1);
+    assert!(w.traffic.vehicles[id].trip.is_none());
+}
+
+#[test]
+fn offstreet_pickup_can_use_a_newly_connected_destination_lot() {
+    let mut w=test_city();
+    w.draw_road(10,30,60,30);
+    w.roads.rebuild(&w.map);
+    let work=w.place(kind::OFFICE,39,31,1,1.).unwrap();
+    let lot=w.place(PARKING,21,18,1,1.).unwrap();
+    let dest=w.place(PARKING,39,28,1,1.).unwrap();
+    let i=w.spawn(1,30.,true,1).unwrap();
+    let h=w.ph(i);
+    let id=w.add_vehicle(Owner::Citizen(h),lot).unwrap();
+    // A grassy pickup starts with a terrain route. There is no earlier
+    // road query to refresh the compression graph during this booking.
+    let at=w.map.idx(21,22).unwrap();
+    assert!(!w.map.road[at]&&w.map.building[at]==0);
+    (w.people[i].x,w.people[i].z)=w.map.center(at);
+    let a=w.b(lot).unwrap().access as usize;
+    let b=w.b(dest).unwrap().access as usize;
+    assert_ne!(w.roads.net[a],w.roads.net[b]);
+    assert!(!w.start_drive(i,0,work,30));
+    w.draw_road(30,20,30,30);
+    assert!(w.roads.dirty);
+    assert_ne!(w.roads.net[a],w.roads.net[b]);
+    assert!(w.start_drive(i,0,work,30),"bay selection must recognize the new connection before a route query");
+    assert!(w.traffic.vehicles[id].trip.is_some());
+    assert_eq!(w.roads.net[a],w.roads.net[b]);
+}

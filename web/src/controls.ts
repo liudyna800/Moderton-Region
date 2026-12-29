@@ -1,5 +1,6 @@
 import type { ModertonEngine } from './engine';
 import { clamp } from './math';
+import { pixelZoomLimit } from './camera';
 import { CELL } from './protocol';
 
 /** Mouse, keyboard and touch for all four cameras. */
@@ -154,7 +155,7 @@ export class Controls {
     // Other pointer events may have moved the camera since the last frame.
     c.update(this.engine.renderer.ground);
     const before = anchor ? this.engine.pick(u, v) : null;
-    c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 40 : 45, c.mode === 'pixel' ? Math.max(1200, this.engine.renderer.size * CELL * 1.1) : 1500);
+    c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 40 : 45, c.mode === 'pixel' ? pixelZoomLimit(this.engine.renderer.size * CELL, c.aspect) : 1500);
     c.update(this.engine.renderer.ground);
     const after = before ? this.engine.pick(u, v) : null;
     // Zoom towards the pointer.

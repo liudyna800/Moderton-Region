@@ -1368,7 +1368,7 @@ export class Renderer {
     gl.disable(gl.DEPTH_TEST);
     this.bind(5, this.low.depth); this.bind(6, this.low.tex);
     const shift = (free: number, size: number, frac: number): number => ((size - 2) * a.size - free) / 2 + Math.round(frac * a.size);
-    this.programs.blit.use().i('u_src', 6).i('u_depth', 5).f('u_shift', shift(cam.width, w, a.shiftX), shift(cam.height, h, a.shiftY)).f('u_size', a.size).f('u_density', a.density);
+    this.programs.blit.use().i('u_src', 6).i('u_depth', 5).f('u_shift', shift(cam.width, w, a.shiftX), shift(cam.height, h, a.shiftY)).f('u_size', a.size).f('u_density', a.density).f('u_depthRange',cam.far);
     gl.bindVertexArray(this.empty);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }

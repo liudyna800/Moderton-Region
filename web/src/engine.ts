@@ -1,4 +1,4 @@
-import { Camera, type CameraMode } from './camera';
+import { Camera, pixelZoomLimit, type CameraMode } from './camera';
 import { INSET, Interior, type Solid } from './interior';
 import { Controls } from './controls';
 import { clamp, lerp, norm, type Vec3 } from './math';
@@ -166,7 +166,7 @@ export class ModertonEngine {
   setMode(mode: CameraMode): void {
     ++this.cameraRequest;
     if (mode !== 'person' && this.camera.mode === 'person') this.follow(0);
-    this.camera.switchTo(mode, this.renderer.ground);
+    this.camera.switchTo(mode, this.renderer.ground, pixelZoomLimit(this.renderer.size * CELL, this.camera.aspect));
   }
   /** The camera may start indoors when nobody is out yet. Ordinary
    * map taps retain the street-only selection used by citizenNear(). */

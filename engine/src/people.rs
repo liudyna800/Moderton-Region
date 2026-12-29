@@ -978,7 +978,11 @@ impl World {
         // Park walks use an outdoor path instead of indoor arrive(), so
         // revalidate their destination here before starting or finishing
         // the stroll. A cancelled walk does not grant recreation credit.
-        if self.b(goal).is_some_and(|b|self.def(b).role==Role::Park&&!self.park_available(b)) {
+        // A pedestrian already in the carriageway keeps the current
+        // route just until reaching pavement, rather than stopping or
+        // reversing in the traffic lane when the venue closes.
+        if self.b(goal).is_some_and(|b|self.def(b).role==Role::Park&&!self.park_available(b))
+            && !self.pedestrian_roadway((p.x,p.z)) {
             if self.people[i].place==goal {
                 self.people[i].place=0;
                 self.people[i].wake=0;
@@ -992,7 +996,8 @@ impl World {
         let p = &self.people[i];
         let class_over = p.act == Act::Study && self.hour() >= self.school_end(i)
             && !self.pedestrian_roadway((p.x, p.z));
-        if class_over || self.tick%30==i as u32%30 && self.activity_closed(goal,p.act) {
+        if class_over || self.tick%30==i as u32%30 && self.activity_closed(goal,p.act)
+            && !self.pedestrian_roadway((p.x,p.z)) {
             self.clear_destination(i);
             self.decide(i);
             return;

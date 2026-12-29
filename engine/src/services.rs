@@ -1028,23 +1028,31 @@ impl World {
     /// Never dispatch along an invalid road cell or a foreign network.
     fn medical_road(&self,city:u16,at:(f32,f32),preferred:Option<u32>,nets:&BTreeSet<(u16,u16)>)->Option<u32>{
         let usable=|r:u32| self.roads.net.get(r as usize).is_some_and(|&n|n!=0);
-        let nearest=preferred.filter(|&r|usable(r)).or_else(||self.nearest_road(at.0,at.1).map(|r|r as u32).filter(|&r|usable(r)));
+        let cell=self.map.at(at.0,at.1)?;
+        // Road connectivity guarantees that the van reaches the kerb, not
+        // that its crew reaches the patient. A nearby road can be across an
+        // unbridged river or a solid block. Keep the normal preferred kerb
+        // whenever it is physically reachable on foot.
+        let walkable=|r:u32|cell==r as usize||self.map.detour(cell,r as usize,1,2).is_some();
+        let closest=preferred.filter(|&r|usable(r)).or_else(||self.nearest_road(at.0,at.1).map(|r|r as u32).filter(|&r|usable(r)));
+        let nearest=closest.filter(|&r|walkable(r));
         let Some(country)=self.countries_of_city(city)else{return nearest;};
         if nearest.is_some_and(|r|nets.contains(&(country,self.roads.net[r as usize])))
             || nets.range((country,0)..=(country,u16::MAX)).next().is_none() {return nearest;}
-        // Only retry nearby streets. A far away connected road is no help to
-        // a patient the crew cannot physically walk to.
-        let cell=self.map.at(at.0,at.1)?;
+        // Only retry nearby streets. Check candidates in distance order and
+        // stop as soon as one has both an ambulance route and a walkable
+        // approach; ordinary calls do not do this extra search.
         let (x,z)=self.map.xz(cell);
-        let mut best=None::<(f32,u32)>;
+        let mut alternatives=Vec::<(f32,u32)>::new();
         for dz in -4..=4{for dx in -4..=4{
             let Some(r)=self.map.idx(x+dx,z+dz)else{continue;};
-            if !nets.contains(&(country,self.roads.net[r])) {continue;}
+            if Some(r as u32)==closest||!nets.contains(&(country,self.roads.net[r])) {continue;}
             let q=self.map.center(r);
             let d=(q.0-at.0).hypot(q.1-at.1);
-            if d<=48.0&&best.is_none_or(|(old,_)|d<old){best=Some((d,r as u32));}
+            if d<=48.0{alternatives.push((d,r as u32));}
         }}
-        best.map(|(_,r)|r).or(nearest)
+        alternatives.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        alternatives.into_iter().find_map(|(_,r)|walkable(r).then_some(r)).or(nearest)
     }
 
     /// One temporary result per actual building/floor, shared by all
@@ -1074,6 +1082,9 @@ impl World {
         let mut bases: BTreeMap<(u16, u8), Vec<Handle>> = BTreeMap::new();
         let mut later = vec![];
         self.reconcile_roadworks();
+        // Dispatch compares component IDs across all its calls. Refresh
+        // first so a later route query cannot renumber that snapshot.
+        self.roads.ensure_current(&self.map);
         let road_calls = if day { self.roadwork_dispatch_calls() } else { Vec::new() };
         let road_cities:BTreeSet<_> = road_calls.iter().map(|c|c.0).collect();
         for (city,target,road,aim) in road_calls {

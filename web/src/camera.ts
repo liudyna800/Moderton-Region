@@ -6,6 +6,13 @@ export type CameraMode = 'pixel' | 'iso' | 'free' | 'person';
 const PIXEL_PITCH = 0.93;
 const PIXEL_ZOOM_FACTOR = 0.6;
 
+// Allow the square world to fit even when the map is opened on a narrow
+// portrait screen. Leave room for the pixel-art scale's discrete steps.
+export function pixelZoomLimit(world: number, aspect: number): number {
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  return Math.max(1200, world * 1.25 * Math.max(1, 1 / a));
+}
+
 export class Camera {
   /** Set while rooms are being drawn, so walls next to the eye are not cut away. */
   close = false;
@@ -63,7 +70,14 @@ export class Camera {
   private updatePixel(): void {
     const a = this.art, unit = Math.max(1, Math.round(this.height / 700)) * 2, scale = this.height / this.zoom;
     let best = 1e9;
-    for (const density of [0.25, 0.5, 1, 2, 4, 6]) for (let size = unit; size <= (density === 6 ? unit * 5 : density === 0.25 ? unit * 1.5 : unit * 1.5); size += Math.max(1, unit / 2)) {
+    const densities = [0.25, 0.5, 1, 2, 4, 6];
+    // The original density floor made scrolling stop visibly zooming out
+    // long before a large world fitted on screen. Keep all existing near
+    // scales and add dyadic overview levels only below the old floor.
+    if (scale > 0 && scale < 0.25 * unit) {
+      for (let d = 0.125; d * unit >= scale * 0.5 && d >= 1 / 16384; d *= 0.5) densities.push(d);
+    }
+    for (const density of densities) for (let size = unit; size <= (density === 6 ? unit * 5 : density === 0.25 ? unit * 1.5 : unit * 1.5); size += Math.max(1, unit / 2)) {
       const off = Math.abs(Math.log((density * size) / scale));
       if (off < best - 1e-6) { best = off; a.density = density; a.size = size; }
     }
@@ -74,8 +88,12 @@ export class Camera {
     a.shiftX = u - su; a.shiftY = v - sv;
     const x = su / a.density, z = -sv / a.density / sin;
     this.eye = [x - this.dir[0] * 120, -this.dir[1] * 120, z - this.dir[2] * 120];
-    this.fov = 0.5; this.far = 3000;
-    this.vp = mul(ortho(a.w / a.density, a.h / a.density, -1500, 1500), lookTo(this.eye, this.dir));
+    this.fov = 0.5;
+    // On an oblique map a wide vertical span also spans a large distance
+    // along the viewing ray. Increase depth coverage at overview scales
+    // so terrain and buildings at both ends remain inside the frustum.
+    this.far = Math.max(3000, a.h / a.density * cos / sin + 1024);
+    this.vp = mul(ortho(a.w / a.density, a.h / a.density, -this.far / 2, this.far / 2), lookTo(this.eye, this.dir));
   }
 
   /** Metres of ground per screen pixel, across and into the picture. */
@@ -88,11 +106,18 @@ export class Camera {
   origin(u: number, v: number): Vec3 {
     if (this.mode !== 'pixel') return this.eye;
     const a = this.art, x = ((u - 0.5) * this.width) / a.size / a.density + a.shiftX / a.density, y = ((0.5 - v) * this.height) / a.size / a.density + a.shiftY / a.density;
-    return [0, 1, 2].map((k) => this.eye[k] + this.right[k] * x + this.up[k] * y - this.dir[k] * 200) as Vec3;
+    const origin = [0, 1, 2].map((k) => this.eye[k] + this.right[k] * x + this.up[k] * y - this.dir[k] * 200) as Vec3;
+    // Shift along the very same ray, not across the picture: a corner of
+    // a wide oblique view may otherwise start below the ground (or so far
+    // above it that the fixed-step picker cannot reach it). Ordinary
+    // terrain is at most 90 m high, with buildings above that.
+    const shift = (clamp(origin[1], 200, 400) - origin[1]) / this.dir[1];
+    if (shift) for (let k = 0; k < 3; k++) origin[k] += this.dir[k] * shift;
+    return origin;
   }
 
   /** Carries the place being looked at over to another view. */
-  switchTo(mode: CameraMode, ground: (x: number, z: number) => number): void {
+  switchTo(mode: CameraMode, ground: (x: number, z: number) => number, pixelMax = 1200): void {
     if (mode === this.mode) return;
     const from = this.mode;
     if (from === 'pixel') {
@@ -122,7 +147,7 @@ export class Camera {
     if (mode === 'iso') this.zoom = clamp(this.zoom, 45, 1500);
     if (mode === 'pixel') {
       const previous=this.zoom;
-      this.zoom=clamp(previous*PIXEL_ZOOM_FACTOR,40,1200);
+      this.zoom=clamp(previous*PIXEL_ZOOM_FACTOR,40,pixelMax);
       this.pixelZoomEntry={previous,converted:this.zoom};
     }
 

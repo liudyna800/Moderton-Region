@@ -157,8 +157,16 @@ impl Roads {
         true
     }
 
+    /// A street edit can change a compressed edge or split/join component
+    /// IDs before the periodic update. Refresh once on demand, after the
+    /// entire sequence of edits, before using either representation.
+    pub(crate) fn ensure_current(&mut self, map:&Map) {
+        if self.dirty {self.rebuild(map);}
+    }
+
     /// Route from one road cell to another as a list of turning cells, both ends included.
     pub fn route(&mut self, map: &Map, a: usize, b: usize) -> Option<Vec<u32>> {
+        self.ensure_current(map);
         if !map.road[a] || !map.road[b] || self.net[a] != self.net[b] || self.net[a] == 0 {
             return None;
         }
@@ -166,12 +174,6 @@ impl Roads {
         {
             self.scratch.route_counts.0+=1;
             if self.scratch.cache_disabled {return self.search_route(map,a,b);}
-        }
-        // Road edits can temporarily leave the compression graph stale.
-        // Never read or populate this cache until the graph is rebuilt.
-        if self.dirty {
-            self.scratch.route_cache.clear();
-            return self.search_route(map, a, b);
         }
         // A self-route needs neither graph search nor cache lookup.
         if a == b {return Some(vec![a as u32]);}
@@ -195,7 +197,7 @@ impl Roads {
         result
     }
 
-    /// Exact original search, used also while road topology is dirty.
+    /// Exact graph search on a current topology.
     fn search_route(&mut self,map:&Map,a:usize,b:usize)->Option<Vec<u32>> {
         if self.straight(map, a, b) {
             return Some(if a == b { vec![a as u32] } else { vec![a as u32, b as u32] });
@@ -321,14 +323,19 @@ mod civilian_route_cache011_tests {
         let save=w.save();let mut loaded=World::load(&save).unwrap();
         assert_eq!(loaded.save(),save);
         for (&(a,b),want) in pairs.iter().zip(&expected){assert_eq!(&loaded.roads.route(&loaded.map,a,b),want);}
-        // Remove a real road cell. Compare dirty path behavior to the
-        // original search, then rebuild; no stale cached path may survive.
+        // After a real edit, compare the lazy refresh to an independent
+        // explicit rebuild and exact uncached search on the new graph.
+        // The old cached path must not cross the newly closed street.
         let remove=w.map.road.iter().enumerate().find(|&(i,r)|*r&&w.map.road_mask(i).count_ones()==2&&!doors.contains(&i)).unwrap().0;
         assert!(w.set_road(remove,false));
+        let mut reference=w.roads.clone();
+        reference.rebuild(&w.map);
         for &(a,b) in pairs.iter().take(128) {
-            let want=w.roads.search_route(&w.map,a,b);
+            let want=if reference.net[a]==reference.net[b]&&reference.net[a]!=0{reference.search_route(&w.map,a,b)}else{None};
             assert_eq!(w.roads.route(&w.map,a,b),want);
         }
+        assert!(!w.roads.dirty);
+        assert_eq!(w.roads.net,reference.net);
         w.roads.rebuild(&w.map);
         for &(a,b) in &pairs {
             let want=if w.roads.net[a]==w.roads.net[b]&&w.roads.net[a]!=0{w.roads.search_route(&w.map,a,b)}else{None};

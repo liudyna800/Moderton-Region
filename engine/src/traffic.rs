@@ -742,6 +742,9 @@ impl World {
     /// their routes again wastes work and can hide a reachable second lot.
     /// Search the wider walking radius only when the close lots are unusable.
     fn choose_drive_bay(&mut self, road: usize, goal: Handle, exclude: Option<Bay>) -> Option<(Bay, Vec<u32>)> {
+        // The off-street pickup path may have used terrain rather than a
+        // road-route query. Refresh before prefiltering parking by component.
+        self.roads.ensure_current(&self.map);
         let mut tried = BTreeSet::new();
         for reach in [NEAR, REACH] {
             let mut best: Option<(f32, Bay, Vec<u32>)> = None;

@@ -96,3 +96,93 @@ fn visiting_patient_scheduled_to_leave_building_enters_queue() {
     }
     assert!(reached&&w.services.treated>0);
 }
+
+fn river_clinics()->(World,Handle,Handle,usize) {
+    let mut w=World::new(128,42);
+    w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+    let country=w.add_country().unwrap();
+    w.found_city(country,84,84,0).unwrap();
+    // A quiet ordinary river separates two disconnected local streets.
+    for x in 0..w.map.n as i32 {
+        let cell=w.map.idx(x,19).unwrap();w.map.kind[cell]=terrain::DEEP;
+    }
+    w.draw_road(10,18,60,18);
+    w.draw_road(10,23,60,23);
+    w.roads.rebuild(&w.map);
+    let wrong=w.place(HOSPITAL,36,16,1,1.).unwrap();
+    let reachable=w.place(HOSPITAL,36,24,1,1.).unwrap();
+    w.roads.rebuild(&w.map);
+    w.tick=9*w.hour_ticks();
+    for (base,seed) in [(wrong,100),(reachable,200)] {
+        for j in 0..4 {
+            let i=w.spawn(1,30.,true,seed+j).unwrap();
+            w.people[i].job=base;
+            w.put_inside(i,base,Act::Work,100_000);
+        }
+    }
+    let i=w.spawn(1,28.,true,300).unwrap();
+    let cell=w.map.idx(30,20).unwrap();let at=w.map.center(cell);
+    w.people[i].state=State::Moving;w.people[i].ride=Ride::Foot;
+    (w.people[i].x,w.people[i].z)=at;w.people[i].health=0.25;
+    w.collapse_person(i);
+    assert_eq!(w.people[i].state,State::Hurt);
+    let start=w.map.at(w.people[i].x,w.people[i].z).unwrap();
+    let close=w.nearest_road(w.people[i].x,w.people[i].z).unwrap();
+    assert_eq!(w.roads.net[close],w.roads.net[w.b(wrong).unwrap().access as usize]);
+    assert!(w.map.detour(start,close,1,2).is_none(),"nearest road is across the river");
+    assert!(w.map.detour(start,w.map.idx(30,23).unwrap(),1,2).is_some());
+    (w,wrong,reachable,i)
+}
+
+#[test]
+fn ambulance_uses_walkable_bank_when_nearest_road_is_across_water() {
+    let (w,_wrong,reachable,i)=river_clinics();
+    let h=w.ph(i);
+    let saved=w.save();let mut w=World::load(&saved).unwrap();
+    let normalized=w.save();
+    assert!(World::load(&normalized).unwrap().save()==normalized);
+    let mut dispatched=false;let mut loaded=false;
+    for _ in 0..9000 {
+        w.tick+=1;w.update_people();w.update_services();
+        for t in w.services.fleet.iter().filter(|t|t.duty==Duty::Medic&&t.target==h) {
+            assert_eq!(t.base,reachable,"ambulance must reach the actual patient without crossing unbridged water");
+            dispatched=true;loaded|=t.load>0;
+        }
+        if loaded&&w.people[i].state==State::Inside&&w.people[i].place==reachable&&w.people[i].act==Act::Heal {break;}
+    }
+    eprintln!("medical bank: dispatched={dispatched} loaded={loaded} patient={:?} health={} place={}",w.people[i].state,w.people[i].health,w.people[i].place);
+    assert!(dispatched&&loaded,"real crew must physically pick up the patient");
+    assert_eq!(w.people[i].place,reachable);
+    assert_eq!(w.people[i].act,Act::Heal);
+}
+
+
+#[test]
+fn unreachable_medical_bank_does_not_consume_crew_and_can_retry_after_reopening() {
+    let (mut w,wrong,reachable,i)=river_clinics();
+    let h=w.ph(i);
+    // The local clinic is temporarily closed, so the only active hospital
+    // is across the unbridged river. No crew should be sent on a futile trip.
+    w.b_mut(reachable).unwrap().progress=0.8;
+    for _ in 0..180 {
+        w.tick+=1;w.update_people();w.update_services();
+        assert!(!w.services.fleet.iter().any(|t|t.duty==Duty::Medic&&t.target==h));
+    }
+    let saved=w.save();let mut w=World::load(&saved).unwrap();
+    assert_eq!(w.people[i].state,State::Hurt);
+    w.b_mut(reachable).unwrap().progress=1.;
+    // Explicitly start the available local hospital shift after it reopens.
+    for j in 0..2 {
+        let p=w.spawn(1,30.,true,900+j).unwrap();w.people[p].job=reachable;
+        w.put_inside(p,reachable,Act::Work,100_000);
+    }
+    let mut assigned=false;
+    for _ in 0..300 {
+        w.tick+=1;w.update_people();w.update_services();
+        for t in w.services.fleet.iter().filter(|t|t.duty==Duty::Medic&&t.target==h){
+            assert_eq!(t.base,reachable);assert_ne!(t.base,wrong);assigned=true;
+        }
+        if assigned{break;}
+    }
+    assert!(assigned,"the same resident must remain eligible when the local clinic reopens");
+}

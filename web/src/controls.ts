@@ -169,7 +169,15 @@ export class Controls {
       return;
     }
     if (this.pointers.size > 2) return;
-    if (!this.multiGesture && this.brush && p.button === 0 && c.mode !== 'person') { return this.brush((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }
+    if (!this.multiGesture && this.brush && p.button === 0 && c.mode !== 'person') {
+      // Match the tap threshold: tiny jitter belongs to the single tap on
+      // release. Captured contacts can travel beyond the canvas; only paint
+      // points inside its visible bounds, then resume on re-entry.
+      if (this.moved < 6) return;
+      const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
+      if (u >= 0 && u <= 1 && v >= 0 && v <= 1) this.brush(u, v);
+      return;
+    }
     if (c.mode === 'person' || c.mode === 'free') return e.pointerType === 'touch' ? look(dx * 1.6, dy * 1.6) : look(dx, dy);
     if (p.button === 2 && c.mode === 'iso') {
       this.yawTarget = null;

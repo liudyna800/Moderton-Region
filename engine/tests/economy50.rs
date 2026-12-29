@@ -212,3 +212,39 @@ fn civilian_producers_pay_for_available_electricity_only() {
         assert!((w.total_money()-money).abs()<1e-7);
     }
 }
+
+#[test]
+fn bankrupt_civilian_shop_releases_jobs_without_touching_other_employers() {
+    let (mut w,shop,cafe,_,p)=city();
+    for place in [shop,cafe] {
+        w.found_company(moderton_engine::types::slot(place),w.ph(p));
+    }
+    let firm=w.b(shop).unwrap().company as usize-1;
+    let other=w.spawn(1,32.,false,2).unwrap();
+    w.people[p].job=shop;
+    w.people[other].job=cafe;
+    w.b_mut(shop).unwrap().workers=1;
+    w.b_mut(cafe).unwrap().workers=1;
+    w.companies[firm].cash=100.;
+    w.companies[firm].losses=7;
+    w.companies[firm].spent=1.;
+    w.company_day(firm);
+    assert!(!w.companies[firm].alive);
+    assert_eq!(w.b(shop).unwrap().company,0);
+    assert_eq!(w.people[p].job,0,"bankrupt shop employees must be available for a new employer");
+    assert_eq!(w.b(shop).unwrap().workers,0);
+    assert_eq!(w.people[other].job,cafe);
+    assert_eq!(w.b(cafe).unwrap().workers,1);
+    let restored=World::load(&w.save()).unwrap();
+    assert_eq!(restored.people[p].job,0);
+    assert_eq!(restored.b(shop).unwrap().workers,0);
+    // A late completion of the former shift cannot dismiss or pay the
+    // employee who has already accepted another ordinary job.
+    w.people[p].job=cafe;
+    w.b_mut(cafe).unwrap().workers+=1;
+    let money=w.people[p].money;
+    w.pay_shift(p,shop);
+    assert_eq!(w.people[p].job,cafe);
+    assert_eq!(w.b(cafe).unwrap().workers,2);
+    assert_eq!(w.people[p].money,money);
+}

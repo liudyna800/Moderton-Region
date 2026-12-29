@@ -91,3 +91,18 @@ test('rejected incomplete static packet cannot mark an undelivered building as a
  assert.deepEqual(d.apply(packet(b)),packet(b));
  assert.equal(d.apply(packet(b)),null);
 });
+
+test('long ordinary map packets detect a mutation at every word, including final partial groups',()=>{
+ for(const len of [127,128,129,130,131,256,257]){
+   const records=[new Uint32Array(len),new Uint32Array(len)];
+   for(let k=0;k<2;k++){records[k][0]=k+1;for(let i=1;i<len;i++)records[k][i]=(Math.imul(i,2654435761)^0x80000000)>>>0;}
+   const d=new StaticDelta(()=>len);
+   assert.deepEqual(d.apply(packet(...records)),packet(...records));
+   assert.equal(d.apply(packet(...records)),null);
+   for(let i=1;i<len;i++){
+     const k=i&1;records[k][i]^=0x7fc12345;
+     assert.deepEqual(d.apply(packet(...records)),packet(records[k]));
+     assert.equal(d.apply(packet(...records)),null);
+   }
+ }
+});

@@ -73,7 +73,16 @@ export class StaticDelta {
       if (!Number.isSafeInteger(n) || n < 1 || at + n > data.length) throw new Error('Некорректный пакет карты');
       const key = data[at], prev = this.records.get(key);
       let same = prev?.length === n;
-      if (same) for (let i = 0; i < n; i++) if (prev![i] !== data[at+i]) { same = false; break; }
+      // Long terrain and ordinary building records benefit from four
+      // exact word comparisons per iteration. Keep the small-record loop
+      // and the final 0–3 words, including arbitrary packed bit patterns.
+      if (same && prev && n >= 128) {
+        let i = 0;
+        for (; i + 3 < n; i += 4) {
+          if (prev[i] !== data[at+i] || prev[i+1] !== data[at+i+1] || prev[i+2] !== data[at+i+2] || prev[i+3] !== data[at+i+3]) {same=false;break;}
+        }
+        if (same) for (; i < n; i++) if (prev[i] !== data[at+i]) {same=false;break;}
+      } else if (same) for (let i = 0; i < n; i++) if (prev![i] !== data[at+i]) { same = false; break; }
       if (!same) {
         changed.push([at,n]); words += n;
         if (prev) { this.records.delete(key); this.cachedWords -= prev.length; }

@@ -825,6 +825,13 @@ export class Occupants {
       const next=sampleRoute(route,f,reverse),owner=next.leaf?this.doorOwners.get(next.leaf):undefined;
       const blockedDoor=owner!==undefined&&owner!==id;
       const base=next.point,[bx,by,bz]=base,cell=i.cellAt(bx,bz),floor=Math.round((by-i.b.y)/FLOOR);
+      if(!reverse&&i.landing>=0&&(i.b.style===1||i.b.style===2)&&i.cellAt(route[0][0],route[0][2])<0&&cell===i.landing&&i.cellAt(p.x,p.z)!==cell&&Math.abs(by-i.b.y-floor*FLOOR)<.15){
+        // Incoming home routes all converge on the small stair landing.
+        // Leave a passing lane for the bodies already there. Other local
+        // and departing routes retain their existing right-of-way logic.
+        const x0=i.x0+cell%i.nx*i.sx,z0=i.z0+Math.floor(cell/i.nx)*i.sz;
+        if(this.traffic.crowded(id,x0,z0,x0+i.sx,z0+i.sz,by,3,other=>{const q=this.people.get(other);return !!q&&(!!q.local||!!q.journey.phase&&q.route.length>0&&!pausedExit(q.journey)&&!scheduledExit(q.journey,tick));}))break;
+      }
       const lane=!next.leaf&&cell>=0&&cell!==i.stairs&&Math.abs(by-i.b.y-floor*FLOOR)<.15&&f>.0001&&f<.9999;
       const natural=lane?((hash(id)%101)/100-.5)*.48*(next.lateral??0):0;
       const held=lane&&tick<(c.laneUntil??0)?c.laneChoice:undefined;

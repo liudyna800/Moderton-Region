@@ -50,6 +50,9 @@ impl World {
     pub fn pay_shift(&mut self, i: usize, place: Handle) {
         let Some(b) = self.b(place) else { return };
         let (def, company, city, powered) = (self.def(b).clone(), b.company, b.city, b.powered);
+        // An old retail shift can finish after its business went bankrupt.
+        // It must not pay a former employee or revoke their new job.
+        if matches!(def.role, Role::Shop | Role::Meal) && self.people[i].job != place { return; }
         let health = b.integrity();
         let skill = self.people[i].skill;
         let gross = WAGE * (0.6 + 0.4 * skill as f64);
@@ -260,9 +263,22 @@ impl World {
         let c = &mut self.companies[id];
         c.alive = false;
         let (cash, city) = (std::mem::take(&mut c.cash), c.city);
+        let mut released = std::collections::BTreeSet::new();
         for h in std::mem::take(&mut c.buildings) {
+            // A bankrupt shop or cafe is no longer an employer, unlike
+            // a temporarily closed venue that retains its workforce.
+            let retail = self.b(h).is_some_and(|b| b.company as usize == id + 1
+                && matches!(self.def(b).role, Role::Shop | Role::Meal));
             if let Some(b) = self.b_mut(h) {
                 b.company = 0;
+            }
+            if retail { released.insert(h); }
+        }
+        if !released.is_empty() {
+            for i in 0..self.people.len() {
+                if released.contains(&self.people[i].job) {
+                    self.quit_job(i);
+                }
             }
         }
         if let Some(c) = self.cities.get_mut(city.wrapping_sub(1) as usize) {

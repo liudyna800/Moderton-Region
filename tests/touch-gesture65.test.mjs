@@ -177,3 +177,29 @@ test('a canvas hidden during held input does not produce invalid camera coordina
  handlers.get('wheel')({deltaY:120,clientX:0,clientY:0,preventDefault(){}});
  assert.equal(camera.zoom,before);
 });
+
+test('minor jitter on the terrain tool is a single tap, not a brush stroke plus tap',()=>{
+ const {fire,brush,taps}=fixture();
+ fire('pointerdown',1,100,100);
+ fire('pointermove',1,102,101);
+ fire('pointerup',1,103,101);
+ assert.deepEqual(brush,[],'small jitter cannot paint during a tap');
+ assert.deepEqual(taps,[[103/400,101/400]]);
+ fire('pointerdown',2,100,100);
+ fire('pointermove',2,110,100);
+ fire('pointerup',2,110,100);
+ assert.deepEqual(brush,[[110/400,100/400]],'ordinary drag still paints');
+ assert.equal(taps.length,1);
+});
+
+test('captured terrain stroke does not paint outside canvas but resumes inside',()=>{
+ const {fire,brush,taps}=fixture();
+ fire('pointerdown',1,390,200);
+ fire('pointermove',1,405,200);
+ fire('pointermove',1,407,200);
+ assert.deepEqual(brush,[],'no terrain paint outside canvas');
+ fire('pointermove',1,380,200);
+ fire('pointerup',1,380,200);
+ assert.deepEqual(brush,[[380/400,200/400]]);
+ assert.deepEqual(taps,[]);
+});

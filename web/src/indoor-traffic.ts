@@ -45,6 +45,23 @@ export class IndoorTraffic {
     const p=this.bodies.get(id);if(!p)return;
     p.x=x;p.y=y;p.z=z;this.put(id,p);
   }
+  /** Bounded count on one actual floor area, using the same updated body
+   * index as motion. No scan of the building's entire resident roster. */
+  crowded(id:number,x0:number,z0:number,x1:number,z1:number,y:number,limit:number,active:(id:number)=>boolean):boolean {
+    let count=0;
+    for(let h=level(y-1.2);h<=level(y+1.2);h++){
+      const floor=this.floors.get(h);if(!floor)continue;
+      for(let a=bin(x0);a<=bin(x1);a++)for(let b=bin(z0);b<=bin(z1);b++){
+        const ids=floor.get(key(a,b));if(!ids)continue;
+        for(const other of ids){
+          if(other===id)continue;
+          const p=this.bodies.get(other)!;
+          if(Math.abs(p.y-y)<1.2&&p.x>=x0&&p.x<x1&&p.z>=z0&&p.z<z1&&active(other)&&++count>=limit)return true;
+        }
+      }
+    }
+    return false;
+  }
   /** Swept personal space, not merely the final point. Existing overlaps from
    * an old save may disperse, but new movement cannot deepen an overlap. */
   blocker(id:number,from:IndoorPoint,to:IndoorPoint,gap=.49):number|undefined{

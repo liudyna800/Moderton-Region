@@ -420,3 +420,18 @@ test('unplaced resident cannot answer a private apartment door before appearing'
  p.act=1;
  assert.equal(g.answers(l),false,'sleeping resident does not answer');
 });
+
+test('landing admission counts active bodies in the actual floor area and follows movement',()=>{
+ const traffic=new IndoorTraffic(),body=(x,y,z)=>({x,y,z});
+ const people=new Map([[1,body(0,0,0)],[2,body(.4,0,.5)],[3,body(1,0,1)],[4,body(1.5,0,1.5)],[5,body(.5,3,.5)],[6,body(3,0,.5)]]);
+ const active=new Set([2,3,4,5,6]);
+ traffic.reset(people);
+ const crowded=()=>traffic.crowded(1,0,0,2,2,0,3,id=>active.has(id));
+ assert.equal(crowded(),true);
+ active.delete(4);assert.equal(crowded(),false,'resting body does not reserve landing admission');
+ // Unlike admission, ordinary collision still checks stationary bodies.
+ assert.equal(traffic.at(1,1.5,0,1.5),false);
+ active.add(4);traffic.move(4,2,0,1.5);assert.equal(crowded(),false,'crossing out of half-open bounds frees a place');
+ traffic.move(6,1.9,0,1.5);assert.equal(crowded(),true);
+ traffic.move(5,1.2,1.2,1);active.delete(4);active.delete(6);assert.equal(crowded(),false);
+});

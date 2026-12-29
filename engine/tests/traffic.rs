@@ -562,3 +562,41 @@ fn resident_does_not_acquire_a_car_at_an_unreachable_parking_lot() {
     assert_eq!(w.traffic.vehicles[id].owner,Owner::Citizen(h));
     assert_eq!(w.parking_count(lot),1);
 }
+
+#[test]
+fn a_car_commute_is_not_reserved_when_parking_requires_more_walking_than_the_direct_trip() {
+    let mut w=test_city();
+    let home=w.place(kind::HOUSE,21,21,1,1.).unwrap();
+    let work=w.place(kind::OFFICE,34,21,1,1.).unwrap();
+    let behind=w.place(PARKING,13,18,1,1.).unwrap();
+    // The only other lot is much nearer home than work. Walking to the car
+    // and back to work even without the driving time is worse than walking.
+    let remote=w.place(PARKING,21,18,1,1.).unwrap();
+    let i=resident(&mut w,home);
+    let h=w.ph(i);
+    let id=w.add_vehicle(Owner::Citizen(h),behind).unwrap();
+    let initial=w.traffic.vehicles[id].bay;
+    let old=(w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+    let cells=|w:&mut World,a:Handle,b:Handle| {
+        let a=w.b(a).unwrap().access as usize;let b=w.b(b).unwrap().access as usize;
+        w.roads.route(&w.map,a,b).unwrap().windows(2).map(|p|{
+          let (ax,az)=w.map.xz(p[0] as usize);let (bx,bz)=w.map.xz(p[1] as usize);
+          (ax-bx).abs()+(az-bz).abs()
+        }).sum::<i32>()
+    };
+    let direct=cells(&mut w,home,work);
+    let pickup=cells(&mut w,home,behind);
+    let final_walk=cells(&mut w,remote,work);
+    eprintln!("direct {direct} cells vs pickup {pickup} + final {final_walk} cells");
+    assert!(direct>=10&&pickup+final_walk>=direct+3);
+    w.go(i,work,Act::Work);
+    let mut arrived=false;
+    for _ in 0..2600 {
+        w.update_people();w.tick+=1;
+        assert!(w.traffic.vehicles[id].trip.is_none(),"autonomous trip reserved a car with more walking than direct route");
+        if w.people[i].state==State::Inside&&w.people[i].place==work {arrived=true;break;}
+    }
+    assert!(arrived,"resident must physically arrive by the direct walk");
+    assert_eq!(w.traffic.vehicles[id].bay,initial);
+    assert_eq!((w.traffic.vehicles[id].x,w.traffic.vehicles[id].z),old);
+}

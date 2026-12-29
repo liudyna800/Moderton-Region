@@ -230,6 +230,8 @@ fn separation_gain(from:Point,to:Point,near:&[LocalPerson])->Option<f32>{
     }
     (gain>0.000002).then_some(gain)
 }
+#[cfg(test)]
+thread_local! {static STEERING_LOOKAHEAD:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 fn room_at(p:Point,near:&[LocalPerson])->f32{
     near.iter().map(|n|gap2(p,n.p)).fold(FOLLOW_GAP*FOLLOW_GAP,f32::min)
 }
@@ -620,7 +622,7 @@ impl World {
             {
                 continue;
             }
-            if self.plan_drive(i, id, from, goal, false) {
+            if self.plan_drive(i, id, from, goal, false, Some(foot_distance)) {
                 return true;
             }
         }
@@ -634,6 +636,7 @@ impl World {
         from: Handle,
         goal: Handle,
         delivery: bool,
+        direct_walk: Option<i32>,
     ) -> bool {
         let h = self.ph(i);
         let car = &self.traffic.vehicles[id];
@@ -657,13 +660,19 @@ impl World {
                 .at(self.people[i].x, self.people[i].z)
                 .filter(|&k| self.map.road[k])
         });
+        let route_cells=|map:&crate::map::Map,path:&[u32]|->i32 {
+            path.windows(2).map(|p|{
+                let (ax,az)=map.xz(p[0] as usize);let (bx,bz)=map.xz(p[1] as usize);
+                (ax-bx).abs()+(az-bz).abs()
+            }).sum()
+        };
+        let mut pickup_cells=None;
         let mut pickup: Vec<Point> = match start_walk {
             Some(a) => match self.roads.route(&self.map, a, road) {
-                Some(path) => path
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| self.corner(&path, i, 4.3))
-                    .collect(),
+                Some(path) => {
+                    pickup_cells=Some(route_cells(&self.map,&path));
+                    path.iter().enumerate().map(|(i, _)| self.corner(&path, i, 4.3)).collect()
+                },
                 None => return false,
             },
             None => {
@@ -686,6 +695,20 @@ impl World {
         let Some((bay, path)) = chosen else {
             return false;
         };
+        // Avoid obviously wasteful autonomous outward errands: if both
+        // actual street walking legs already exceed the resident's available
+        // direct walk by three cells, the car cannot save walking even before
+        // its drive and parking time. Keep a margin for different sidewalks
+        // and door positions. Returning a vehicle home and explicit delivery
+        // trips have a purpose other than merely saving walking, so retain them.
+        if !delivery && from!=0 && goal!=self.people[i].home {
+            if let (Some(direct),Some(pickup),Some(end),Some(to))=(direct_walk,pickup_cells,
+                path.last().map(|&i|i as usize),self.b(goal).map(|b|b.access as usize)) {
+                if let Some(walk)=self.roads.route(&self.map,end,to) {
+                    if pickup+route_cells(&self.map,&walk)>=direct+3 {return false;}
+                }
+            }
+        }
         self.traffic.bays.insert(bay, id);
         self.traffic.drivers.insert(h, id);
         if !delivery {
@@ -1254,6 +1277,10 @@ impl World {
     /// through the encounter, and give a narrow passage to the lower-ID
     /// walker rather than having both directions reverse every few ticks.
     pub(crate) fn pedestrian_step(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
+        self.pedestrian_step_search::<true>(i,desired,allow_lot)
+    }
+
+    fn pedestrian_step_search<const PRUNE:bool>(&self,i:usize,desired:Point,allow_lot:bool)->Option<Point>{
         let c=&self.people[i];let from=(c.x,c.z);
         let (dx,dz)=(desired.0-from.0,desired.1-from.1);let len=dx.hypot(dz);
         if len<0.0001{return Some(from);}
@@ -1355,19 +1382,33 @@ impl World {
                 if crowd_block&&direct_terrain&&!overlapping&&!yield_back&&q< -0.20{continue;}
                 let (px,pz)=((dx*q-dz*s)*factor,(dx*s+dz*q)*factor);
                 let p=(from.0+px,from.1+pz);
+                // Candidate order and the exact score arithmetic stay unchanged.
+                // Before expensive terrain and two forward-clearance queries, a
+                // candidate with maximal room and both bonuses still cannot win
+                // if its optimistic score is <= the incumbent (ties keep it).
+                let heading_score=q*1.45+(px*hs+pz*hc)/(len*factor)*0.88;
+                let side_bonus=if crowd_block&&sign>0.0{if meeting{0.55}else{0.24}}else{0.0};
+                let retreat=c.waited>=36&&yield_back&&q<0.0;
+                let score=|room:f32,forward:f32,ahead:f32,road:f32|
+                    heading_score+1.15*room+forward+ahead+side_bonus
+                    +if retreat{0.40*room}else{0.0}-road-(1.0-factor)*0.95;
+                if PRUNE&&best.is_some_and(|old|score(1.0,1.05,0.35,0.0)<=old.0){continue;}
                 if !clear_people(from,p,&near)||!terrain_clear(p){continue;}
-                if sidewalk&&crowd_block&&direct_terrain&&self.pedestrian_roadway(p){continue;}
-                let ahead=(p.0+px/(len*factor)*0.52,p.1+pz/(len*factor)*0.52);
-                let clear_ahead=clear_people(p,ahead,&near)&&self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead);
+                let road=sidewalk&&self.pedestrian_roadway(p);
+                if road&&crowd_block&&direct_terrain{continue;}
                 let room=room_at(p,&near)/(FOLLOW_GAP*FOLLOW_GAP);
-                // Looking ahead along the *intended* route avoids oscillating
-                // from one sideways trial heading to another.
-                let score=q*1.45+(px*hs+pz*hc)/(len*factor)*0.88+1.15*room
-                    +if forward_clear(p){1.05}else{0.0}+if clear_ahead{0.35}else{0.0}
-                    +if crowd_block&&sign>0.0{if meeting{0.55}else{0.24}}else{0.0}
-                    +if c.waited>=36&&yield_back&&q<0.0{0.40*room}else{0.0}
-                    -if sidewalk&&self.pedestrian_roadway(p){0.85}else{0.0}
-                    -(1.0-factor)*0.95;
+                let road_penalty=if road{0.85}else{0.0};
+                if PRUNE&&best.is_some_and(|old|score(room,1.05,0.35,road_penalty)<=old.0){continue;}
+                // Looking ahead along the intended route avoids oscillating;
+                // if that bonus is absent, the alternative direction alone
+                // may still be insufficient to improve the chosen step.
+                #[cfg(test)] STEERING_LOOKAHEAD.with(|n|n.set(n.get()+1));
+                let forward=if forward_clear(p){1.05}else{0.0};
+                if PRUNE&&best.is_some_and(|old|score(room,forward,0.35,road_penalty)<=old.0){continue;}
+                let ahead=(p.0+px/(len*factor)*0.52,p.1+pz/(len*factor)*0.52);
+                #[cfg(test)] STEERING_LOOKAHEAD.with(|n|n.set(n.get()+1));
+                let clear_ahead=clear_people(p,ahead,&near)&&self.pedestrian_surface(i,ahead,allow_lot)&&self.pedestrian_clear(p,ahead)&&self.pedestrian_signal_open(p,ahead);
+                let score=score(room,forward,if clear_ahead{0.35}else{0.0},road_penalty);
                 if best.is_none_or(|old|score>old.0){best=Some((score,p));}
             }}
             if best.is_some(){break;}
@@ -2150,7 +2191,7 @@ impl World {
                         let (Some(&i), Some(&id)) = (workers.last(), cars.last()) else {
                             break;
                         };
-                        if !self.plan_drive(i, id, h, dealer, true) {
+                        if !self.plan_drive(i, id, h, dealer, true, None) {
                             break;
                         }
                         workers.pop();
@@ -3085,5 +3126,54 @@ mod civilian_market77_tests {
         assert_eq!(w.traffic.vehicles[car].owner, Owner::Citizen(first_id));
         assert_eq!(w.people[first].money, before - PRICE);
         assert!((w.total_money() - money).abs() < 1e-7);
+    }
+}
+
+#[cfg(test)]
+mod steering_prune016_tests {
+    use super::*;
+
+    #[test]
+    fn score_bounds_preserve_exact_walk_choices_and_reduce_lookahead() {
+        let mut w=World::new(128,31);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let walkers:Vec<_>=(0..48).map(|i|w.spawn(1,25.,true,i+1).unwrap()).collect();
+        let mut seed=391u32;
+        let mut rng=|| {seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);(seed>>8) as f32/16777216.};
+        let mut old_queries=0;let mut new_queries=0;let mut checked=0;
+        for t in 0..320 {
+            let (x,z)=(100.,100.);
+            // Mix conflicting headings, bottlenecks, old overlapping bodies
+            // and quiet free pavement, with all positions in actual map bounds.
+            let spacing=if t%5==0{0.44}else{0.65+(t%4) as f32*0.2};
+            for (n,&i) in walkers.iter().enumerate(){
+                let p=&mut w.people[i];
+                p.x=x+(n%8) as f32*spacing+rng()*0.09;
+                p.z=z+(n/8) as f32*spacing+rng()*0.09;
+                p.heading=rng()*std::f32::consts::TAU;
+                p.waited=(rng()*90.) as u8;
+                p.state=if n%11==0{State::Possessed}else{State::Moving};
+            }
+            w.index_pedestrians();
+            for &i in &walkers {
+                let p=&w.people[i];
+                let angle=rng()*std::f32::consts::TAU;
+                let (s,c)=angle.sin_cos();let d=0.03+rng()*0.30;
+                let goal=(p.x+s*d,p.z+c*d);
+                STEERING_LOOKAHEAD.with(|n|n.set(0));
+                let old=w.pedestrian_step_search::<false>(i,goal,t%2==0);
+                old_queries+=STEERING_LOOKAHEAD.with(|n|n.get());
+                STEERING_LOOKAHEAD.with(|n|n.set(0));
+                let candidate=w.pedestrian_step_search::<true>(i,goal,t%2==0);
+                new_queries+=STEERING_LOOKAHEAD.with(|n|n.get());
+                assert_eq!(old.map(|p|(p.0.to_bits(),p.1.to_bits())),candidate.map(|p|(p.0.to_bits(),p.1.to_bits())));
+                checked+=1;
+            }
+            w.tick+=1;
+        }
+        println!("{} exact decisions, lookahead queries old={} new={}",checked,old_queries,new_queries);
+        assert!(old_queries>10000&&new_queries*4<old_queries*3,"expected >25% fewer expensive lookahead checks");
     }
 }

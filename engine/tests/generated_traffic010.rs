@@ -78,9 +78,8 @@ fn generated_streets_keep_civilian_entrances_connected_and_signals_conflict_free
     }
 }
 
-#[test]
-fn generated_city_commuters_continue_after_save_reload() {
-    let mut w=World::new(192,7);
+fn check_commuters(seed:u32, count:usize, required_early:usize) {
+    let mut w=World::new(192,seed);
     w.cfg.auto_growth=false;w.cfg.auto_war=false;
     assert_eq!(w.populate(1,1,500),1);
     let mut drivers=Vec::new();
@@ -93,7 +92,7 @@ fn generated_city_commuters_continue_after_save_reload() {
             drivers.push((i,p.job));
         }
     }
-    drivers.truncate(12);
+    drivers.truncate(count);
     let distances=drivers.iter().map(|&(i,job)| {
       let a=w.b(w.people[i].home).unwrap().access as usize;
       let b=w.b(job).unwrap().access as usize;
@@ -102,7 +101,7 @@ fn generated_city_commuters_continue_after_save_reload() {
          (ax-bx).abs()+(az-bz).abs()
       }).sum::<i32>()
     }).collect::<Vec<_>>();
-    eprintln!("direct route distance cells: {distances:?} total={}",distances.iter().sum::<i32>());
+    eprintln!("seed {seed} route distance cells: {distances:?} total={}",distances.iter().sum::<i32>());
     assert!(drivers.len()>=3,"need real car owners with longer trips");
     for &(i,work) in &drivers {w.go(i,work,Act::Work);}
     let mut aboard=vec![false;drivers.len()];let mut arrived=vec![false;drivers.len()];
@@ -111,12 +110,27 @@ fn generated_city_commuters_continue_after_save_reload() {
     // signal cycle or parking queue, but reject prolonged stationary trips.
     let mut previous=drivers.iter().map(|&(i,_)|(w.people[i].x,w.people[i].z)).collect::<Vec<_>>();
     let mut stationary=vec![0;drivers.len()];
+    let mut last_step=drivers.iter().map(|&(i,_)| {let p=&w.people[i];(p.x,p.z,p.state,p.ride)}).collect::<Vec<_>>();
+    let (mut max_foot,mut max_car)=(0.0f32,0.0f32);
     for t in 0..7200 {
         if t==300 {let bytes=w.save();w=World::load(&bytes).unwrap();assert!(bytes==w.save());}
         w.update_people();w.tick+=1;
         for (n,&(i,work)) in drivers.iter().enumerate() {
             let p=&w.people[i];
             assert!(p.x.is_finite()&&p.z.is_finite());
+            let (ox,oz,old_state,old_ride)=last_step[n];
+            // Indoor entry/departure and boarding change representation. Within
+            // an actual continuous outdoor walking/driving stage, however, the
+            // resident cannot skip a street segment as a planner shortcut.
+            if !arrived[n] && p.state==old_state && p.ride==old_ride && p.state==State::Moving {
+                let step=(p.x-ox).hypot(p.z-oz);
+                match p.ride {
+                    Ride::Foot=>{max_foot=max_foot.max(step);assert!(step<=0.75,"seed {seed}: pedestrian {i} jumped {step}m in one update");},
+                    Ride::Car=>{max_car=max_car.max(step);assert!(step<=1.6,"seed {seed}: driver {i} jumped {step}m in one update");},
+                    _=>{},
+                }
+            }
+            last_step[n]=(p.x,p.z,p.state,p.ride);
             aboard[n]|=p.ride==Ride::Car;
             if !arrived[n] && p.state==State::Inside&&p.place==work {arrived[n]=true;arrival_ticks[n]=t+1;}
         }
@@ -134,15 +148,67 @@ fn generated_city_commuters_continue_after_save_reload() {
     }
     let aboard_count=aboard.iter().filter(|&&v|v).count();
     let arrivals=arrived.iter().filter(|&&v|v).count();
-    eprintln!("commuters={} aboard={aboard_count} arrived={arrivals} ticks={arrival_ticks:?}, by3600={}",drivers.len(),arrival_ticks.iter().filter(|&&t|t>0&&t<=3600).count());
+    eprintln!("seed={seed} commuters={} aboard={aboard_count} arrived={arrivals} ticks={arrival_ticks:?}, by3600={} max_steps=(foot {max_foot:.3}, car {max_car:.3})",drivers.len(),arrival_ticks.iter().filter(|&&t|t>0&&t<=3600).count());
     assert!(aboard_count>=1,"at least one real commuter drove");
     eprintln!("remaining={:?}",drivers.iter().enumerate().filter(|(n,_)|!arrived[*n]).map(|(_, &(i,work))| (i,w.people[i].state,w.people[i].ride,w.people[i].goal,work,w.people[i].waited)).collect::<Vec<_>>());
     assert_eq!(arrivals,drivers.len(),"every selected commuter must reach work within the bounded test window");
-    assert!(arrival_ticks.iter().filter(|&&t|t>0&&t<=3600).count()>=9,"most of the selected drivers must retain the original trip deadline");
+    assert!(arrival_ticks.iter().filter(|&&t|t>0&&t<=3600).count()>=required_early,"most of the selected drivers must retain the original trip deadline");
     // Direct street distance is measured in 12-metre cells. A generous
     // 150 ticks per cell accounts for two walking/parking stages, plus
     // 2500 for boarding and signal queues on these actual mixed trips.
     for (&ticks,&distance) in arrival_ticks.iter().zip(&distances) {
         assert!(ticks<=2500+150*distance as usize,"commute exceeded route-scaled deadline");
+    }
+}
+
+#[test]
+fn generated_city_commuters_continue_after_save_reload() {
+    check_commuters(7,12,9);
+}
+
+#[test]
+fn generated_city_commutes_across_different_seeds_are_physical() {
+    check_commuters(19,6,4);
+    check_commuters(42,6,4);
+}
+
+#[test]
+fn generated_connected_quarters_keep_ordinary_street_routes_direct() {
+    // A road graph can be connected and still have awful detours if its
+    // original street sections are severed. Measure real building-to-building
+    // routes against their cardinal displacement, not exact grid patterns.
+    for seed in [7,31,83] {
+        for flat in [true,false] {
+            let mut w=World::new(if flat {128}else{256},seed);
+            w.cfg.auto_growth=false;w.cfg.auto_war=false;
+            if flat {w.map.kind.fill(moderton_engine::map::terrain::GRASS);w.map.height.fill(4.);}
+            let expected=if flat {1}else{6};
+            assert_eq!(w.populate(if flat {1}else{2},if flat {1}else{3},900),expected);
+            let mut extra=Vec::new();let mut stretch=Vec::new();
+            for k in 0..w.cities.len(){
+                let access=w.buildings.iter().filter(|b|b.alive&&b.city as usize==k+1)
+                    .map(|b|b.access as usize).collect::<Vec<_>>();
+                for ai in 0..access.len(){for bi in ai+1..access.len(){
+                    let(a,b)=(access[ai],access[bi]);let(ax,az)=w.map.xz(a);let(bx,bz)=w.map.xz(b);
+                    let direct=(ax-bx).abs()+(az-bz).abs();
+                    // Stable sample of near and far pairs without quadratic
+                    // runtime on all six cities. Ignore tiny 1-cell journeys.
+                    if direct<6||(ai*13+bi*17)%7!=0{continue;}
+                    let path=w.roads.route(&w.map,a,b).expect("connected access pair");
+                    let actual=path.windows(2).map(|p|{
+                        let (ax,az)=w.map.xz(p[0] as usize);let(bx,bz)=w.map.xz(p[1] as usize);
+                        (ax-bx).abs()+(az-bz).abs()
+                    }).sum::<i32>();
+                    assert!(actual>=direct);
+                    stretch.push(actual as f32/direct as f32);extra.push(actual-direct);
+                }}
+            }
+            assert!(stretch.len()>=300,"enough real route pairs");
+            stretch.sort_by(f32::total_cmp);extra.sort_unstable();let p90=stretch.len()*9/10;
+            eprintln!("seed {seed} flat={flat} pairs={} p90 stretch {:.3} excess {} cells",stretch.len(),stretch[p90],extra[p90]);
+            // Purposeful bends/large quarters are allowed. Avoid the very
+            // long alternate routes seen after cutting the old square edges.
+            assert!(stretch[p90]<=1.55&&extra[p90]<=8,"seed {seed} flat={flat}: ordinary entrance routes detour too far");
+        }
     }
 }

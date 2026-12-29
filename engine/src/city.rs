@@ -106,6 +106,48 @@ impl World {
         self.claim_block(k,b,true);
     }
 
+    /// During initial city creation, make some larger parcels before lots
+    /// occupy every entrance. The shared divider is omitted entirely, so the
+    /// outer street circuit surrounds a 16×8 or 8×16 neighbourhood. The
+    /// original ownership grid still indexes land, and normal/manual cities
+    /// and live road construction use the original behaviour.
+    fn add_layout_block(&mut self,k:usize,b:(i16,i16),existing:Option<&[bool]>){
+        self.add_block(k,b);
+        let Some(existing)=existing else{return;};
+        let c=&self.cities[k];
+        if c.blocks.len()<2 || c.blocks.len()>4 && hash(c.seed^(b.0 as u16 as u32).rotate_left(12)^b.1 as u16 as u32)%3!=0{return;}
+        let ring=|block:(i16,i16)|{
+            let (x,z)=(c.cx+block.0 as i32*PX,c.cz+block.1 as i32*PZ);
+            (0..=PX).all(|a|[z,z+PZ].iter().all(|&zz|self.map.idx(x+a,zz).is_some_and(|i|self.map.road[i])))
+                &&(0..=PZ).all(|a|[x,x+PX].iter().all(|&xx|self.map.idx(xx,z+a).is_some_and(|i|self.map.road[i])))
+        };
+        // Don't chain merges into oversized superblocks. Both neighbours
+        // must have their complete original perimeter, and the shared road
+        // must be free of building doors, previously owned roads and feeder
+        // junctions. Prefer vertical dividers because primary frontages face
+        // the horizontal streets.
+        if !ring(b){return;}
+        let (x,z)=(c.cx+b.0 as i32*PX,c.cz+b.1 as i32*PZ);
+        let mut options=Vec::new();
+        for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1)]{
+            let n=(b.0+dx,b.1+dz);
+            if !c.blocks.contains(&n)||!ring(n){continue;}
+            let cells:Vec<_>=if dx!=0{
+                let xx=if dx>0{x+PX}else{x};(1..PZ).filter_map(|a|self.map.idx(xx,z+a)).collect()
+            }else{
+                let zz=if dz>0{z+PZ}else{z};(1..PX).filter_map(|a|self.map.idx(x+a,zz)).collect()
+            };
+            if cells.len()!=(PX-1) as usize||cells.iter().any(|&i|existing.get(i).copied().unwrap_or(false)
+                ||!matches!(self.map.road_mask(i),5|10)
+                ||self.buildings.iter().any(|b|b.alive&&b.access as usize==i)){continue;}
+            options.push((dx==0,hash(c.seed^(cells[0] as u32)),cells));
+        }
+        options.sort_by_key(|(horizontal,h,_)|(*horizontal,*h));
+        if let Some((_,_,cells))=options.into_iter().next(){
+            for i in cells{self.set_road(i,false);}
+        }
+    }
+
     /// Reserve and prepare land. Live-growth branches are separate crew
     /// projects and never call `set_road` at this planning step.
     fn claim_block(&mut self,k:usize,b:(i16,i16),pave:bool) {
@@ -146,7 +188,7 @@ impl World {
         self.cities[k].blocks.insert(b);
     }
 
-    fn extend(&mut self, k: usize) -> bool {
+    fn extend(&mut self, k: usize, layout:Option<&[bool]>) -> bool {
         let c = &self.cities[k];
         let mut best: Option<(i32, (i16, i16))> = None;
         for &(bx, bz) in &c.blocks {
@@ -165,7 +207,7 @@ impl World {
         }
         match best {
             Some((_, b)) => {
-                self.add_block(k, b);
+                self.add_layout_block(k,b,layout);
                 true
             }
             None => false,
@@ -192,7 +234,7 @@ impl World {
     /// blocks. Usually the first step is the whole extension; the second is
     /// only needed to reach the first outer industrial/agricultural block.
     /// Compactness is measured against the cheapest ordinary frontier step.
-    fn extend_for_district(&mut self, k: usize, kind: u8) -> bool {
+    fn extend_for_district(&mut self, k: usize, kind: u8,layout:Option<&[bool]>) -> bool {
         use crate::districts::planned_zone;
         let c=&self.cities[k];
         let mut frontier=BTreeSet::new();
@@ -218,7 +260,7 @@ impl World {
         let direct_limit=min+(2*radius+3).max(4);
         let direct=available.iter().copied().filter(|&b|dist(b)<=direct_limit&&rank(b)<=1)
             .min_by_key(|&b|(rank(b),dist(b),b));
-        if let Some(b)=direct {self.add_block(k,b);return true;}
+        if let Some(b)=direct {self.add_layout_block(k,b,layout);return true;}
         // Only the first two outskirts sectors need a two-step bootstrap.
         // Once the town has enough surrounding blocks, grow compactly as
         // usual instead of sending roads far out to force a zoning label.
@@ -232,7 +274,7 @@ impl World {
                 if best.is_none_or(|old|score<old)&&self.block_ok(c.cx,c.cz,second,k as u16+1) {best=Some(score);}
             }
         }
-        if let Some((_,_,first,second))=best {self.add_block(k,first);self.add_block(k,second);return true;}
+        if let Some((_,_,first,second))=best {self.add_layout_block(k,first,layout);self.add_layout_block(k,second,layout);return true;}
         false
     }
 
@@ -413,6 +455,10 @@ impl World {
     }
 
     fn build(&mut self, k: usize, kind: u8, progress: f32) -> Option<Handle> {
+        self.build_with_layout(k,kind,progress,None)
+    }
+
+    fn build_with_layout(&mut self,k:usize,kind:u8,progress:f32,layout:Option<&[bool]>)->Option<Handle>{
         let civil=self.civilian_lot_use(kind).is_some();
         // The first few parcels of a tiny settlement remain compact and
         // mixed; only separate uses once residents have a local centre.
@@ -423,12 +469,12 @@ impl World {
             let lot=self.find_lot(k,kind);
             if lot.is_none_or(|(_,_,rank)|rank>1)&&!tried_preferred {
                 tried_preferred=true;
-                if self.extend_for_district(k,kind) {continue;}
+                if self.extend_for_district(k,kind,layout) {continue;}
             }
             if let Some((x,z,_))=lot {
                 return self.place(kind,x,z,k as u16+1,progress);
             }
-            if !self.extend(k) {
+            if !self.extend(k,layout) {
                 return None;
             }
         }
@@ -492,25 +538,111 @@ impl World {
         selected.len()
     }
 
-    /// Plan one connected local street on the existing grid alignment. The
-    /// seed selects families of geometry: short straight access streets,
-    /// longer one-corner corridors, and perpendicular branches/dead ends.
-    /// A proposal must not complete another closed 8x8 perimeter.
-    fn local_street(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool)->Option<Vec<u32>> {
-        let c=&self.cities[k];let city=k as u16+1;
-        let x=c.cx+b.0 as i32*PX;let z=c.cz+b.1 as i32*PZ;
+    /// Grid-aligned candidates with both local access roads and links that
+    /// can meet a second boundary at a different offset.
+    fn local_street_shapes(x:i32,z:i32)->Vec<(u8,Vec<(i32,i32)>)>{
         let edges:[Vec<(i32,i32)>;4]=[
             (0..=PX).map(|a|(x+a,z)).collect(),
             (0..=PZ).map(|a|(x+PX,z+a)).collect(),
             (0..=PX).rev().map(|a|(x+a,z+PZ)).collect(),
             (0..=PZ).rev().map(|a|(x,z+a)).collect(),
         ];
+        let mut shapes=Vec::<(u8,Vec<(i32,i32)>)>::new();
+        for side in 0..4 {
+            shapes.push((0,edges[side].clone()));
+            shapes.push((0,edges[side].iter().copied().take(5).collect()));
+            shapes.push((0,edges[side].iter().copied().rev().take(5).collect()));
+            let mut corner=edges[side].clone();corner.extend(edges[(side+1)%4].iter().copied());
+            shapes.push((1,corner));
+            // Real house entrances/plots can occupy the geometric midpoint.
+            // Offset branches along the existing grid rather than forcing a
+            // road through a building or always repeating the centre line.
+            for offset in 2..=6 {
+                let (sx,sz,dx,dz)=match side{0=>(x+offset,z,0,1),1=>(x+PX,z+offset,-1,0),2=>(x+offset,z+PZ,0,-1),_=>(x,z+offset,1,0)};
+                shapes.push((2,(0..=4).map(|a|(sx+dx*a,sz+dz*a)).collect()));
+                shapes.push((2,(0..=8).map(|a|(sx+dx*a,sz+dz*a)).collect()));
+                // Connect at the adjacent boundary after an offset turn.
+                // Existing streets can meet at either end, dividing a large
+                // block into unequal or L-shaped parcels rather than forcing
+                // another identical perimeter. Use two different lengths.
+                let turn=if (offset+side as i32)%2==0 {3}else{5};
+                let (tx,tz)=(sx+dx*turn,sz+dz*turn);
+                for direction in [-1,1] {
+                    let (vx,vz)=(-dz*direction,dx*direction);
+                    let mut bent:Vec<_>=(0..=turn).map(|a|(sx+dx*a,sz+dz*a)).collect();
+                    let (mut xx,mut zz)=(tx+vx,tz+vz);
+                    while (x..=x+PX).contains(&xx)&&(z..=z+PZ).contains(&zz) {
+                        bent.push((xx,zz));xx+=vx;zz+=vz;
+                    }
+                    shapes.push((2,bent));
+                }
+            }
+        }
+        shapes
+    }
+
+    /// Number of additional cardinal connections made by a connected road
+    /// proposal beyond the one connection needed for basic access. This
+    /// rewards through streets as well as links between separate networks.
+    fn additional_street_links(&self,cells:&[u32])->usize {
+        let added:BTreeSet<_>=cells.iter().map(|&i|i as usize).collect();
+        let mut edges=0usize;
+        for &i in &added {
+            for j in (0..4).filter_map(|d|self.map.step(i,d)) {
+                if self.map.road[j]||(j>i&&added.contains(&j)){edges+=1;}
+            }
+        }
+        edges.saturating_sub(added.len())
+    }
+
+    /// Before choosing infill over outward growth, require a real useful
+    /// shortcut/reconnection, not merely a new branch touching a road
+    /// twice around a one-cell pocket. Search only the old physical road
+    /// network, up to the new component's length plus a few cells.
+    fn meaningful_street_link(&self,cells:&[u32])->bool {
+        if self.additional_street_links(cells)==0{return false;}
+        let mut remaining:BTreeSet<_>=cells.iter().map(|&i|i as usize).collect();
+        while let Some(&first)=remaining.iter().next(){
+            let mut contacts=BTreeSet::new();
+            let mut todo=vec![first];remaining.remove(&first);let mut len=0;
+            while let Some(i)=todo.pop(){
+                len+=1;
+                for j in (0..4).filter_map(|d|self.map.step(i,d)){
+                    if self.map.road[j]{contacts.insert(j);}
+                    else if remaining.remove(&j){todo.push(j);}
+                }
+            }
+            if contacts.len()<2{continue;}
+            let first=*contacts.iter().next().unwrap();
+            let mut seen=BTreeSet::from([first]);
+            let mut todo=std::collections::VecDeque::from([(first,0usize)]);
+            let limit=len+6; // conservative: at least five cells saved
+            while let Some((i,dist))=todo.pop_front(){
+                if dist>=limit{continue;}
+                for j in (0..4).filter_map(|d|self.map.step(i,d)){
+                    if self.map.road[j]&&seen.insert(j){todo.push_back((j,dist+1));}
+                }
+            }
+            if contacts.iter().any(|j|!seen.contains(j)){return true;}
+        }
+        false
+    }
+
+    /// Plan one connected local street on the existing grid alignment. The
+    /// seed selects families of geometry: short straight access streets,
+    /// longer one-corner corridors, and differently offset through streets.
+    /// Prefer a second connection over a dangling street when it creates
+    /// useful frontage. Closing a normal square is legal, but other shapes
+    /// with useful lots take precedence when choices are comparable.
+    fn local_street(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool)->Option<Vec<u32>> {
+        let c=&self.cities[k];let city=k as u16+1;
+        let x=c.cx+b.0 as i32*PX;let z=c.cz+b.1 as i32*PZ;
+        let lots=self.future_lots(k,b,kind,new_block);
+        if lots.is_empty(){return None;}
         // A shared edge belongs to two grid blocks; a single shared
-        // corner also belongs to four. The previous test only inspected
-        // the block being planned, so later projects could close the
-        // entire perimeter of an adjacent block. Record every still-open
-        // uniform perimeter that could be completed by this proposal.
-        // Existing loops (including old saves) remain unchanged.
+        // corner also belongs to four. Record every still-open uniform
+        // perimeter that could be completed here as a *soft preference*,
+        // never a prohibition. Existing roads are never removed.
         let mut closing_masks=Vec::new();
         for dz in -1..=1 {for dx in -1..=1 {
             let bx=x+dx*PX;let bz=z+dz*PZ;
@@ -527,33 +659,18 @@ impl World {
             }}
             if possible&&missing!=0{closing_masks.push(missing);}
         }}
-        let mut shapes=Vec::<(u8,Vec<(i32,i32)>)>::new();
-        for side in 0..4 {
-            shapes.push((0,edges[side].clone()));
-            shapes.push((0,edges[side].iter().copied().take(5).collect()));
-            shapes.push((0,edges[side].iter().copied().rev().take(5).collect()));
-            let mut corner=edges[side].clone();corner.extend(edges[(side+1)%4].iter().copied());
-            shapes.push((1,corner));
-            // Real house entrances/plots can occupy the geometric midpoint.
-            // Offset branches along the existing grid rather than forcing a
-            // road through a building or always repeating the centre line.
-            for offset in 2..=6 {
-                let (sx,sz,dx,dz)=match side{0=>(x+offset,z,0,1),1=>(x+PX,z+offset,-1,0),2=>(x+offset,z+PZ,0,-1),_=>(x,z+offset,1,0)};
-                shapes.push((2,(0..=4).map(|a|(sx+dx*a,sz+dz*a)).collect()));
-                shapes.push((2,(0..=8).map(|a|(sx+dx*a,sz+dz*a)).collect()));
-            }
-        }
+        let shapes=Self::local_street_shapes(x,z);
         let seed=hash(c.seed^(b.0 as u16 as u32).rotate_left(11)^(b.1 as u16 as u32).rotate_left(23));
         let desired=(seed%3) as u8;
-        let lots=self.future_lots(k,b,kind,new_block);
-        if lots.is_empty(){return None;}
         let def=&self.defs[kind as usize];let (w,d)=(def.w as i32,def.d as i32);
 
         // Each proposal is contained in this 9×9 planning window. Inspect
         // the immutable map state once; later candidates use exact masks.
         let mut valid_mask=0u128;
         let mut road_mask=0u128;
+        let mut paved_mask=0u128;
         let mut connected_mask=0u128;
+        let mut contacts=[0u8;81];
         let mut ids=[0u32;81];
         let mut west=0u128;let mut east=0u128;
         for zz in 0..=PZ {for xx in 0..=PX {
@@ -562,17 +679,20 @@ impl World {
             if xx==0 {west|=bit;} if xx==PX {east|=bit;}
             let Some(i)=self.map.idx(x+xx,z+zz)else{continue;};
             ids[bit_index]=i as u32;
+            if self.map.road[i]{paved_mask|=bit;}
             let owner=self.map.city[i];
             if owner!=city&&!(new_block&&owner==0){continue;}
             if self.map.road[i] {valid_mask|=bit;road_mask|=bit;}
             else if self.map.buildable(i)&&!self.roadworks_reserved(i)&&!self.car_on_cell(i) {
                 valid_mask|=bit;
-                if (0..4).filter_map(|d|self.map.step(i,d)).any(|r|self.map.road[r]) {connected_mask|=bit;}
+                contacts[bit_index]=(0..4).filter_map(|d|self.map.step(i,d)).filter(|&r|self.map.road[r]).count() as u8;
+                if contacts[bit_index]!=0{connected_mask|=bit;}
             }
         }}
         type Candidate=((std::cmp::Reverse<usize>,usize,u32,usize),Vec<u32>);
         let mut best:[Option<Candidate>;3]=[None,None,None];
         let mut short:[Option<Candidate>;3]=[None,None,None];
+        let mut links:[Option<Candidate>;2]=[None,None];
         for (n,(shape,points)) in shapes.into_iter().enumerate() {
             let proposed=points.into_iter().fold(0u128,|mask,(xx,zz)|mask|1u128<<((zz-z)*(PX+1)+xx-x));
             if proposed&!valid_mask!=0{continue;}
@@ -585,18 +705,42 @@ impl World {
                 seen=spread;
             }
             if seen!=mask{continue;}
-            if closing_masks.iter().any(|&missing|mask&missing==missing){continue;}
+            // A true street is a one-cell-wide line, not a filled-in
+            // asphalt square. Preserve pre-existing plazas but do not
+            // generate a new 2x2 patch by running alongside another road.
+            let paved=paved_mask|mask;
+            let paired=paved&(paved>>1)&!east;
+            let wide=paired&(paired>>(PX+1));
+            if wide&(mask|(mask>>1)|(mask>>(PX+1))|(mask>>(PX+2)))!=0{continue;}
+            let uniform=closing_masks.iter().any(|&missing|mask&missing==missing);
             let capacity=Self::future_frontage(&lots,mask,w,d);
             if capacity==0{continue;}
             let len=mask.count_ones() as usize;
             let score=(std::cmp::Reverse(capacity),len,hash(seed^n as u32)%17,n);
             let cells=||{let mut bits=mask;let mut out=Vec::with_capacity(len);while bits!=0{let i=bits.trailing_zeros() as usize;out.push(ids[i]);bits&=bits-1;}out};
+            // Count edges to existing streets plus the internal
+            // street edges. Every candidate is already connected to at
+            // least one real road; E > number of newly paved cells means
+            // that this project creates an additional connection.
+            let mut contact_bits=mask&connected_mask;let mut edges=(((mask&!east)<<1)&mask).count_ones() as usize
+                +((mask<<(PX+1))&mask).count_ones() as usize;
+            while contact_bits!=0{edges+=contacts[contact_bits.trailing_zeros() as usize] as usize;contact_bits&=contact_bits-1;}
+            if edges>len {
+                let slot=&mut links[usize::from(uniform)];
+                if slot.as_ref().is_none_or(|(old,_)|score<*old){*slot=Some((score,cells()));}
+            }
             let short_slot=&mut short[shape as usize];
             if len<=5&&capacity>=2&&short_slot.as_ref().is_none_or(|(old,_)|score<*old){*short_slot=Some((score,cells()));}
             let slot=&mut best[shape as usize];
             if slot.as_ref().is_none_or(|(old,_)|score<*old){*slot=Some((score,cells()));}
         }
         let maximum=best.iter().filter_map(|p|p.as_ref().map(|(s,_)|s.0.0)).max().unwrap_or(0);
+        // First prefer a proper connection with useful frontage. The
+        // first slot is a nonuniform connection, the second allows a
+        // normal square when it is genuinely a good way to connect.
+        for link in links.into_iter().flatten() {
+            if link.0.0.0*2>=maximum{return Some(link.1);}
+        }
         // A minority of grid branches are genuinely short local streets.
         // Select them only when they still serve several usable parcels and
         // at least half the frontage of the efficient longer corridor.
@@ -639,7 +783,21 @@ impl World {
             let rank=district_rank(kind,planned_zone(c.seed,b));(rank,dist(b),b)
         }).filter(|&(rank,d,_)|!preferred_only||(rank<=1&&d<=limit)).collect();blocks.sort_unstable();
         for (_,_,b) in blocks {
-            if let Some(cells)=self.local_street(k,b,kind,true){if self.queue_local_street(k,b,cells,true){return true;}}
+            if let Some(cells)=self.local_street(k,b,kind,true){
+                // Before extending a single-ended street, let an existing
+                // neighborhood gain a useful connecting street. Bound
+                // this extra planning to the best nearby district blocks;
+                // a real frontage still has to be available.
+                if self.additional_street_links(&cells)==0 {
+                    for &(rank,_,old) in existing.iter().take(12) {
+                        if preferred_only&&rank>1{continue;}
+                        if let Some(link)=self.local_street(k,old,kind,false) {
+                            if self.meaningful_street_link(&link)&&self.queue_local_street(k,old,link,false){return true;}
+                        }
+                    }
+                }
+                if self.queue_local_street(k,b,cells,true){return true;}
+            }
         }
         // A constrained island or valley may have no contiguous vacant
         // new block, so then an additional internal branch is appropriate.
@@ -727,6 +885,10 @@ impl World {
 
     /// Founds a city with streets, buildings, companies and families.
     pub fn found_city(&mut self, country: u16, x: i32, z: i32, people: u32) -> Option<u16> {
+        self.found_city_with_layout(country,x,z,people,None)
+    }
+
+    fn found_city_with_layout(&mut self,country:u16,x:i32,z:i32,people:u32,layout:Option<&[bool]>)->Option<u16>{
         self.countries.get(country as usize).filter(|c| c.alive)?;
         if self.cities.len() >= 1000 || !self.block_ok(x, z, (0, 0), 0) {
             return None;
@@ -782,7 +944,7 @@ impl World {
         self.add_block(k,(0,0));
         for _ in 0..people as usize + 200 {
             let Some(kind) = self.wanted(k, people as f32, people as f32 * 0.6) else { break };
-            if self.build(k, kind, 1.0).is_none() {
+            if self.build_with_layout(k,kind,1.0,layout).is_none() {
                 break;
             }
         }
@@ -1103,6 +1265,10 @@ impl World {
 
     /// Distribute public parking on unused parcels before registering the starting fleet.
     pub(crate) fn seed_parking(&mut self, k: usize, people: u32) {
+        self.seed_parking_with_layout(k,people,false);
+    }
+
+    fn seed_parking_with_layout(&mut self,k:usize,people:u32,extended:bool){
         if people < 45 { return; }
         let kind = self.motor_kind(crate::traffic::PARKING);
         if self.defs.get(kind as usize).is_none_or(|d| d.style != crate::traffic::PARKING) {
@@ -1117,6 +1283,15 @@ impl World {
                 let lot = (z0..=z0 + PZ - 3).flat_map(|z| (x0..=x0 + PX - 3).map(move |x| (x, z)))
                     .filter(|&(x, z)| self.fits(x, z, 2, 2).is_some())
                     .min_by_key(|&(x, z)| center(x, z));
+                // Larger merged parcels include the former internal
+                // divider. If the old interior-only search cannot find a
+                // bay, admit a 2×2 parcel there when it has a real entrance
+                // and belongs entirely to this same city.
+                let lot=lot.or_else(||extended.then(||{
+                    (z0-1..=z0+PZ-2).flat_map(|z|(x0-1..=x0+PX-2).map(move |x|(x,z)))
+                        .filter(|&(x,z)|(z..z+2).all(|zz|(x..x+2).all(|xx|self.map.idx(xx,zz).is_some_and(|i|self.map.city[i]==k as u16+1)))&&self.fits(x,z,2,2).is_some())
+                        .min_by_key(|&(x,z)|center(x,z))
+                }).flatten());
                 if let Some((x, z)) = lot {
                     self.place(kind, x, z, k as u16 + 1, 1.0);
                 }
@@ -1245,111 +1420,174 @@ impl World {
         best.map(|(_, x, z)| (x, z))
     }
 
-    /// Refine a newly generated town's preliminary parcel-grid streets, after
-    /// the buildings and parking have chosen real doors, before cars exist.
-    /// Retain the street at every entrance and preserve the whole connected
-    /// road network (including the intercity highways). Cut only genuinely
-    /// redundant straight reaches, turning paired square blocks into larger
-    /// blocks and short access lanes. This is initial world generation only.
+    /// Lay out genuinely different *closed* city blocks on the cell grid.
+    /// The parcel grid is only a land-ownership/lot-search index. It must
+    /// not force all the finished streets into identical eight-cell squares.
+    /// Plan moves while initial buildings are fixed but before vehicles exist:
+    /// every revised street is connected at both ends, all real entrances,
+    /// existing user streets and intercity links stay intact. Never punch a
+    /// gap in a street and leave two artificial dead ends.
     fn shape_prebuilt_streets(&mut self,k:usize,original:&[bool]) {
         let city=k as u16+1;
         let c=&self.cities[k];
-        let seed=c.seed;
-        if c.blocks.len()<2{return;}
-        let mut streets=BTreeSet::new();
-        for &(bx,bz) in &c.blocks {
-            let (x,z)=(c.cx+bx as i32*PX,c.cz+bz as i32*PZ);
-            for zz in z..=z+PZ {for xx in x..=x+PX {
-                if let Some(i)=self.map.idx(xx,zz) {
-                    if self.map.road[i]&&self.map.city[i]==city {streets.insert(i);}
+        let (cx,cz,seed)=(c.cx,c.cz,c.seed);
+        let blocks=c.blocks.clone();
+        let access:BTreeSet<_>=self.buildings.iter().filter(|b|b.alive).map(|b|b.access as usize).collect();
+        let anchor=self.map.idx(cx,cz);
+        let protected=|i:usize|original.get(i).copied().unwrap_or(false)||access.contains(&i)||Some(i)==anchor;
+        let line=|a:(i32,i32),b:(i32,i32)|->Vec<(i32,i32)>{
+            debug_assert!(a.0==b.0||a.1==b.1);
+            let (dx,dz)=((b.0-a.0).signum(),(b.1-a.1).signum());
+            (0..=(b.0-a.0).abs()+(b.1-a.1).abs()).map(|j|(a.0+dx*j,a.1+dz*j)).collect()
+        };
+        // Convert an orthogonal polyline to actual, unique grid cells.
+        fn path(map:&crate::map::Map,pts:&[(i32,i32)])->Option<Vec<usize>>{
+            let mut out=Vec::new();
+            for pair in pts.windows(2){
+                let (a,b)=(pair[0],pair[1]);
+                if a.0!=b.0&&a.1!=b.1{return None;}
+                let (dx,dz)=((b.0-a.0).signum(),(b.1-a.1).signum());
+                for j in 0..=(b.0-a.0).abs()+(b.1-a.1).abs(){
+                    let i=map.idx(a.0+dx*j,a.1+dz*j)?;
+                    if out.last()==Some(&i){continue;}
+                    if out.contains(&i){return None;}
+                    out.push(i);
                 }
+            }
+            Some(out)
+        }
+        // A replacement/connector must be a real continuous street, not
+        // touch unrelated lanes or pave over a house, a private cell, or
+        // water. The only external road neighbours are its two endpoints.
+        let valid_path=|w:&World,p:&[usize],removed:&[usize]|{
+            p.len()>=3&&w.map.road[p[0]]&&w.map.road[*p.last().unwrap()]
+                &&p[1..p.len()-1].iter().enumerate().all(|(n,&i)|{
+                    w.map.city[i]==city&&w.map.buildable(i)&&
+                    (0..4).filter_map(|d|w.map.step(i,d)).all(|j|{
+                        j==p[n]||j==p[n+2]||!w.map.road[j]&&!p.contains(&j)||removed.contains(&j)
+                    })
+                })
+        };
+        let removable=|w:&World,i:usize|w.map.road[i]&&w.map.city[i]==city&&!protected(i)
+            &&matches!(w.map.road_mask(i),5|10);
+
+        // Larger blocks: merge two neighbours only if their entire shared
+        // divider is unneeded and the two junctions still have a through
+        // road in both directions. Entire sides disappear rather than
+        // leaving road fragments on both ends of a hole.
+        let mut dividers=Vec::new();
+        for &(bx,bz) in &blocks {
+            let (x,z)=(cx+bx as i32*PX,cz+bz as i32*PZ);
+            if blocks.contains(&(bx+1,bz)){
+                dividers.push(((bx,bz),(bx+1,bz),line((x+PX,z),(x+PX,z+PZ))));
+            }
+            if blocks.contains(&(bx,bz+1)){
+                dividers.push(((bx,bz),(bx,bz+1),line((x,z+PZ),(x+PX,z+PZ))));
+            }
+        }
+        dividers.sort_by_key(|(b,c,_)|hash(seed^((b.0 as u16 as u32)<<16|b.1 as u16 as u32)^(c.0 as u16 as u32).rotate_left(9)));
+        let mut merged=BTreeSet::new();
+        for (a,b,points) in dividers {
+            if merged.len()>=blocks.len()/3||merged.contains(&a)||merged.contains(&b){continue;}
+            let Some(p)=points.into_iter().map(|(x,z)|self.map.idx(x,z)).collect::<Option<Vec<_>>>()else{continue;};
+            let mid=&p[1..p.len()-1];let ends=[p[0],*p.last().unwrap()];
+            if !mid.iter().all(|&i|removable(self,i))||ends.iter().any(|&i|self.map.road_mask(i).count_ones()<3){continue;}
+            let mut seen=BTreeSet::from([ends[0]]);
+            let mut q=std::collections::VecDeque::from([(ends[0],0)]);
+            while let Some((i,distance))=q.pop_front(){
+                if i==ends[1]||distance>=32{continue;}
+                for j in (0..4).filter_map(|d|self.map.step(i,d)){
+                    if self.map.road[j]&&!mid.contains(&j)&&seen.insert(j){q.push_back((j,distance+1));}
+                }
+            }
+            if !seen.contains(&ends[1]){continue;}
+            for &i in mid{self.set_road(i,false);}
+            merged.insert(a);merged.insert(b);
+        }
+
+        // Break the repeating straight grid by routing some whole vacant
+        // stretches around neighbouring yards. Move a continuous segment
+        // sideways by up to three cells: it rejoins the same original
+        // endpoints, preserving the road graph's cycles and through routes.
+        let mut starts=BTreeSet::new();
+        for &(bx,bz) in &blocks {
+            let (x,z)=(cx+bx as i32*PX,cz+bz as i32*PZ);
+            for zz in z..=z+PZ {for xx in x..=x+PX {
+                if let Some(i)=self.map.idx(xx,zz).filter(|&i|self.map.road[i]&&self.map.city[i]==city){starts.insert(i);}
             }}
         }
-        let access:BTreeSet<_>=self.buildings.iter().filter(|b|b.alive).map(|b|b.access as usize).collect();
-        let anchor=self.map.idx(c.cx,c.cz);
-        let blocks=c.blocks.len();
-        let is_straight=|i|matches!(self.map.road_mask(i),0b0101|0b1010);
-        let removable=|i| streets.contains(&i)&&!original.get(i).copied().unwrap_or(false)&&!access.contains(&i)&&Some(i)!=anchor&&is_straight(i);
-        // Find maximal vacant runs, not single-cell holes scattered everywhere.
-        let mut runs=Vec::<Vec<usize>>::new();
-        for &i in &streets {
-            if !removable(i){continue;}
-            let d=if self.map.road_mask(i)==0b0101 {0}else{1};
-            if self.map.step(i,d).is_some_and(removable){continue;}
-            let mut run=vec![i];
-            let mut at=i;
-            while let Some(j)=self.map.step(at,(d+2)%4).filter(|&j|removable(j)) {
-                if self.map.road_mask(j)!=self.map.road_mask(i){break;}
-                run.push(j);at=j;
-            }
-            if run.len()>=2 {runs.push(run);}
-        }
-        runs.sort_by_key(|r|{
-            let i=r[r.len()/2];
-            let sides=if self.map.road_mask(i)==0b0101 {[1,3]}else{[0,2]};
-            let interior=sides.iter().all(|&d|self.map.step(i,d).is_some_and(|j|self.map.city[j]==city));
-            // Interior cuts merge neighboring blocks first; exterior cuts
-            // then break the repetitive outline into shorter access lanes.
-            (!interior,Reverse(r.len()/3),hash(seed^r[0] as u32))
-        });
-        let mut removed=0;
-        let budget=streets.len()/5;
-        let mut gaps=0;
-        for run in runs {
-            if gaps>=blocks*2/3 || removed+run.len()>budget {continue;}
-            // Earlier accepted gaps alter junction degrees. Check the entire
-            // interval again, then verify its two surviving ends have an
-            // alternate real route. If so no connected component can split.
-            if run.iter().any(|&i|!self.map.road[i]||!matches!(self.map.road_mask(i),0b0101|0b1010)){continue;}
-            let blocked:BTreeSet<_>=run.iter().copied().collect();
-            let mut ends=Vec::new();
-            for &i in &run {for d in 0..4 {if let Some(j)=self.map.step(i,d){if self.map.road[j]&&!blocked.contains(&j){ends.push(j);}}}}
-            if ends.len()!=2||ends[0]==ends[1]{continue;}
-            // Check connectivity using a shortest bounded detour, rather
-            // than allowing a cut to force traffic across several blocks.
-            let mut visited=BTreeSet::from([ends[0]]);
-            let mut frontier=std::collections::VecDeque::from([(ends[0],0usize)]);
-            let mut reachable=false;
-            while let Some((i,distance))=frontier.pop_front() {
-                if i==ends[1]{reachable=true;break;}
-                if distance>=28{continue;}
-                for d in 0..4 {
-                    if let Some(j)=self.map.step(i,d) {
-                        if self.map.road[j]&&!blocked.contains(&j)&&visited.insert(j){frontier.push_back((j,distance+1));}
+        let mut candidates=Vec::new();
+        for i in starts{
+            let (x,z)=self.map.xz(i);
+            for (dx,dz) in [(1,0),(0,1)]{
+                for len in 3..=7{
+                    let (ex,ez)=(x+dx*len,z+dz*len);
+                    let Some(end)=self.map.idx(ex,ez).filter(|&j|self.map.road[j]&&self.map.city[j]==city)else{continue;};
+                    let mid:Vec<_>=(1..len).map(|j|self.map.idx(x+dx*j,z+dz*j).unwrap()).collect();
+                    if !mid.iter().all(|&j|removable(self,j)){continue;}
+                    for off in [-3,-2,-1,1,2,3]{
+                        let (ox,oz)=(dz*off,dx*off);
+                        let Some(p)=path(&self.map,&[(x,z),(x+ox,z+oz),(ex+ox,ez+oz),(ex,ez)])else{continue;};
+                        if p[0]!=i||p.last()!=Some(&end)||!valid_path(self,&p,&mid){continue;}
+                        // Stronger offsets and longer spans matter more
+                        // than decorative one-cell zigzags.
+                        let area=len*off.abs();
+                        candidates.push((Reverse(area),hash(seed^(i as u32).rotate_left(7)^(end as u32).rotate_left(18)^(off as u32)),mid.clone(),p));
                     }
                 }
             }
-            if !reachable{continue;}
-            for &i in &run {self.set_road(i,false);}
-            gaps+=1;removed+=run.len();
         }
-        // Extend a few quiet side streets into vacant interior parcels. A
-        // seeded turn makes a genuine L-shaped local road where space allows.
-        let mut claimed=BTreeSet::new();
-        let mut starts:Vec<_>=streets.iter().copied().filter(|&i|self.map.road[i]).collect();
-        starts.sort_by_key(|&i|hash(seed.rotate_left(13)^i as u32));
-        let mut branches=0;
-        for i in starts {
-            if branches>=blocks.div_ceil(4){break;}
-            if self.map.road_mask(i).count_ones()!=2 {continue;}
-            for d in 0..4 {
-                let turn=(d+if hash(seed^i as u32)%2==0 {1}else{3})%4;
-                let mut tip=i;let mut branch=Vec::new();
-                for step in 0..4 {
-                    let dir=if step<2 {d}else{turn};
-                    let Some(j)=self.map.step(tip,dir)else{break;};
-                    let (xx,zz)=self.map.xz(j);
-                    let (rx,rz)=((xx-self.cities[k].cx).rem_euclid(PX),(zz-self.cities[k].cz).rem_euclid(PZ));
-                    if rx==0||rz==0||self.map.city[j]!=city||!self.map.buildable(j)||branch.contains(&j)||
-                        !(0..4).all(|n|self.map.step(j,n).is_none_or(|a|!self.map.road[a]||a==i)) {break;}
-                    branch.push(j);tip=j;
+        candidates.sort_by_key(|(area,h,_,_)|(*area,*h));
+        let mut changed=BTreeSet::new();
+        let mut moved=0;
+        for (_,_,removed,p) in candidates{
+            if moved>=blocks.len().div_ceil(2){break;}
+            if removed.iter().chain(p.iter()).any(|&i|changed.contains(&i))
+                ||!removed.iter().all(|&i|removable(self,i))||!valid_path(self,&p,&removed){continue;}
+            // The route must still match the original straight run.
+            if !p.iter().all(|&i|self.map.city[i]==city){continue;}
+            for &i in &p[1..p.len()-1]{self.set_road(i,true);}
+            for &i in &removed{self.set_road(i,false);}
+            changed.extend(removed);changed.extend(p);moved+=1;
+        }
+
+        // Smaller blocks: add through-streets along different offsets inside
+        // spacious parcels. Straight cross streets and L connectors create
+        // distinct rectangular or nonrectangular blocks; both ends always
+        // join established streets, producing proper T junctions.
+        let mut sectors:Vec<_>=blocks.into_iter().collect();
+        sectors.sort_by_key(|&(x,z)|hash(seed^((x as u16 as u32)<<16|z as u16 as u32)));
+        let mut split=0;
+        for (bx,bz) in sectors.iter().copied(){
+            if split>=sectors.len().div_ceil(2){break;}
+            let (x,z)=(cx+bx as i32*PX,cz+bz as i32*PZ);
+            let mut choices=Vec::new();
+            for a in 2..=6{
+                for endpoints in [[(x+a,z),(x+a,z+PZ)],[(x,z+a),(x+PX,z+a)]]{
+                    if let Some(p)=path(&self.map,&endpoints){choices.push(p);}
                 }
-                if branch.len()<3{continue;}
-                let (tx,tz)=self.map.xz(branch[0]);
-                let sector=((tx-self.cities[k].cx).div_euclid(PX),(tz-self.cities[k].cz).div_euclid(PZ));
-                if claimed.contains(&sector){continue;}
-                for j in branch {self.set_road(j,true);}
-                claimed.insert(sector);branches+=1;break;
+                for b in 2..=6{
+                    // All four corner orientations; each L separates a
+                    // useful space instead of nibbling a single cell.
+                    if a*b<9{continue;}
+                    for (sx,sz) in [(1,1),(-1,1),(1,-1),(-1,-1)]{
+                        let (tx,tz)=(if sx==1{x}else{x+PX},if sz==1{z}else{z+PZ});
+                        let pts=[(tx+a*sx,tz),(tx+a*sx,tz+b*sz),(tx,tz+b*sz)];
+                        if let Some(p)=path(&self.map,&pts){choices.push(p);}
+                    }
+                }
+            }
+            choices.retain(|p|{
+                let a=p[0];let b=*p.last().unwrap();
+                self.map.city[a]==city&&self.map.city[b]==city&&[a,b].iter().all(|&i|matches!(self.map.road_mask(i),5|10))
+                    &&valid_path(self,p,&[])
+            });
+            // Vary both the direction and the distance; choose among
+            // feasible full connections, not isolated half-roads.
+            choices.sort_by_key(|p|hash(seed^(p[0] as u32).rotate_left(7)^(*p.last().unwrap() as u32).rotate_left(19)));
+            if let Some(p)=choices.first(){
+                for &i in &p[1..p.len()-1]{self.set_road(i,true);}
+                split+=1;
             }
         }
         self.roads.rebuild(&self.map);
@@ -1369,13 +1607,13 @@ impl World {
         for _ in 0..cities {
             for c in first..last {
                 if let Some((x, z)) = [48, 40, 30].into_iter().find_map(|gap| self.city_site(gap)) {
-                    made += self.found_city(c as u16, x, z, people).is_some() as u32;
+                    made += self.found_city_with_layout(c as u16,x,z,people,(!self.frontier).then_some(original_roads.as_slice())).is_some() as u32;
                 }
             }
         }
         if !self.frontier {
             for k in first_city..self.cities.len() {
-                self.seed_parking(k, people);
+                self.seed_parking_with_layout(k,people,true);
             }
             for k in first_city..self.cities.len() {self.shape_prebuilt_streets(k,&original_roads);}
             self.import_cars(first_person);
@@ -1700,7 +1938,7 @@ mod civilian_live_roads99_tests {
     }
 
     #[test]
-    fn live_grid_plans_vary_in_shape_and_length_without_closed_perimeters(){
+    fn live_grid_plans_vary_in_shape_and_length(){
         let mut lengths=BTreeSet::new();let mut topology=BTreeSet::new();
         for seed in 0..20 {
             let mut w=frontier(seed);let old=streets(&w);
@@ -1711,12 +1949,10 @@ mod civilian_live_roads99_tests {
             let rows:BTreeSet<_>=cells.iter().map(|&i|w.map.xz(i).1).collect();let cols:BTreeSet<_>=cells.iter().map(|&i|w.map.xz(i).0).collect();
             topology.insert((inner,rows.len()>1&&cols.len()>1));
             assert_eq!(finish_neutral(&mut w),cells.len());
-            for &(bx,bz) in &w.cities[0].blocks {
-                let x0=cx+bx as i32*PX;let z0=cz+bz as i32*PZ;
-                let closed=(0..=PX).all(|a|[z0,z0+PZ].iter().all(|&z|w.map.road[w.map.idx(x0+a,z).unwrap()]))
-                    &&(0..=PZ).all(|a|[x0,x0+PX].iter().all(|&x|w.map.road[w.map.idx(x,z0+a).unwrap()]));
-                assert!(!closed,"live grid must not close another uniform square");
-            }
+            w.roads.rebuild(&w.map);
+            let net=w.roads.net[w.map.idx(cx,cz+PZ).unwrap()];
+            assert_ne!(net,0);
+            assert!(cells.iter().all(|&i|w.map.road[i]&&w.roads.net[i]==net));
         }
         assert!(lengths.len()>=3,"street lengths were {lengths:?}");
         assert!(topology.iter().any(|&(inner,_)|inner),"at least one real internal branch: {topology:?}");
@@ -1763,22 +1999,91 @@ mod civilian_live_roads99_tests {
         panic!("frontier failed to resume: queued={queued} crew={worked} completed={complete}");
     }
 
+    /// Count actual street-enclosed land components independent of
+    /// planning block coordinates. A component is nonrectangular if
+    /// its cells do not fill its bounding rectangle.
+    fn street_enclosures(w:&World)->Vec<(usize,bool)> {
+        let mut seen=vec![false;w.map.road.len()];let mut enclosures=Vec::new();
+        for i in 0..seen.len(){
+            if seen[i]||w.map.road[i]{continue;}
+            let mut todo=vec![i];seen[i]=true;
+            let mut area=0;let mut bounded=true;let (mut minx,mut minz)=(i32::MAX,i32::MAX);let (mut maxx,mut maxz)=(i32::MIN,i32::MIN);
+            while let Some(j)=todo.pop(){
+                let (x,z)=w.map.xz(j);area+=1;
+                minx=minx.min(x);minz=minz.min(z);maxx=maxx.max(x);maxz=maxz.max(z);
+                for d in 0..4{
+                    if let Some(q)=w.map.step(j,d){
+                        if !w.map.road[q]&&!seen[q]{seen[q]=true;todo.push(q);}
+                    }else{bounded=false;}
+                }
+            }
+            if bounded{enclosures.push((area,area!=(maxx-minx+1) as usize*(maxz-minz+1) as usize));}
+        }
+        enclosures
+    }
+
     #[test]
-    fn repeated_live_streets_never_complete_neighboring_uniform_square(){
+    fn repeated_live_streets_keep_connections_and_varied_shapes(){
+        let mut closed=0usize;let mut links=0usize;let mut branching=0usize;
+        let mut lengths=BTreeSet::new();let mut areas=BTreeSet::new();let mut enclosures=0usize;let mut nonrectangular=0usize;let mut useful=0usize;let mut useful_irregular=0usize;
         for seed in 0..24 {
             let mut w=frontier(seed);
             for phase in 0..20 {
+                let before=w.map.road.clone();
                 assert!(w.start_live_street(0,SHOP,false),"seed {seed} phase {phase}");
-                finish_neutral(&mut w);
+                let cells=pending(&w);lengths.insert(cells.len());
+                let added:Vec<_>=cells.iter().map(|&i|i as u32).collect();
+                if w.additional_street_links(&added)>0{links+=1;}
                 let (cx,cz)=(w.cities[0].cx,w.cities[0].cz);
-                for &(bx,bz) in &w.cities[0].blocks {
-                    let x0=cx+bx as i32*PX;let z0=cz+bz as i32*PZ;
-                    let closed=(0..=PX).all(|a|[z0,z0+PZ].iter().all(|&z|w.map.road[w.map.idx(x0+a,z).unwrap()]))
-                        &&(0..=PZ).all(|a|[x0,x0+PX].iter().all(|&x|w.map.road[w.map.idx(x,z0+a).unwrap()]));
-                    assert!(!closed,"seed {seed} phase {phase} closed ({bx},{bz})");
-                }
+                if cells.iter().any(|&i|{let (x,z)=w.map.xz(i);(x-cx).rem_euclid(PX)!=0&&(z-cz).rem_euclid(PZ)!=0}){branching+=1;}
+                finish_neutral(&mut w);
+                assert!(before.iter().zip(&w.map.road).all(|(&a,&b)|!a||b),"no existing street removed");
+                w.roads.rebuild(&w.map);
+                let net=w.roads.net[w.map.idx(cx,cz+PZ).unwrap()];
+                assert_ne!(net,0);
+                assert!(w.map.road.iter().enumerate().all(|(i,&road)|!road||w.roads.net[i]==net));
+            }
+            for (area,irregular) in street_enclosures(&w){
+                enclosures+=1;areas.insert(area);if irregular{nonrectangular+=1;}
+                if area>=9{useful+=1;if irregular{useful_irregular+=1;}}
+            }
+            let (cx,cz)=(w.cities[0].cx,w.cities[0].cz);
+            for &(bx,bz) in &w.cities[0].blocks {
+                let x0=cx+bx as i32*PX;let z0=cz+bz as i32*PZ;
+                let square=(0..=PX).all(|a|[z0,z0+PZ].iter().all(|&z|w.map.road[w.map.idx(x0+a,z).unwrap()]))
+                    &&(0..=PZ).all(|a|[x0,x0+PX].iter().all(|&x|w.map.road[w.map.idx(x,z0+a).unwrap()]));
+                if square{closed+=1;}
             }
         }
+        eprintln!("480 live projects: {links} with extra connections, {branching} internal branches, {closed} uniform rings, lengths {lengths:?}; {enclosures} enclosed parcels, {nonrectangular} nonrectangular, areas {areas:?}; useful (>=9): {useful}, irregular useful: {useful_irregular}, tiny: {}",enclosures-useful);
+        assert!(links>24,"must deliberately reconnect streets in addition to extending them");
+        assert!(branching>24&&lengths.len()>=4,"street shapes and lengths must vary");
+        assert!(closed<links,"normal squares may occur but must not comprise most new connections");
+        assert!(enclosures>24&&nonrectangular>=24&&areas.len()>=8,"street-enclosed land needs real variety");
+        assert!(useful*2>enclosures&&useful_irregular>=24,"large usable blocks must dominate tiny pockets and include irregular forms");
+    }
+
+    #[test]
+    fn live_street_may_close_an_existing_square_when_it_is_the_useful_link(){
+        let mut w=frontier(9);
+        let (x,z)=(w.cities[0].cx,w.cities[0].cz);
+        let gap=w.map.idx(x+4,z).unwrap();
+        for dz in 0..=PZ {for dx in 0..=PX {
+            let i=w.map.idx(x+dx,z+dz).unwrap();
+            if dx==0||dx==PX||dz==0||dz==PZ {
+                if i!=gap {w.set_road(i,true);}
+            } else if w.map.building[i]==0 {
+                w.map.kind[i]=if (dx,dz)==(4,1){terrain::GRASS}else{terrain::ROCK};
+            }
+        }}
+        assert!(!w.map.road[gap]);
+        let street=w.local_street(0,(0,0),HOUSE,false);
+        assert_eq!(street,Some(vec![gap as u32]),"a useful existing street connection must not be banned just because it closes a square");
+        assert!(w.meaningful_street_link(street.as_ref().unwrap()));
+        assert!(w.queue_local_street(0,(0,0),street.unwrap(),false));
+        assert!(!w.map.road[gap]);
+        assert_eq!(finish_neutral(&mut w),1);
+        assert!(w.map.road[gap]);
     }
 
     #[test]
@@ -1793,38 +2098,38 @@ mod civilian_live_roads99_tests {
 #[cfg(test)]
 mod civilian_prebuilt010_tests {
     use super::*;
-    fn rings(w:&World,k:usize)->usize{
-        let c=&w.cities[k];
-        c.blocks.iter().filter(|&&(bx,bz)| {
-            let (x,z)=(c.cx+bx as i32*PX,c.cz+bz as i32*PZ);
-            (0..=PX).all(|dx|[z,z+PZ].iter().all(|&zz|w.map.idx(x+dx,zz).is_some_and(|i|w.map.road[i])))
-            && (0..=PZ).all(|dz|[x,x+PX].iter().all(|&xx|w.map.idx(xx,z+dz).is_some_and(|i|w.map.road[i])))
-        }).count()
+    fn topology(w:&World)->(usize,usize) {
+        let mut n=0;let mut edges=0;let mut ends=0;
+        for (i,&road) in w.map.road.iter().enumerate(){
+            if !road{continue;}
+            n+=1;let degree=w.map.road_mask(i).count_ones() as usize;
+            edges+=degree;ends+=usize::from(degree==1);
+        }
+        (edges/2+w.roads.nets as usize-n,ends)
     }
     #[test]
-    fn ready_towns_have_diverse_connected_streets_with_every_real_entrance(){
-        let mut total_removed=0;let mut total_rings=0;
+    fn ready_towns_keep_connected_blocks_without_artificial_road_ends(){
         for seed in [7,13,42,93,127]{
             let mut w=World::new(128,seed);
             w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.0);
             let country=w.add_country().unwrap();w.found_city(country,64,64,900).unwrap();
             w.seed_parking(0,900);w.roads.rebuild(&w.map);
-            let before=w.map.road.clone();let loops=rings(&w,0);
+            let before=w.map.road.clone();let topo=topology(&w);
             let buildings=w.cities[0].buildings.clone();
             let bound:Vec<_>=buildings.iter().map(|&i|w.buildings[i as usize].access as usize).collect();
             let nets=w.roads.nets;
             w.shape_prebuilt_streets(0,&[]);
-            let after=rings(&w,0);
+            let after=topology(&w);
             let removed=before.iter().zip(&w.map.road).filter(|(a,b)|**a&&!**b).count();
             let added=before.iter().zip(&w.map.road).filter(|(a,b)|!**a&&**b).count();
-            eprintln!("seed {seed}: loops {loops}->{after}, roads removed {removed}, added {added}, nets {nets}->{}",w.roads.nets);
-            total_removed+=removed;total_rings+=loops-after;
+            eprintln!("seed {seed}: cycles/ends {topo:?}->{after:?}, moved or merged {removed}, added {added}, nets {nets}->{}",w.roads.nets);
             assert_eq!(w.roads.nets,nets);
             assert_eq!(w.cities[0].buildings,buildings);
             assert!(bound.iter().all(|&a|w.map.road[a]&&w.roads.net[a]==w.roads.net[bound[0]]));
-            assert!(after<loops,"must change visible square pattern on every seed");
+            assert!(after.0*4>=topo.0*3,"most of the genuine closed neighbourhoods must remain");
+            assert!(after.1<=topo.1,"never introduce an isolated street end");
+            assert!(added>0,"new districts need visible street variation");
         }
-        assert!(total_removed>=30&&total_rings>=10);
     }
 }
 
@@ -1832,21 +2137,15 @@ mod civilian_prebuilt010_tests {
 mod civilian_street_masks013_tests {
     use super::*;
     impl World {
-    fn local_street_old013(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool)->Option<Vec<u32>> {
+    fn local_street_reference016(&self,k:usize,b:(i16,i16),kind:u8,new_block:bool)->Option<Vec<u32>> {
         let c=&self.cities[k];let city=k as u16+1;
         let x=c.cx+b.0 as i32*PX;let z=c.cz+b.1 as i32*PZ;
-        let edges:[Vec<(i32,i32)>;4]=[
-            (0..=PX).map(|a|(x+a,z)).collect(),
-            (0..=PZ).map(|a|(x+PX,z+a)).collect(),
-            (0..=PX).rev().map(|a|(x+a,z+PZ)).collect(),
-            (0..=PZ).rev().map(|a|(x,z+a)).collect(),
-        ];
+        let lots=self.future_lots(k,b,kind,new_block);
+        if lots.is_empty(){return None;}
         // A shared edge belongs to two grid blocks; a single shared
-        // corner also belongs to four. The previous test only inspected
-        // the block being planned, so later projects could close the
-        // entire perimeter of an adjacent block. Record every still-open
-        // uniform perimeter that could be completed by this proposal.
-        // Existing loops (including old saves) remain unchanged.
+        // corner also belongs to four. Record every still-open uniform
+        // perimeter that could be completed here as a *soft preference*,
+        // never a prohibition. Existing roads are never removed.
         let mut closing_masks=Vec::new();
         for dz in -1..=1 {for dx in -1..=1 {
             let bx=x+dx*PX;let bz=z+dz*PZ;
@@ -1863,31 +2162,15 @@ mod civilian_street_masks013_tests {
             }}
             if possible&&missing!=0{closing_masks.push(missing);}
         }}
-        let mut shapes=Vec::<(u8,Vec<(i32,i32)>)>::new();
-        for side in 0..4 {
-            shapes.push((0,edges[side].clone()));
-            shapes.push((0,edges[side].iter().copied().take(5).collect()));
-            shapes.push((0,edges[side].iter().copied().rev().take(5).collect()));
-            let mut corner=edges[side].clone();corner.extend(edges[(side+1)%4].iter().copied());
-            shapes.push((1,corner));
-            // Real house entrances/plots can occupy the geometric midpoint.
-            // Offset branches along the existing grid rather than forcing a
-            // road through a building or always repeating the centre line.
-            for offset in 2..=6 {
-                let (sx,sz,dx,dz)=match side{0=>(x+offset,z,0,1),1=>(x+PX,z+offset,-1,0),2=>(x+offset,z+PZ,0,-1),_=>(x,z+offset,1,0)};
-                shapes.push((2,(0..=4).map(|a|(sx+dx*a,sz+dz*a)).collect()));
-                shapes.push((2,(0..=8).map(|a|(sx+dx*a,sz+dz*a)).collect()));
-            }
-        }
+        let shapes=Self::local_street_shapes(x,z);
         let seed=hash(c.seed^(b.0 as u16 as u32).rotate_left(11)^(b.1 as u16 as u32).rotate_left(23));
         let desired=(seed%3) as u8;
-        let lots=self.future_lots(k,b,kind,new_block);
-        if lots.is_empty(){return None;}
         let def=&self.defs[kind as usize];let (w,d)=(def.w as i32,def.d as i32);
 
         type Candidate=((std::cmp::Reverse<usize>,usize,u32,usize),Vec<u32>);
         let mut best:[Option<Candidate>;3]=[None,None,None];
         let mut short:[Option<Candidate>;3]=[None,None,None];
+        let mut links:[Option<Candidate>;2]=[None,None];
         for (n,(shape,points)) in shapes.into_iter().enumerate() {
             let mut cells=BTreeSet::new();
             let valid=points.into_iter().all(|(x,z)|self.map.idx(x,z).is_some_and(|i|{
@@ -1912,16 +2195,34 @@ mod civilian_street_masks013_tests {
                 let (cx,cz)=self.map.xz(i as usize);
                 mask|1u128<<((cz-z)*(PX+1)+cx-x)
             });
-            if closing_masks.iter().any(|&missing|mask&missing==missing){continue;}
+            let uniform=closing_masks.iter().any(|&missing|mask&missing==missing);
+            let mut wide=false;
+            for zz in z..z+PZ {for xx in x..x+PX {
+                let ids=[(xx,zz),(xx+1,zz),(xx,zz+1),(xx+1,zz+1)];
+                if ids.iter().all(|&(a,b)|self.map.idx(a,b).is_some_and(|i|self.map.road[i]||cells.contains(&(i as u32))))
+                    && ids.iter().any(|&(a,b)|self.map.idx(a,b).is_some_and(|i|cells.contains(&(i as u32)))) {wide=true;}
+            }}
+            if wide{continue;}
             let capacity=Self::future_frontage(&lots,mask,w,d);
             if capacity==0{continue;}
             let score=(std::cmp::Reverse(capacity),cells.len(),hash(seed^n as u32)%17,n);
+            let v:Vec<_>=cells.iter().copied().collect();
+            if self.additional_street_links(&v)>0 {
+                let slot=&mut links[usize::from(uniform)];
+                if slot.as_ref().is_none_or(|(old,_)|score<*old){*slot=Some((score,v));}
+            }
             let short_slot=&mut short[shape as usize];
             if cells.len()<=5&&capacity>=2&&short_slot.as_ref().is_none_or(|(old,_)|score<*old){*short_slot=Some((score,cells.iter().copied().collect()));}
             let slot=&mut best[shape as usize];
             if slot.as_ref().is_none_or(|(old,_)|score<*old){*slot=Some((score,cells.into_iter().collect()));}
         }
         let maximum=best.iter().filter_map(|p|p.as_ref().map(|(s,_)|s.0.0)).max().unwrap_or(0);
+        // First prefer a proper connection with useful frontage. The
+        // first slot is a nonuniform connection, the second allows a
+        // normal square when it is genuinely a good way to connect.
+        for link in links.into_iter().flatten() {
+            if link.0.0.0*2>=maximum{return Some(link.1);}
+        }
         // A minority of grid branches are genuinely short local streets.
         // Select them only when they still serve several usable parcels and
         // at least half the frontage of the efficient longer corridor.
@@ -1950,7 +2251,7 @@ mod civilian_street_masks013_tests {
             }
         }
         let now=std::time::Instant::now();
-        let expected:Vec<_>=cases.iter().map(|&(k,b,kind,new)|w.local_street_old013(k,b,kind,new)).collect();
+        let expected:Vec<_>=cases.iter().map(|&(k,b,kind,new)|w.local_street_reference016(k,b,kind,new)).collect();
         let old=now.elapsed();
         let now=std::time::Instant::now();
         let actual:Vec<_>=cases.iter().map(|&(k,b,kind,new)|w.local_street(k,b,kind,new)).collect();
@@ -1959,7 +2260,7 @@ mod civilian_street_masks013_tests {
         eprintln!("{} actual city street proposals: old {:?} new {:?}, {} feasible",cases.len(),old,optimized,actual.iter().filter(|a|a.is_some()).count());
         let mut pair=Vec::new();
         for r in 0..4 {
-            let reference=||{let t=std::time::Instant::now();for &(k,b,kind,new) in &cases {std::hint::black_box(w.local_street_old013(k,b,kind,new));}t.elapsed()};
+            let reference=||{let t=std::time::Instant::now();for &(k,b,kind,new) in &cases {std::hint::black_box(w.local_street_reference016(k,b,kind,new));}t.elapsed()};
             let current=||{let t=std::time::Instant::now();for &(k,b,kind,new) in &cases {std::hint::black_box(w.local_street(k,b,kind,new));}t.elapsed()};
             let (a,b)=if r%2==0{(reference(),current())}else{let b=current();(reference(),b)};
             pair.push((a,b));
@@ -1977,7 +2278,7 @@ mod civilian_street_masks013_tests {
                 for bz in -2..=2 {for bx in -2..=2 {
                     let b=(bx,bz);
                     for kind in [HOUSE,SHOP,OFFICE,FARM] {for new in [false,true] {
-                        assert_eq!(w.local_street_old013(0,b,kind,new),w.local_street(0,b,kind,new),"seed {seed} {b:?} {kind} {new}");
+                        assert_eq!(w.local_street_reference016(0,b,kind,new),w.local_street(0,b,kind,new),"seed {seed} {b:?} {kind} {new}");
                     }}
                 }}
             };

@@ -211,9 +211,15 @@ $('#view').addEventListener('pointerdown',stopTracking);
 
 async function citizen(id: number): Promise<void> {
   const token = beginCard();
+  const unavailable = (message: string): void => {
+    if (token !== cardEpoch) return;
+    card('Житель', [['Статус', message]], [{ label: 'Повторить', run: () => token === cardEpoch ? citizen(id) : undefined }], false,
+      { key: 'retry:citizen:'+id, refresh: () => token === cardEpoch ? citizen(id) : Promise.resolve() });
+  };
+  try {
   const p = await engine.describe(Subject.Citizen, id);
   if (token !== cardEpoch) return;
-  if (!p) return say('Этого жителя больше нет');
+  if (!p) return unavailable('Этого жителя больше нет');
   const c = p.city >= 0 ? await engine.describe(Subject.City, p.city) : null;
   const named = async (list: number[]): Promise<string> => (await Promise.all(list.filter(Boolean).map((h) => engine.describe(Subject.Citizen, h)))).filter(Boolean).map((q: any) => q.name).join(', ');
   const [family, friends, host] = await Promise.all([named([p.spouse, p.mother, p.father]), named(p.friends), p.host ? engine.describe(Subject.Citizen, p.host) : null]);
@@ -237,11 +243,19 @@ async function citizen(id: number): Promise<void> {
   card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Опыт', percent(p.skill)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', host?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
     [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, { label: 'Где находится', run: locate }, ...(p.home ? [{ label: 'Дом жителя', run: () => house(p.home, true) }] : []), ...(p.job ? [{ label: 'Место работы', run: () => house(p.job, true) }] : []), ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])], false,
     { key: 'citizen:'+id, metrics: citizenMetrics(p), refresh: () => citizen(id) });
+  } catch { unavailable('Не удалось загрузить данные. Попробуй ещё раз'); }
 }
 async function house(id: number, focus = false): Promise<void> {
   const token = beginCard();
+  const unavailable = (message: string): void => {
+    if (token !== cardEpoch) return;
+    card('Здание', [['Статус', message]], [{ label: 'Повторить', run: () => token === cardEpoch ? house(id, focus) : undefined }], false,
+      { key: 'retry:house:'+id, refresh: () => token === cardEpoch ? house(id, focus) : Promise.resolve() });
+  };
+  try {
   const b = await engine.describe(Subject.Building, id);
-  if (!b || token !== cardEpoch) return;
+  if (token !== cardEpoch) return;
+  if (!b) return unavailable('Этого здания больше нет');
   // A new building may reuse a slot before its render update arrives.
   // Do not focus or name it using the previous building's geometry.
   const cached = engine.renderer.buildings.get(id & 0xfffff);
@@ -270,11 +284,19 @@ async function house(id: number, focus = false): Promise<void> {
   if (b.locked) rows.push(['Вход', 'Закрыто']);
   card(parkName ?? nameOfBuilding(b) ?? 'Здание', rows, b.city >= 0 ? [{ label: 'Город', run: () => town(b.city) }] : [], false,
     { key: 'building:'+id, metrics: buildingMetrics(b), refresh: () => house(id) });
+  } catch { unavailable('Не удалось загрузить данные. Попробуй ещё раз'); }
 }
 async function vehicle(id: number): Promise<void> {
   const token = beginCard();
+  const unavailable = (message: string): void => {
+    if (token !== cardEpoch) return;
+    card('Машина', [['Статус', message]], [{ label: 'Повторить', run: () => token === cardEpoch ? vehicle(id) : undefined }], false,
+      { key: 'retry:vehicle:'+id, refresh: () => token === cardEpoch ? vehicle(id) : Promise.resolve() });
+  };
+  try {
   const v = await engine.describe(Subject.Vehicle, id);
-  if (!v) return;
+  if (token !== cardEpoch) return;
+  if (!v) return unavailable('Этой машины больше нет');
   const owner = v.ownerKind === 'citizen' ? await engine.describe(Subject.Citizen, v.owner)
     : v.ownerKind === 'city' ? await engine.describe(Subject.City, v.owner)
     : await engine.describe(Subject.Building, v.owner);
@@ -308,17 +330,26 @@ async function vehicle(id: number): Promise<void> {
     { label: 'Показать на карте', run: locate },
     ...(v.driver ? [{ label: 'О водителе', run: () => citizen(v.driver) }, { label: 'Глазами водителя', run: () => person(v.driver, false) }] : []),
   ], false, { key: 'vehicle:'+id, refresh: () => vehicle(id) });
+  } catch { unavailable('Не удалось загрузить данные. Попробуй ещё раз'); }
 }
 async function town(id: number, market = false): Promise<void> {
   const token = beginCard();
+  const unavailable = (message: string): void => {
+    if (token !== cardEpoch) return;
+    card('Город', [['Статус', message]], [{ label: 'Повторить', run: () => token === cardEpoch ? town(id, market) : undefined }], false,
+      { key: 'retry:town:'+id, refresh: () => token === cardEpoch ? town(id, market) : Promise.resolve() });
+  };
+  try {
   const c = await engine.describe(Subject.City, id);
-  if (!c || token !== cardEpoch) return;
+  if (token !== cardEpoch) return;
+  if (!c) return unavailable('Этого города больше нет');
   const country = await engine.describe(Subject.Country, c.country);
   if (token !== cardEpoch) return;
   const rows: Row[] = market ? cityMarket(c) : [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Зданий', num(c.buildings)], ['Строится', num(c.sites)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Зданий без света', num(c.dark)], ['Бюджет', num(c.cash)]];
   card(market ? c.name+' · Рынок' : c.name, rows,
     [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Участки', run: () => townDistricts(id) }, { label: 'Дорожные работы', run: () => townRoadworks(id) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
     { key: (market ? 'market:' : 'city:')+id, metrics: market ? [] : cityMetrics(c), refresh: () => town(id, market) });
+  } catch { unavailable('Не удалось загрузить данные. Попробуй ещё раз'); }
 }
 /** Road queues are requested only when visiting/refreshing the city card,
  * never every simulation tick or animation frame. */

@@ -1786,6 +1786,15 @@ impl World {
             driver.heading = heading;
         }
 
+        // The driveway can be removed after the driver has boarded but
+        // before the car joins the street. Do not keep following the old
+        // parking manoeuvre across a cell that is no longer a road.
+        if t.stage == Stage::Exit
+            && self.people[i].path.first().is_none_or(|&k| self.map.road.get(k as usize)!=Some(&true))
+        {
+            return self.abort_trip(id,t);
+        }
+
         let leg = self.people[i].leg as usize;
         let target = if t.stage == Stage::Road {
             self.waypoint(i, leg, 1.8)

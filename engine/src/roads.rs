@@ -32,6 +32,23 @@ struct Scratch {
     stamp: Vec<u32>,
     now: u32,
     heap: BinaryHeap<Reverse<(u32, u32)>>,
+    route_cache: Vec<Option<CachedRoute>>,
+    #[cfg(test)]
+    cache_disabled: bool,
+    #[cfg(test)]
+    route_counts: (usize,usize),
+}
+
+// Direct-mapped bounded cache: repeated home/work/parking and service
+// destinations reuse the exact same ordered path. It never changes search
+// tie-breaking, and memory does not grow with the number of distinct pairs.
+const ROUTE_CACHE_SIZE: usize = 2048;
+const ROUTE_CACHE_MAX_POINTS: usize = 128;
+#[derive(Clone)]
+struct CachedRoute {
+    from: usize,
+    to: usize,
+    path: Vec<u32>,
 }
 
 fn is_node(mask: u8) -> bool {
@@ -52,6 +69,7 @@ impl Roads {
     pub fn rebuild(&mut self, map: &Map) {
         let cells = map.n * map.n;
         self.dirty = false;
+        self.scratch.route_cache.clear();
         self.nodes.clear();
         self.node_at.clear();
         self.node_at.resize(cells, NONE);
@@ -144,6 +162,41 @@ impl Roads {
         if !map.road[a] || !map.road[b] || self.net[a] != self.net[b] || self.net[a] == 0 {
             return None;
         }
+        #[cfg(test)]
+        {
+            self.scratch.route_counts.0+=1;
+            if self.scratch.cache_disabled {return self.search_route(map,a,b);}
+        }
+        // Road edits can temporarily leave the compression graph stale.
+        // Never read or populate this cache until the graph is rebuilt.
+        if self.dirty {
+            self.scratch.route_cache.clear();
+            return self.search_route(map, a, b);
+        }
+        // A self-route needs neither graph search nor cache lookup.
+        if a == b {return Some(vec![a as u32]);}
+        let hash = (a as u32).wrapping_mul(0x9e3779b1)
+            ^ (b as u32).rotate_left(16).wrapping_mul(0x85ebca6b);
+        let index = (crate::rng::hash(hash) as usize) & (ROUTE_CACHE_SIZE-1);
+        if let Some(c) = self.scratch.route_cache.get(index).and_then(|c|c.as_ref()) {
+            if c.from == a && c.to == b {
+                #[cfg(test)]
+                {self.scratch.route_counts.1+=1;}
+                return Some(c.path.clone());
+            }
+        }
+        let result = self.search_route(map, a, b);
+        if let Some(path) = result.as_ref().filter(|p|p.len()>2&&p.len()<=ROUTE_CACHE_MAX_POINTS) {
+            if self.scratch.route_cache.is_empty() {
+                self.scratch.route_cache.resize_with(ROUTE_CACHE_SIZE,||None);
+            }
+            self.scratch.route_cache[index]=Some(CachedRoute{from:a,to:b,path:path.clone()});
+        }
+        result
+    }
+
+    /// Exact original search, used also while road topology is dirty.
+    fn search_route(&mut self,map:&Map,a:usize,b:usize)->Option<Vec<u32>> {
         if self.straight(map, a, b) {
             return Some(if a == b { vec![a as u32] } else { vec![a as u32, b as u32] });
         }
@@ -218,5 +271,71 @@ impl Roads {
         });
         self.scratch = s;
         path
+    }
+}
+
+#[cfg(test)]
+mod civilian_route_cache011_tests {
+    use crate::world::World;
+
+    #[test]
+    fn civilian_schedule_and_service_updates_remain_byte_identical_with_cache() {
+        let mut origin=World::new(256,7);
+        origin.cfg.auto_growth=false;origin.cfg.auto_war=false;
+        assert_eq!(origin.populate(2,3,900),6);
+        let save=origin.save();
+        let mut fast=World::load(&save).unwrap();
+        let mut slow=World::load(&save).unwrap();
+        slow.roads.scratch.cache_disabled=true;
+        let run=|w:&mut World|{
+            let start=std::time::Instant::now();
+            for _ in 0..1200 {w.update_people();w.update_services();w.tick+=1;}
+            start.elapsed()
+        };
+        let a=run(&mut slow);let b=run(&mut fast);
+        eprintln!("5400 people, 1200 ticks: uncached {a:?}, cached {b:?}; exact routes cache hits / calls {:?}",
+            (fast.roads.scratch.route_counts.1,fast.roads.scratch.route_counts.0));
+        assert_eq!(slow.roads.scratch.route_counts.0,fast.roads.scratch.route_counts.0);
+        assert!(fast.roads.scratch.route_counts.1>0,"ordinary activity should reuse routes");
+        assert!(slow.save()==fast.save(),"caching must not change actual resident, road, car or service state");
+    }
+
+    #[test]
+    fn cached_ordinary_routes_match_exact_search_after_edits_and_reload() {
+        let mut w=World::new(256,7);
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        assert_eq!(w.populate(2,3,900),6);
+        let doors:Vec<_>=w.buildings.iter().filter(|b|b.alive).map(|b|b.access as usize).collect();
+        let pairs:Vec<_>=(0..1024).map(|i|(doors[i%doors.len()],doors[(i*79+23)%doors.len()])).collect();
+        let expected:Vec<_>=pairs.iter().map(|&(a,b)|w.roads.search_route(&w.map,a,b)).collect();
+        let mut uncached=std::time::Duration::ZERO;let mut cached=std::time::Duration::ZERO;
+        for round in 0..10 {
+            let start=std::time::Instant::now();
+            for (&(a,b),want) in pairs.iter().zip(&expected){assert_eq!(&w.roads.search_route(&w.map,a,b),want);}
+            uncached+=start.elapsed();
+            let start=std::time::Instant::now();
+            for (&(a,b),want) in pairs.iter().zip(&expected){assert_eq!(&w.roads.route(&w.map,a,b),want);}
+            if round>0{cached+=start.elapsed();}
+        }
+        eprintln!("1024 civilian door pairs: 10 uncached rounds {:?}, 9 warm cached rounds {:?}",uncached,cached);
+        let save=w.save();let mut loaded=World::load(&save).unwrap();
+        assert_eq!(loaded.save(),save);
+        for (&(a,b),want) in pairs.iter().zip(&expected){assert_eq!(&loaded.roads.route(&loaded.map,a,b),want);}
+        // Remove a real road cell. Compare dirty path behavior to the
+        // original search, then rebuild; no stale cached path may survive.
+        let remove=w.map.road.iter().enumerate().find(|&(i,r)|*r&&w.map.road_mask(i).count_ones()==2&&!doors.contains(&i)).unwrap().0;
+        assert!(w.set_road(remove,false));
+        for &(a,b) in pairs.iter().take(128) {
+            let want=w.roads.search_route(&w.map,a,b);
+            assert_eq!(w.roads.route(&w.map,a,b),want);
+        }
+        w.roads.rebuild(&w.map);
+        for &(a,b) in &pairs {
+            let want=if w.roads.net[a]==w.roads.net[b]&&w.roads.net[a]!=0{w.roads.search_route(&w.map,a,b)}else{None};
+            assert_eq!(w.roads.route(&w.map,a,b),want);
+            assert_eq!(w.roads.route(&w.map,a,b),want);
+        }
+        assert!(w.set_road(remove,true));w.roads.rebuild(&w.map);
+        for (&(a,b),want) in pairs.iter().zip(&expected){assert_eq!(&w.roads.route(&w.map,a,b),want);}
     }
 }

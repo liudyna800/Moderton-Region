@@ -372,3 +372,31 @@ fn closed_departure_driveway_cancels_pickup_without_boarding_or_moving_car() {
     w.roads.rebuild(&w.map);
     assert!(w.start_drive(driver,home,work,40), "opening the driveway permits another trip");
 }
+
+#[test]
+fn closing_driveway_after_boarding_stops_the_car_before_it_leaves_the_lot() {
+    let mut w=test_city();
+    let home=w.place(kind::HOUSE,21,21,1,1.0).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    let lot=w.place(PARKING,21,18,1,1.0).unwrap();
+    w.place(PARKING,39,18,1,1.0).unwrap();
+    let driver=resident(&mut w,home);
+    let who=w.ph(driver);
+    let id=w.add_vehicle(Owner::Citizen(who),lot).unwrap();
+    w.go(driver,work,Act::Work);
+    wait_until(&mut w,|w|w.traffic.vehicles[id].driving()&&!w.is_road_trip(who));
+    let access=w.b(lot).unwrap().access as usize;
+    assert_eq!(w.people[driver].path[0],access as u32);
+    let stopped=(w.traffic.vehicles[id].x,w.traffic.vehicles[id].z);
+    assert!(w.set_road(access,false));w.roads.rebuild(&w.map);
+    for _ in 0..20 {
+        w.update_people();w.tick+=1;
+        assert!(!w.traffic.vehicles[id].driving(),"car continues reversing out of a closed driveway");
+        if w.traffic.vehicles[id].trip.is_none(){break}
+    }
+    assert!(w.traffic.vehicles[id].trip.is_none());
+    assert_eq!(w.active_car(who),None);
+    let p=&w.people[driver];
+    assert!((p.x-stopped.0).hypot(p.z-stopped.1)<6.0,"driver must leave from the actual stopped car, not the destination");
+    let save=w.save();assert_eq!(World::load(&save).unwrap().save(),save);
+}

@@ -111,10 +111,18 @@ impl World {
     fn light_streets(&mut self, supply: &[f32], demand: &[f32]) {
         let mut fed = vec![false; self.map.road.len()];
         for b in self.buildings.iter().filter(|b| b.alive && b.powered) {
-            let (x, z) = self.map.xz(b.access as usize);
-            for d in -3..=3 {
-                for i in [self.map.idx(x + d, z), self.map.idx(x, z + d)].into_iter().flatten() {
-                    fed[i] = true;
+            let access=b.access as usize;
+            if !self.map.road.get(access).copied().unwrap_or(false) { continue; }
+            fed[access]=true;
+            // Local lamp feeds extend along the actual continuous street.
+            // A vacant gap (including between the new irregular city
+            // streets) must not light the far segment through empty land.
+            for dir in 0..4 {
+                let mut cursor=access;
+                for _ in 0..3 {
+                    let Some(i)=self.map.step(cursor,dir).filter(|&i|self.map.road[i]) else { break; };
+                    fed[i]=true;
+                    cursor=i;
                 }
             }
         }
@@ -218,5 +226,57 @@ impl World {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod civilian_street_lamps011_tests {
+    use super::*;
+    use crate::map::terrain;
+
+    #[test]
+    fn lamps_in_short_supply_follow_real_streets_not_across_unpaved_gaps() {
+        let mut w=World::new(128,17);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        // Two nearby street ends with an unpaved gap; an ordinary
+        // detour around the block connects the same network.
+        w.draw_road(10,20,20,20);
+        w.draw_road(22,20,32,20);
+        w.draw_road(10,20,10,15);
+        w.draw_road(10,15,32,15);
+        w.draw_road(32,15,32,20);
+        w.roads.rebuild(&w.map);
+        let h=w.place(kind::HOUSE,19,21,1,1.).unwrap();
+        let access=w.b(h).unwrap().access as usize;
+        let (x,z)=w.map.xz(access);
+        assert_eq!(z,20);
+        assert!((18..=20).contains(&x));
+        w.b_mut(h).unwrap().powered=true;
+        let near=w.map.idx(20,20).unwrap();
+        let gap=w.map.idx(21,20).unwrap();
+        let far=w.map.idx(22,20).unwrap();
+        assert!(22-x<=3, "fixture access must be within the old light radius");
+        assert!(!w.map.road[gap]);
+        assert_eq!(w.roads.net[near],w.roads.net[far]);
+        let mut supply=vec![0.;w.roads.nets+1];
+        let mut demand=supply.clone();let net=w.roads.net[access] as usize;
+        supply[net]=10.;demand[net]=20.;
+        let bytes=w.save();w=World::load(&bytes).unwrap();assert_eq!(bytes,w.save());
+        w.light_streets(&supply,&demand);
+        assert!(w.map.powered[near]);
+        assert!(!w.map.powered[gap]);
+        assert!(!w.map.powered[far],"street lamps must not jump over vacant land when the grid is short of power");
+        // A connected street can light normally after the missing cell
+        // is paved, and a fully supplied network does not need a local feed.
+        w.set_road(gap,true);w.roads.rebuild(&w.map);
+        w.light_streets(&supply,&demand);
+        assert!(w.map.powered[far]);
+        w.set_road(gap,false);w.roads.rebuild(&w.map);
+        supply[net]=20.;
+        w.light_streets(&supply,&demand);
+        assert!(w.map.powered[far]);
+        assert!(!w.map.powered[gap]);
     }
 }

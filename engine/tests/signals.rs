@@ -114,3 +114,46 @@ fn a_real_commuter_waits_on_red_and_drives_across_on_green(){
     assert_eq!(w.people[i].place,work);
     assert_eq!(w.traffic.vehicles[id].owner,Owner::Citizen(h));
 }
+
+#[test]
+fn commuter_waits_before_zebra_when_exit_lane_is_blocked() {
+    use moderton_engine::{catalog::kind,map::terrain,traffic::{Owner,PARKING},types::Act};
+    let mut w=World::new(128,42);
+    w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+    let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+    w.cfg.auto_growth=false;w.cfg.auto_war=false;
+    w.draw_road(10,20,60,20);w.draw_road(30,10,30,30);w.roads.rebuild(&w.map);
+    let k=w.map.idx(30,20).unwrap();let (cx,cz)=w.map.center(k);
+    let home=w.place(kind::HOUSE,21,21,1,1.).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.).unwrap();
+    let lot=w.place(PARKING,21,18,1,1.).unwrap();
+    w.place(PARKING,39,18,1,1.).unwrap();
+    let i=w.spawn(1,30.,true,1).unwrap();w.people[i].has_car=false;w.people[i].home=home;
+    w.put_inside(i,home,Act::Home,5000);
+    let h=w.ph(i);let id=w.add_vehicle(Owner::Citizen(h),lot).unwrap();
+    w.go(i,work,Act::Work);
+    for _ in 0..1000{
+        if w.is_road_trip(h)&&w.traffic.vehicles[id].x>cx-30.0{break;}
+        w.update_people();w.tick+=1;
+    }
+    assert!(w.is_road_trip(h));
+    // A stationary downstream reservation represents a queue beyond the crossing.
+    let j=w.spawn(1,35.,true,9).unwrap();w.put_inside(j,work,Act::Work,5000);
+    let exit=w.map.step(k,1).unwrap();
+    let key=exit*4+1;
+    w.people[j].lane=key as u32+1;w.lanes[key]=j as u32+1;
+    let (x,z)=w.map.xz(k);let off=signal_phase(w.tick,x,z);
+    w.tick+=(SIGNAL_CYCLE+105-off)%SIGNAL_CYCLE;
+    for _ in 0..65 {w.update_people();w.tick+=1;}
+    let car=&w.traffic.vehicles[id];
+    assert!(car.x<=cx-8.42,"vehicle front blocked zebra at {}",car.x-cx);
+    assert!((car.z-cz).abs()<4.);
+    let before=car.x;
+    let off=signal_phase(w.tick,x,z);w.tick+=(SIGNAL_CYCLE+220-off)%SIGNAL_CYCLE;
+    for _ in 0..20 {w.update_people();w.tick+=1;}
+    assert_eq!(w.traffic.vehicles[id].x,before,"must not move onto pedestrian green");
+    w.people[j].lane=0;w.lanes[key]=0;
+    let off=signal_phase(w.tick,x,z);w.tick+=(SIGNAL_CYCLE+105-off)%SIGNAL_CYCLE;
+    for _ in 0..75 {w.update_people();w.tick+=1;}
+    assert!(w.traffic.vehicles[id].x>cx+8.42,"clear junction when space is available");
+}

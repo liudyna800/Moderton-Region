@@ -60,7 +60,7 @@ impl World {
         let length=direction.0.hypot(direction.1);
         if length<0.0001{return true;}
         let current=self.map.at(from.0,from.1);
-        let nose=(to.0+direction.0/length*2.0,to.1+direction.1/length*2.0);
+        let nose=(to.0+direction.0/length*2.42,to.1+direction.1/length*2.42);
         let entering=|cell:usize|Some(cell)!=current&&signalized(&self.map,cell);
         let Some(cell)=self.map.at(to.0,to.1).filter(|&k|entering(k))
             .or_else(||self.map.at(nose.0,nose.1).filter(|&k|entering(k))) else{return true;};

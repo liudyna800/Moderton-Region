@@ -993,14 +993,14 @@ impl World {
             || allow_lot && (c.state==State::Duty || self.def(b).style==PARKING || c.goal!=0 && slot(c.goal)==lot as usize-1)
     }
 
-    /// A stopped service vehicle may occupy the entire pavement. Local
+    /// A stopped vehicle may occupy the entire pavement. Local
     /// shoulder avoidance alone cannot go around its long side: it drives
     /// a walker back toward the blocked goal after every tiny sidestep.
     /// Choose a visible corner of the vehicle's expanded footprint instead,
     /// recomputing only in the immediate vicinity of a stopped vehicle.
     pub(crate) fn service_walk_detour(&self,i:usize,target:Point,allow_lot:bool)->Option<Point>{
-        if self.service_cells.is_empty(){return None;}
         let c=&self.people[i];let from=(c.x,c.z);
+        if self.service_cells.is_empty()&&(self.traffic.vehicles.is_empty()||c.waited<24){return None;}
         let cell=self.map.at(from.0,from.1)?;
         let len=distance(from,target);if len<0.1{return None;}
         let mut best=None::<(f32,Point)>;
@@ -1015,7 +1015,18 @@ impl World {
                 Some(((v.x,v.z),sin,cos,Self::half(v.duty)+0.32))
             }));
         }
-        for (center,sin,cos,half) in bodies {
+        // A stopped civilian car can likewise split a zebra. Do not make
+        // a walker oscillate along one side aiming through its body.
+        let private=(len<=8.0 && c.waited>=24).then(||
+            self.pedestrian_obstacles.iter(cell).filter(|id|id&0x8000_0000==0).filter_map(|raw|{
+                let v=self.traffic.vehicles.get(raw as usize)?;
+                if v.trip.as_ref().is_some_and(|t|t.speed>0.03){return None;}
+                let (sin,cos)=v.heading.sin_cos();
+                Some(((v.x,v.z),sin,cos,1.20,2.42))
+            }));
+        let bodies=bodies.into_iter().map(|(center,sin,cos,half)|(center,sin,cos,1.55,half))
+            .chain(private.into_iter().flatten());
+        for (center,sin,cos,width,half) in bodies {
                 if distance(from,center)>10.0{continue;}
                 let local=|p:Point|{let(x,z)=(p.0-center.0,p.1-center.1);(x*cos-z*sin,x*sin+z*cos)};
                 let global=|p:Point|(center.0+p.0*cos+p.1*sin,center.1-p.0*sin+p.1*cos);
@@ -1023,15 +1034,16 @@ impl World {
                 let hits=|a:Point,b:Point|{
                     let a=local(a);let b=local(b);
                     let mut lo=0.0f32;let mut hi=1.0f32;
-                    for (x,d,r) in [(a.0,b.0-a.0,1.55),(a.1,b.1-a.1,half)]{
+                    for (x,d,r) in [(a.0,b.0-a.0,width),(a.1,b.1-a.1,half)]{
                         if d.abs()<0.00001 {if x.abs()>=r{return false;}}
                         else {let q=(-r-x)/d;let w=(r-x)/d;lo=lo.max(q.min(w));hi=hi.min(q.max(w));if lo>=hi{return false;}}
                     }
                     true
                 };
                 if !hits(from,target) || hits(target,target) || hits(from,from){continue;}
-                let corners=[global((-1.9,-half-0.35)),global((1.9,-half-0.35)),
-                    global((1.9,half+0.35)),global((-1.9,half+0.35))];
+                let side=width+0.35;
+                let corners=[global((-side,-half-0.35)),global((side,-half-0.35)),
+                    global((side,half+0.35)),global((-side,half+0.35))];
                 let sidewalk=!self.pedestrian_roadway(from)&&!self.pedestrian_roadway(target);
                 let clear=|a:Point,b:Point,stay:bool|{
                     if hits(a,b){return false;}
@@ -1778,10 +1790,19 @@ impl World {
             let on_street =
                 t.stage == Stage::Road || t.stage == Stage::Exit && t.next + 1 == t.turns.len();
             let crossing = next_cell.filter(|&k| self.protected_cell(k));
+            // A queued vehicle must leave the zebra clear even while its
+            // centre is still in the preceding road cell. Test the full
+            // pedestrian-clearance length at the prospective front bumper
+            // before checking capacity on the far side of a junction.
+            let approach=crossing.or_else(||{
+                if !on_street{return None;}
+                let nose=(next.0+dx/d*2.42,next.1+dz/d*2.42);
+                self.map.at(nose.0,nose.1).filter(|&k|crate::signals::signalized(&self.map,k))
+            });
             let held = self.traffic.crossing.get(&h).copied();
             let road_end = self.bay_road(t.bay);
             let entering_lot = t.stage == Stage::Road && next_cell == road_end;
-            let no_exit = crossing.is_some_and(|k| {
+            let no_exit = approach.is_some_and(|k| {
                 if Some(k) == held || t.stage == Stage::Park {
                     return false;
                 }
@@ -1801,7 +1822,7 @@ impl World {
             });
             waiting_signal=on_street&&!self.vehicle_signal_open(at,next,(dx,dz));
             blocked = waiting_signal || no_exit
-                || crossing.is_some_and(|k| {
+                || approach.is_some_and(|k| {
                     self.traffic
                         .intersections
                         .get(&k)

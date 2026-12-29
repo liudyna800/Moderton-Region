@@ -361,3 +361,50 @@ fn reassigned_public_worker_cannot_collect_an_old_shift_twice() {
     assert!(w.people[p].money>wallet);
     assert_eq!(w.people[p].job,hospital);
 }
+
+#[test]
+fn bankrupt_construction_company_releases_workers_and_cannot_cancel_new_job() {
+    use moderton_engine::types::{Act,State};
+    let (mut w,shop,_,_,p)=city();
+    let home=w.place(kind::HOUSE,40,21,1,1.).unwrap();
+    let builder=w.place(kind::BUILDERS,47,21,1,1.).unwrap();
+    w.found_company(moderton_engine::types::slot(builder),w.ph(p));
+    w.found_company(moderton_engine::types::slot(shop),w.ph(p));
+    let firm=w.b(builder).unwrap().company as usize-1;
+    w.people[p].home=home;w.b_mut(home).unwrap().residents+=1;
+    w.people[p].job=builder;w.b_mut(builder).unwrap().workers=1;
+    w.people[p].has_car=false;
+    w.people[p].hunger=0.1;
+    w.people[p].energy=0.9;
+    w.put_inside(p,home,Act::Home,10000);
+    w.go(p,builder,Act::Work);
+    let mut walked=false;
+    for _ in 0..2500 {
+        w.tick+=1;w.update_people();
+        walked|=w.people[p].state==State::Moving;
+        if w.people[p].state==State::Inside && w.people[p].place==builder && !w.indoor_journeys.contains_key(&w.ph(p)) {break;}
+    }
+    assert!(walked && w.people[p].state==State::Inside && w.people[p].place==builder);
+    assert_eq!(w.people[p].act,Act::Work);
+    w.companies[firm].cash=100.;
+    w.companies[firm].losses=7;
+    w.companies[firm].spent=1.;
+    w.company_day(firm);
+    assert!(!w.companies[firm].alive);
+    assert_eq!(w.b(builder).unwrap().company,0);
+    assert_eq!(w.people[p].job,0,"bankrupt construction company must release actual employee");
+    assert_eq!(w.b(builder).unwrap().workers,0);
+    let bytes=w.save();
+    w=World::load(&bytes).unwrap();
+    assert_eq!(w.save(),bytes);
+    w.cities[0].stats.open_jobs=vec![shop];
+    w.find_job(p);
+    assert_eq!(w.people[p].job,shop);
+    let money=w.people[p].money;
+    let stock=w.cities[0].stock;
+    w.pay_shift(p,builder);
+    assert_eq!(w.people[p].job,shop,"old shift must not erase replacement work");
+    assert_eq!(w.b(shop).unwrap().workers,1);
+    assert_eq!(w.people[p].money,money);
+    assert_eq!(w.cities[0].stock,stock);
+}

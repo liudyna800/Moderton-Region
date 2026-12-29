@@ -1185,8 +1185,19 @@ impl World {
         // From a lot people leave through its gate.
         let lot = self.map.building[at].checked_sub(1).and_then(|b| self.buildings.get(b as usize));
         let from = lot.map_or(at, |b| b.access as usize);
-        let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to, 1, 2));
-        let path=if self.people[i].ride==Ride::Foot{path.map(|p|self.walking_path(p))}else{path};
+        let pos=(c.x,c.z);
+        let foot=c.ride==Ride::Foot;
+        let path = self.roads.route(&self.map, from, to).or_else(|| self.map.detour(from, to, 1, 2))
+            .or_else(|| {
+                // A pedestrian waiting on a lawn beside a street may need
+                // a long road route outside the bounded local detour search.
+                // Retry the same connected street access used by go(), not
+                // a free-form route across inaccessible terrain.
+                if foot && !self.map.road[at] && self.map.building[at]==0 && !self.map.is_water(at) {
+                    self.adjacent_route_access(at,pos,to).and_then(|a|self.roads.route(&self.map,a,to))
+                }else{None}
+            });
+        let path=if foot{path.map(|p|self.walking_path(p))}else{path};
         let c = &mut self.people[i];
         if let Some(path) = path {
             // A crowd wait is not a reason to walk back to an anchor that
@@ -1563,6 +1574,24 @@ impl World {
         }
     }
 
+    /// Choose a useful neighbouring street from the actual pedestrian
+    /// position on ordinary terrain. The graph can be dirty after road edits.
+    fn adjacent_route_access(&mut self,k:usize,at:(f32,f32),access:usize)->Option<usize>{
+        self.roads.ensure_current(&self.map);
+        let goal_net=self.roads.net.get(access).copied().unwrap_or(0);
+        let (gx,gz)=self.map.center(access);
+        (0..4).filter_map(|d|self.map.step(k,d)).filter(|&j|self.map.road[j])
+            .min_by(|&a,&b|{
+                let score=|j:usize|{
+                    let (x,z)=self.map.center(j);
+                    let connected=goal_net!=0&&self.roads.net.get(j)==Some(&goal_net);
+                    (u8::from(!connected),(at.0-x).hypot(at.1-z)+0.2*(x-gx).hypot(z-gz))
+                };
+                let a=score(a);let b=score(b);
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+            })
+    }
+
     /// Sends a person to a building along the streets.
     pub fn go(&mut self, i: usize, to: Handle, act: Act) {
         if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {return;}
@@ -1608,34 +1637,17 @@ impl World {
         let from = if inside {
             self.b(place).map(|b| b.access as usize)
         } else {
-            let c = &self.people[i];
-            self.map.at(c.x, c.z).and_then(|k| {
+            let p=&self.people[i];
+            let pos=(p.x,p.z);
+            self.map.at(pos.0,pos.1).and_then(|k| {
                 if self.map.road[k] {
                     return Some(k);
                 }
                 if let Some(lot) = self.map.building[k].checked_sub(1) {
                     return Some(self.buildings[lot as usize].access as usize);
                 }
-                // Use the nearest useful entrance to the road network,
-                // rather than blindly taking the northern road first.
-                // Route refreshes a dirty graph, but this prefilter must
-                // choose the accessible street before it calls route.
-                self.roads.ensure_current(&self.map);
-                let goal_net=self.roads.net.get(access).copied().unwrap_or(0);
-                let (gx,gz)=self.map.center(access);
-                (0..4).filter_map(|d|self.map.step(k,d)).filter(|&j|self.map.road[j])
-                    .min_by(|&a,&b|{
-                        let score=|j:usize|{
-                            let (x,z)=self.map.center(j);
-                            let connected=goal_net!=0&&self.roads.net.get(j)==Some(&goal_net);
-                            // Network connection is primary; tie-break by
-                            // the resident's actual location, then direction
-                            // of the trip, not by the compass ordering.
-                            (u8::from(!connected),(c.x-x).hypot(c.z-z)+0.2*(x-gx).hypot(z-gz))
-                        };
-                        let a=score(a);let b=score(b);
-                        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
-                    })
+                // Choose a connected useful street before searching its route.
+                self.adjacent_route_access(k,pos,access)
             })
         };
         let here = self.map.at(self.people[i].x, self.people[i].z).filter(|&k| self.map.building[k] == 0);

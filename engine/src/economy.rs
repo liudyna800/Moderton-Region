@@ -19,8 +19,12 @@ fn civilian_quote(old: f32, base: f32, gap: f32) -> f32 {
 fn civilian_employer(def: &Def) -> bool {
     !def.public && (matches!(def.role, Role::Shop | Role::Meal)
         || (def.role == Role::Producer
-            && matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
-            && matches!(def.output as usize, FOOD | GOODS | SERVICE)))
+            && (matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
+                && matches!(def.output as usize, FOOD | GOODS | SERVICE)
+                // Construction yards are ordinary private employers too.
+                // Bankruptcy must free their crew's jobs, and a stale old
+                // shift must not remove a newly accepted job.
+                || def.style == kind::BUILDERS && def.output as usize == MATERIALS)))
 }
 
 impl World {

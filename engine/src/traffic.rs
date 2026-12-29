@@ -2078,6 +2078,29 @@ impl World {
         })
     }
 
+    /// A sale must reserve stock the customer can actually reach and drive
+    /// from the showroom. The road graph is refreshed at the call sites.
+    fn retail_stock_reachable(&self, dealer: Handle, car: &Vehicle) -> bool {
+        if car.owner != Owner::Business(dealer) || car.trip.is_some() { return false; }
+        let Some(building) = self.b(dealer) else { return false; };
+        let from = building.access as usize;
+        if distance(building.door, (car.x, car.z)) > REACH + 10.0 { return false; }
+        let end = if let Some(bay) = car.bay {
+            // A real reserved stall cannot use a different nearest road
+            // when its own driveway is closed.
+            self.bay_road(bay)
+        } else {
+            self.map.at(car.x, car.z).and_then(|at| {
+                if self.map.road[at] { Some(at) } else {
+                    // A cancelled/unreserved car on ordinary land can
+                    // still be reached, but not by crossing water or walls.
+                    self.nearest_road(car.x, car.z).filter(|&road| self.map.detour(road, at, 1, 2).is_some())
+                }
+            })
+        };
+        end.is_some_and(|end| self.roads.net.get(from).is_some_and(|&n| n != 0 && self.roads.net.get(end) == Some(&n)))
+    }
+
     pub fn vehicle_market(&mut self, produce: bool) {
         let mut factories = BTreeMap::<u16, Vec<Handle>>::new();
         let mut shops = BTreeMap::<u16, Vec<Handle>>::new();
@@ -2097,6 +2120,7 @@ impl World {
         if factories.is_empty() && shops.is_empty() {
             return;
         }
+        if !shops.is_empty() { self.roads.ensure_current(&self.map); }
 
         // Old saves may still hold reservations belonging to residents who
         // acquired cars elsewhere. They no longer count against shop stock.
@@ -2188,7 +2212,10 @@ impl World {
             }
             let mut customers = buyers.remove(&city).unwrap_or_default().into_iter();
             for dealer in dealers {
-                let on_sale = stock.get(&dealer).map_or(0, Vec::len);
+                // Inaccessible stock still exists physically and counts
+                // towards inventory capacity, but cannot be advertised.
+                let on_hand = stock.get(&dealer).map_or(0, Vec::len);
+                let on_sale = stock.get(&dealer).map_or(0, |cars| cars.iter().filter(|&&id| self.retail_stock_reachable(dealer, &self.traffic.vehicles[id])).count());
                 let orders = self
                     .traffic
                     .orders
@@ -2199,7 +2226,7 @@ impl World {
                     self.traffic.orders.insert(self.ph(i), dealer);
                 }
                 let need =
-                    6usize.saturating_sub(on_sale + inbound.get(&dealer).copied().unwrap_or(0));
+                    6usize.saturating_sub(on_hand + inbound.get(&dealer).copied().unwrap_or(0));
                 let Some(facilities) = factories.get(&city) else {
                     continue;
                 };
@@ -2282,6 +2309,10 @@ impl World {
         if !self.b(dealer).is_some_and(|b| self.open_now(b)) {
             return false;
         }
+        // Keep an existing appointment while its only car is temporarily
+        // unreachable, just as when the showroom is closed.
+        self.roads.ensure_current(&self.map);
+        if !self.traffic.vehicles.iter().any(|car| self.retail_stock_reachable(dealer, car)) { return false; }
         self.traffic.orders.remove(&who);
         self.go(i, dealer, Act::Shop);
         true
@@ -2293,11 +2324,12 @@ impl World {
             || !self.b(dealer).is_some_and(|b| self.open_now(b)) {
             return;
         }
+        self.roads.ensure_current(&self.map);
         let Some(id) = self
             .traffic
             .vehicles
             .iter()
-            .position(|car| car.owner == Owner::Business(dealer) && car.trip.is_none())
+            .position(|car| self.retail_stock_reachable(dealer, car))
         else {
             return;
         };

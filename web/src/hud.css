@@ -198,3 +198,28 @@ aside h2{margin:0;font-size:16px}
  #sheet aside{width:min(48vw,270px);flex:0 0 min(48vw,270px);max-height:calc(100dvh - 30px);overflow-y:auto;overflow-x:hidden;padding:8px 10px;gap:4px}
  #places{flex:0 0 auto;overflow:visible;min-height:0;max-height:none}
 }
+
+/* On short, wide touch screens the tall flight buttons used to sit on
+ * top of (and be covered by) the map/layer and dispatch buttons when the
+ * construction tray opened. Put both lift directions on a single compact
+ * row, keep a clear lane beside the top-right HUD, and shrink the pad as
+ * a whole so its existing normalized pointer/knob mechanics still match. */
+@media(pointer:coarse) and (orientation:landscape) and (max-height:500px) and (min-width:500px){
+ [data-view=free] #stick{bottom:calc(70px + var(--base));transform:scale(.65);transform-origin:bottom left}
+ [data-view=free] #lift{bottom:calc(70px + var(--base));right:max(72px,calc(env(safe-area-inset-right) + 60px));gap:6px;flex-direction:row}
+ [data-view=free] #lift button{width:44px;height:44px;padding:0}
+ body[data-view=free]:has(#tray:not([hidden])) :is(#stick,#lift){bottom:calc(128px + var(--base))}
+}
+@media(pointer:coarse) and (orientation:landscape) and (max-width:610px) and (max-height:500px) and (min-width:500px){
+ /* The narrow header already puts the two HUD buttons at the top. */
+ [data-view=free] #lift{right:max(18px,env(safe-area-inset-right))}
+}
+@media(pointer:coarse) and (orientation:landscape) and (max-width:610px) and (max-height:340px) and (min-width:500px){
+ [data-view=free] #stick{transform:scale(.5)}
+}
+/* The building chooser is an extra 44px row plus spacing on narrow
+ * wrapped toolbars. Keep the original full-size portrait pad and lift
+ * above that row too, not underneath the native select. */
+@media(pointer:coarse) and (max-width:728px) and (min-height:501px), (pointer:coarse) and (orientation:portrait) and (max-width:728px){
+ body[data-view=free]:has(#tray:not([hidden]) #kind:not([hidden])) :is(#stick,#lift){bottom:calc(207px + var(--base))}
+}

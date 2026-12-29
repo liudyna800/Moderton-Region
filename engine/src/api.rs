@@ -271,7 +271,19 @@ impl World {
                     .map(|k| ((self.people[k].x - f(1)).powi(2) + (self.people[k].z - f(2)).powi(2), k))
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .filter(|b| b.0 < f(3) * f(3));
-                best.map_or(0.0, |b| self.ph(b.1) as f64)
+                // A map tap targets visible people only. The person camera
+                // can also start in an occupied building before commuters
+                // have left home. Scan indoors only on an explicit miss.
+                if let Some((_, i)) = best { return self.ph(i) as f64; }
+                if u(4) == 0 { return 0.; }
+                let (x, z, radius) = (f(1), f(2), f(3));
+                self.people.iter().enumerate()
+                    .filter(|(_, c)| c.alive && c.state == State::Inside
+                        && self.b(c.place).is_some_and(|b| b.floors > 0))
+                    .map(|(i, c)| ((c.x - x).powi(2) + (c.z - z).powi(2), i))
+                    .filter(|(d, _)| *d < radius * radius)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map_or(0., |(_, i)| self.ph(i) as f64)
             }
             _ => 0.0,
         }

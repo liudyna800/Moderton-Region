@@ -496,6 +496,46 @@ impl World {
         out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion(), &self.flats, &self.hosts, &self.talks, &self.indoor_journeys, &self.routines)).expect("world is serialisable"));
         out
     }
+
+    /// Postcard checks the wire format, but parallel arrays and their
+    /// indices must agree before a loaded world can replace the active one.
+    fn validate_layout(&self) -> Result<(), &'static str> {
+        let m = &self.map;
+        if !(64..=1024).contains(&m.n) || m.n % crate::map::CHUNK != 0
+            || self.cfg.day_ticks == 0 || self.cfg.year_days == 0 || self.cfg.term_years == 0 {
+            return Err("invalid world dimensions or clock");
+        }
+        let cells = m.n * m.n;
+        if m.height.len() != (m.n + 1).pow(2) || m.kind.len() != cells || m.road.len() != cells
+            || m.building.len() != cells || m.city.len() != cells || m.radiation.len() != cells
+            || m.powered.len() != cells || self.lanes.len() != 4 * cells
+            || !self.roads.valid_indices(cells) || m.height.iter().any(|h| !h.is_finite())
+            || m.building.iter().any(|&b| b as usize > self.buildings.len())
+            || m.city.iter().any(|&c| c as usize > self.cities.len())
+            || self.lanes.iter().any(|&p| p as usize > self.people.len())
+        {
+            return Err("invalid map or road data");
+        }
+        if self.wheel.len() != WHEEL || self.movers.iter().chain(self.wheel.iter().flatten())
+            .chain(&self.free_people).any(|&i| i as usize >= self.people.len())
+            || self.people.iter().any(|p| p.alive && (!p.x.is_finite() || !p.z.is_finite()
+                || !p.heading.is_finite() || p.lane as usize > self.lanes.len()
+                || p.path.iter().any(|&k| k as usize >= cells))) {
+            return Err("invalid resident or route");
+        }
+        if self.free_buildings.iter().any(|&i| i as usize >= self.buildings.len())
+            || self.buildings.iter().any(|b| {
+                let count = 4 * b.w as usize * b.d as usize * b.floors as usize;
+                b.kind as usize >= self.defs.len() || b.alive && (b.w == 0 || b.d == 0
+                    || b.side >= 4 || b.x as usize + b.w as usize > m.n
+                    || b.z as usize + b.d as usize > m.n || b.access as usize >= cells
+                    || b.damage.as_ref().is_some_and(|d| d.hp.len() != count || d.glass.len() != count))
+            }) {
+            return Err("invalid building layout");
+        }
+        Ok(())
+    }
+
     pub fn load(bytes: &[u8]) -> Result<World, &'static str> {
         let old = bytes.strip_prefix(b"MDRE\x03").map(|b| [b, &[0, 0]].concat())
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
@@ -565,9 +605,12 @@ impl World {
         } else {
             let mut world: World = postcard::from_bytes(body).map_err(|_| "damaged save")?;
             if world.defs.len() == 23 { world.defs.extend(catalog::defaults().into_iter().skip(23).take(7)); }
-            world.restore_sites();
             world
         };
+        w.validate_layout()?;
+        if rules.is_none() && traffic.is_none() && modern.is_none() && stages.is_none() && crews.is_none() {
+            w.restore_sites();
+        }
         w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18") || bytes.starts_with(b"MDRE\x1a") || bytes.starts_with(b"MDRE\x1c");
         w.routines.resize(w.people.len(), Default::default());
         if traffic.is_some() {
@@ -604,6 +647,7 @@ impl World {
         // Rubble painted over in 0.0.28 and before.
         for i in w.heaps() {
             let i = i as usize;
+            if i >= w.map.kind.len() { return Err("invalid rubble location"); }
             if w.map.building[i] == 0 && !w.map.road[i] {
                 w.map.kind[i] = terrain::RUBBLE;
             }

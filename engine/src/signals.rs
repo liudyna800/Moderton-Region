@@ -57,15 +57,23 @@ impl World {
     /// A car may leave a junction it has already entered; otherwise it must
     /// approach on green. Check the front bumper, not just the centre.
     pub fn vehicle_signal_open(&self,from:(f32,f32),to:(f32,f32),direction:(f32,f32))->bool{
-        let length=direction.0.hypot(direction.1);
-        if length<0.0001{return true;}
-        let current=self.map.at(from.0,from.1);
-        let nose=(to.0+direction.0/length*2.42,to.1+direction.1/length*2.42);
-        let entering=|cell:usize|Some(cell)!=current&&signalized(&self.map,cell);
-        let Some(cell)=self.map.at(to.0,to.1).filter(|&k|entering(k))
-            .or_else(||self.map.at(nose.0,nose.1).filter(|&k|entering(k))) else{return true;};
-        self.approach_signal_open(cell,from)
+        self.vehicle_entry(from, to, direction)
+            .is_none_or(|cell| self.approach_signal_open(cell, from))
     }
+
+    /// Only the first signal ahead matters. The driver must reserve that
+    /// junction on the same step that carries the bumper across its edge.
+    pub(crate) fn vehicle_entry(&self, from: (f32, f32), to: (f32, f32), direction: (f32, f32)) -> Option<usize> {
+        let length = direction.0.hypot(direction.1);
+        if length < 0.0001 { return None; }
+        let current = self.map.at(from.0, from.1);
+        let entering = |&k: &usize| Some(k) != current && signalized(&self.map, k);
+        self.map.at(to.0, to.1).filter(entering).or_else(|| {
+            let scale = crate::traffic::CAR_HALF / length;
+            self.map.at(to.0 + direction.0 * scale, to.1 + direction.1 * scale).filter(entering)
+        })
+    }
+
     /// Same phase decision for normal service trucks, which brake based on
     /// their own longer front-bumper lookahead rather than a car's dimensions.
     pub(crate) fn approach_signal_open(&self,cell:usize,from:(f32,f32))->bool{
@@ -137,7 +145,21 @@ impl World {
     /// junction. People in the carriageway can always finish crossing.
     pub fn pedestrian_signal_open(&self,from:(f32,f32),to:(f32,f32))->bool{
         let Some(cell)=self.map.at(to.0,to.1) else{return true;};
-        if !signalized(&self.map,cell)||!carriageway(&self.map,cell,to){return true;}
+        if !carriageway(&self.map, cell, to) { return true; }
+        if !signalized(&self.map, cell) {
+            // A crowd may drift a few centimetres beyond the edge of the
+            // junction cell. Do not let the next step off the kerb bypass
+            // its signal or leave the pedestrian jammed against a red zebra.
+            let (x, z) = self.map.center(cell);
+            let (dx, dz) = (to.0 - x, to.1 - z);
+            let arm = if dx > 5.0 { 1 } else if dx < -5.0 { 3 }
+                else if dz > 5.0 { 2 } else if dz < -5.0 { 0 } else { return true; };
+            let Some(junction) = self.map.step(cell, arm).filter(|&k| signalized(&self.map, k))
+                else { return true; };
+            if self.pedestrian_roadway(from) { return true; }
+            let (x, z) = self.map.xz(junction);
+            return pedestrian_signal(signal_phase(self.tick, x, z)) == Signal::Green;
+        }
         // Only somebody already crossing this particular junction can
         // finish on red. Being on another road does not grant a new crossing.
         if self.map.at(from.0,from.1)==Some(cell)&&carriageway(&self.map,cell,from){return true;}

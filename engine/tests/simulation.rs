@@ -310,10 +310,25 @@ fn blast_wave_arrives_late_and_broken_windows_persist_without_a_crew() {
     run(&mut w, 5);
     assert!(count(&w, 1) + count(&w, 2) > first && count(&w, 1) > 0 && count(&w, 2) > 0);
     assert!(w.waves.is_empty());
-    let broken = count(&w, 2);
+    // A fire may break *additional* panes after the pressure wave.
+    // Check the identity of every originally broken pane. A city-wide
+    // total could mask one repair if a different pane broke in its place.
+    let mut broken = Vec::new();
+    for (i, b) in w.buildings.iter().enumerate().filter(|(_, b)| b.alive) {
+        let Some(damage) = &b.damage else { continue; };
+        for (module, &glass) in damage.glass.iter().enumerate() {
+            for shift in [0, 2, 4, 6] {
+                if (glass >> shift) & 3 == 2 { broken.push((w.bh(i), module, shift)); }
+            }
+        }
+    }
+    assert_eq!(broken.len(), count(&w, 2));
     run(&mut w, 14_400 * 12);
     assert_eq!(count(&w, 3), 0, "no automatic boarding");
-    assert_eq!(count(&w, 2), broken, "broken panes stay broken");
+    for (home, module, shift) in broken {
+        let d = w.b(home).and_then(|b| b.damage.as_ref()).expect("damage persists");
+        assert_eq!((d.glass[module] >> shift) & 3, 2, "pane {home}/{module}/{shift}");
+    }
 }
 
 #[test]
@@ -674,4 +689,16 @@ fn mid_entry_evacuation_reverses_the_same_progress() {
     assert_eq!(enter.progress(150),0.5);
     let exit=IndoorJourney{phase:3,start:150,end:180,from:enter.progress(150),floor:4};
     assert_eq!(exit.progress(150),0.5);assert_eq!(exit.progress(165),0.25);assert_eq!(exit.progress(180),0.0);
+}
+
+#[test]
+fn cooldown_elapses_during_quiet_intervals_across_a_save() {
+    let mut w = world(1, 1, 900);
+    let i = slot(find(&w, AIR_DEFENSE));
+    w.buildings[i].cooldown = 3;
+    run(&mut w, 5);
+    assert_eq!(w.buildings[i].cooldown, 2);
+    let mut w = World::load(&w.save()).unwrap();
+    run(&mut w, 10);
+    assert_eq!(w.buildings[i].cooldown, 0);
 }

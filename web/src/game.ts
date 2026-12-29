@@ -342,19 +342,16 @@ function mark(): void {
   $('#body').textContent = engine.controlling ? 'Отпустить жителя' : 'Управлять самому';
   document.body.dataset.view = m === 'person' ? (engine.controlling ? 'walk' : 'watch') : m;
 }
-async function person(id: number, control: boolean): Promise<void> {
+async function person(id: number | null, control: boolean): Promise<void> {
   endTalk();
-  if (!await engine.live(id, control)) return say('Рядом нет жителей на улице');
+  const found = await (id === null ? engine.liveNearby() : engine.live(id, control));
+  if (!found) return say('Не удалось найти жителя рядом');
   group(''); closeCard(); mark();
   if (control && !engine.controlling) say('Сейчас им нельзя управлять: он ранен, погиб или на выезде. Можно смотреть его глазами');
   else if (control) say(phone ? 'Слева джойстик, справа веди пальцем, чтобы осмотреться' : 'WASD — идти, Shift — бежать, мышь — смотреть');
 }
 async function mode(m: CameraMode): Promise<void> {
-  if (m === 'person') {
-    let id = 0;
-    for (const r of [60, 300, 3000]) if ((id = await engine.citizenNear(engine.camera.x, engine.camera.z, r))) break;
-    return person(id, false);
-  }
+  if (m === 'person') return person(null, false);
   engine.setMode(m);
   mark();
 }
@@ -395,6 +392,8 @@ async function world(seed: number, countries: number, size?: number): Promise<vo
   const opt = (k: string, d: number, min: number, max: number): number => intParam(params.get(k), d, min, max);
   const requested = size ?? opt('size', 256, 64, 1024);
   const tiles = Math.round(requested / 32) * 32;
+  // Do not inherit fast-forward from the old world during initialization.
+  speed(0);
   await engine.start({ size: tiles, seed, countries, cities: opt('cities', 2, 1, 8), people: opt('people', phone ? 900 : 1500, 1, 20000) });
   if (size) await engine.command(22);
   await ready();

@@ -1017,6 +1017,12 @@ impl World {
         self.cities.get(city.wrapping_sub(1) as usize).filter(|c|c.alive).map(|c|c.country)
     }
 
+    /// Prefer local help at the actual incident site, not the visitor's
+    /// registered home city. Keep the existing same-country service boundary.
+    fn medical_city(&self,home:u16,site:u16)->u16{
+        if self.countries_of_city(home).is_some_and(|c|self.countries_of_city(site)==Some(c)){site}else{home}
+    }
+
     /// If the nearest street is a disconnected side road, choose another
     /// connected kerb within a short pedestrian approach of the same patient.
     /// Never dispatch along an invalid road cell or a foreign network.
@@ -1199,8 +1205,10 @@ impl World {
                 }
             }
             if c.state == State::Hurt && self.medic_needed(self.ph(i)) {
-                if let Some(r) = self.medical_road(c.city,(c.x,c.z),None,&medical_nets) {
-                    calls.push((Medic, c.city, self.ph(i), r, (c.x, c.z)));
+                let site=self.map.at(c.x,c.z).map_or(0,|r|self.map.city[r]);
+                let city=self.medical_city(c.city,site);
+                if let Some(r) = self.medical_road(city,(c.x,c.z),None,&medical_nets) {
+                    calls.push((Medic, city, self.ph(i), r, (c.x, c.z)));
                 }
             } else if trapped {
                 if let Some(b)=self.b(c.place).filter(|b|b.city!=0) {
@@ -1217,8 +1225,11 @@ impl World {
                     if trapped {
                         called_fire.insert(target);
                         calls.push((duty,c.city,target,b.access,b.door));
-                    } else if let Some(road)=self.medical_road(c.city,b.door,Some(b.access),&medical_nets) {
-                        calls.push((duty,c.city,target,road,b.door));
+                    } else {
+                        let city=self.medical_city(c.city,b.city);
+                        if let Some(road)=self.medical_road(city,b.door,Some(b.access),&medical_nets) {
+                            calls.push((duty,city,target,road,b.door));
+                        }
                     }
                 }
             }
@@ -4209,6 +4220,33 @@ mod civilian_dispatch55_tests {
     fn move_from_gate(w:&mut World,trip:usize){
         let (x,z)=w.b(w.services.fleet[trip].base).unwrap().door;
         w.services.fleet[trip].x=x+30.;w.services.fleet[trip].z=z;
+    }
+
+    #[test]
+    fn ambulance_prefers_hospital_in_the_patients_actual_city() {
+        for inside in [true,false] {
+        let mut w=fixture(2);
+        let a=hospital(&w,1);
+        let b=hospital(&w,2);
+        staff(&mut w,a,2);
+        staff(&mut w,b,2);
+        let place=w.buildings.iter().enumerate().find(|(_,v)|v.alive&&v.city==2&&w.def(v).role==Role::Home).map(|(i,_)|w.bh(i)).unwrap();
+        let i=w.spawn(1,30.,false,444).unwrap();
+        let h=if inside {
+            w.put_inside(i,place,Act::Home,4000);
+            w.people[i].health=0.24;
+            w.ph(i)
+        }else{
+            let at=w.map.center(w.b(place).unwrap().access as usize);
+            assert_eq!(w.map.city[w.map.at(at.0,at.1).unwrap()],2);
+            patient(&mut w,i,at,0.24)
+        };
+        assert_eq!(w.people[i].city,1);
+        w.dispatch();
+        let t=w.services.fleet.iter().find(|t|t.duty==Medic&&t.target==h).expect("visitor needs ambulance");
+        assert_eq!(t.base,b,"patient in city 2 should use available local hospital, not home city");
+        let saved=w.save();assert_eq!(World::load(&saved).unwrap().save(),saved);
+        }
     }
 
     #[test]

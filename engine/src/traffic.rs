@@ -582,7 +582,12 @@ impl World {
                 .owned
                 .get(who)
                 .copied()
-                .filter(|&id| self.traffic.vehicles[id].trip.is_none())
+                .filter(|&id| {
+                    let car=&self.traffic.vehicles[id];
+                    // A closed driveway makes this otherwise idle car
+                    // unusable. Try the spouse's accessible car instead.
+                    car.trip.is_none() && car.bay.is_none_or(|bay| self.bay_road(bay).is_some())
+                })
         };
         let Some(id) = idle(&h).or_else(|| idle(&self.people[i].spouse)) else {
             return false;

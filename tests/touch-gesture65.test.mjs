@@ -294,3 +294,33 @@ test('small tap jitter does not pan or turn the camera and first deliberate drag
  fire('pointerdown',3,100,100);fire('pointermove',3,102,101);fire('pointerup',3,103,101);
  assert.deepEqual([c.lookYaw,c.lookPitch],[.2,.1],'small stationary touch must not rotate free camera');
 });
+
+test('wheel delta mode uses pixel-equivalent zoom for line and page input',()=>{
+ const run=(deltaY,deltaMode)=>{
+  const {camera,handlers}=fixture();
+  handlers.get('wheel')({deltaY,deltaMode,clientX:200,clientY:200,preventDefault(){}});
+  return camera.zoom;
+ };
+ // DOM_DELTA_LINE is a line scroll, not a one-pixel scroll. A typical
+ // mouse detent's three lines should be comparable to a 48px event.
+ assert.equal(run(3,1),run(48,0));
+ assert.equal(run(-3,1),run(-48,0));
+ // One page on a 400px canvas is clamped just like a large pixel event.
+ assert.equal(run(1,2),run(400,0));
+ assert.equal(run(-1,2),run(-400,0));
+});
+
+test('touch pinch and translation keep the ground point under the moving midpoint',()=>{
+ for(const mode of ['pixel','iso']){
+  const {controls,fire}=fixture(),camera=new Camera();
+  camera.mode=mode;camera.x=500;camera.z=500;camera.zoom=200;camera.width=400;camera.height=400;
+  const ground=()=>0;camera.update(ground);
+  const pick=(u,v)=>{const o=camera.origin(u,v),d=camera.ray(u,v),t=-o[1]/d[1];return{x:o[0]+d[0]*t,z:o[2]+d[2]*t};};
+  controls.engine.camera=camera;controls.engine.pick=pick;
+  const old=pick(150/400,100/400);
+  fire('pointerdown',1,100,100);fire('pointerdown',2,200,100);
+  fire('pointermove',2,280,100);camera.update(ground);
+  const next=pick(190/400,100/400);
+  assert.ok(Math.hypot(next.x-old.x,next.z-old.z)<1e-6,mode+' midpoint should carry the same geographic point');
+ }
+});

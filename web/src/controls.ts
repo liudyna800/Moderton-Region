@@ -81,7 +81,12 @@ export class Controls {
       e.preventDefault();
       const r = c.getBoundingClientRect();
       if (!(r.width > 0 && r.height > 0)) return;
-      this.zoom(Math.exp(clamp(e.deltaY, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+      // WheelEvent can report pixels, text lines or whole pages. Firefox
+      // and some external mice report line deltas; treating three lines
+      // as three pixels makes zoom almost unresponsive. Normalize before
+      // the existing cap, without changing pixel-mode / pinch behavior.
+      const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1);
+      this.zoom(Math.exp(clamp(delta, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
     }, { passive: false });
     const editing = (target: EventTarget | null): boolean =>
       target instanceof HTMLElement && (target.matches('input,select,textarea') || target.isContentEditable);
@@ -135,7 +140,7 @@ export class Controls {
     const l = Math.max(1, Math.hypot(x, z)); return [x / l, z / l];
   }
 
-  private zoom(f: number, u: number, v: number, pinch = false): void {
+  private zoom(f: number, u: number, v: number, pinch = false, anchor = true): void {
     const { camera: c } = this.engine;
     if (c.mode === 'person') return;
     if (c.mode === 'free') {
@@ -148,10 +153,10 @@ export class Controls {
     }
     // Other pointer events may have moved the camera since the last frame.
     c.update(this.engine.renderer.ground);
-    const before = this.engine.pick(u, v);
+    const before = anchor ? this.engine.pick(u, v) : null;
     c.zoom = clamp(c.zoom * f, c.mode === 'pixel' ? 40 : 45, c.mode === 'pixel' ? Math.max(1200, this.engine.renderer.size * CELL * 1.1) : 1500);
     c.update(this.engine.renderer.ground);
-    const after = this.engine.pick(u, v);
+    const after = before ? this.engine.pick(u, v) : null;
     // Zoom towards the pointer.
     if (before && after) {
       c.x += before.x - after.x; c.z += before.z - after.z;
@@ -181,7 +186,14 @@ export class Controls {
     if (this.pointers.size === 2) {
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y);
-      if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height, true);
+      const u = ((a.x + b.x) / 2 - r.left) / r.width, v = ((a.y + b.y) / 2 - r.top) / r.height;
+      // Translate, scale and twist as a single gesture around the ground
+      // point at the *previous* midpoint. Zooming at the new midpoint and
+      // then panning at the new scale drifts with each finger event.
+      const mapMode = c.mode === 'pixel' || c.mode === 'iso';
+      if (mapMode) c.update(this.engine.renderer.ground);
+      const anchor = mapMode ? this.engine.pick(u - dx / (2*r.width), v - dy / (2*r.height)) : null;
+      if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, u, v, true, !anchor);
       // Turning two fingers turns the city.
       // A coincident pair has no direction. Rebase when it separates,
       // rather than turning the city towards an arbitrary atan2(0, 0).
@@ -189,6 +201,15 @@ export class Controls {
       if (c.mode === 'iso' && this.twist !== null && angle !== null) { this.yawTarget = null; c.yaw += Math.atan2(Math.sin(angle - this.twist), Math.cos(angle - this.twist)); }
       this.twist = angle;
       this.pinch = d;
+      if (anchor) {
+        c.update(this.engine.renderer.ground);
+        const after = this.engine.pick(u,v);
+        if (after) {
+          c.x += anchor.x - after.x; c.z += anchor.z - after.z;
+          c.update(this.engine.renderer.ground);
+          return;
+        }
+      }
       this.pan(dx / 2, dy / 2);
       return;
     }

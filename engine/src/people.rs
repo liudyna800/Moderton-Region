@@ -1134,7 +1134,7 @@ impl World {
                 return;
             }
             (c.path,c.leg)=(path,0);
-        } else { c.path.clear(); c.leg = 0; c.goal = 0; }
+        } else { self.clear_destination(i); }
     }
 
     /// Roads compress long straight segments for cars. A pedestrian has
@@ -2781,6 +2781,29 @@ mod route51_tests {
         assert_eq!(w.people[i].path,path);
         assert_eq!(w.people[i].leg as usize,leg);
         assert_eq!(w.footstep(i,leg),anchor);
+    }
+
+    #[test]
+    fn unreachable_ordinary_route_releases_inbound_admission_immediately() {
+        let(mut w,i)=fixture();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let job=w.place(crate::catalog::kind::OFFICE,39,21,1,1.0).unwrap();
+        let from=w.map.idx(15,20).unwrap();let access=w.b(job).unwrap().access as usize;
+        let path=w.roads.route(&w.map,from,access).unwrap();
+        let (x,z)=w.map.center(from);
+        let c=&mut w.people[i];c.goal=job;c.act=Act::Work;c.ride=Ride::Foot;c.state=State::Moving;
+        c.path=path;c.leg=0;c.x=x;c.z=z+4.8;
+        w.prepare_crowd();
+        assert_eq!(w.admissions.incoming.get(&job),Some(&1));
+        // Ordinary terrain edit separates both banks, including the former street.
+        for zz in 0..128 {let j=w.map.idx(32,zz).unwrap();w.set_road(j,false);w.map.kind[j]=terrain::DEEP;}
+        w.roads.rebuild(&w.map);
+        let at=(w.people[i].x,w.people[i].z);
+        w.repath(i);
+        assert_eq!(w.people[i].goal,0);
+        assert!(w.people[i].path.is_empty());
+        assert_eq!((w.people[i].x,w.people[i].z),at,"cancellation does not teleport");
+        assert_eq!(w.admissions.incoming.get(&job).copied().unwrap_or(0),0,"unreachable walker must not reserve admission to the destination this tick");
     }
 
     #[test]

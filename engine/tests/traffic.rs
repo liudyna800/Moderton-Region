@@ -400,3 +400,85 @@ fn closing_driveway_after_boarding_stops_the_car_before_it_leaves_the_lot() {
     assert!((p.x-stopped.0).hypot(p.z-stopped.1)<6.0,"driver must leave from the actual stopped car, not the destination");
     let save=w.save();assert_eq!(World::load(&save).unwrap().save(),save);
 }
+
+#[test]
+fn ordinary_car_detours_around_a_closed_street_and_can_return_after_reopening() {
+    let mut w=test_city();
+    let home=w.place(kind::HOUSE,21,21,1,1.0).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    let start=w.place(PARKING,21,18,1,1.0).unwrap();
+    w.place(PARKING,39,18,1,1.0).unwrap();
+    w.draw_road(28,20,28,25);
+    w.draw_road(28,25,36,25);
+    w.draw_road(36,25,36,20);
+    w.roads.rebuild(&w.map);
+    let driver=resident(&mut w,home);let h=w.ph(driver);
+    let id=w.add_vehicle(Owner::Citizen(h),start).unwrap();
+    w.go(driver,work,Act::Work);
+    wait_until(&mut w,|w|w.is_road_trip(h));
+    let missing=w.map.idx(32,20).unwrap();
+    assert!(w.set_road(missing,false));w.roads.rebuild(&w.map);
+    let mut detour=false;
+    for _ in 0..4500 {
+        w.update_people();w.tick+=1;
+        let car=&w.traffic.vehicles[id];
+        assert_ne!(w.map.at(car.x,car.z),Some(missing),"car entered closed road");
+        detour|=w.map.at(car.x,car.z).is_some_and(|i|w.map.xz(i).1==25);
+        if w.people[driver].state==State::Inside&&w.people[driver].place==work {break;}
+    }
+    assert!(detour,"car should actually use the real alternate road");
+    assert_eq!(w.people[driver].place,work);
+    assert!(w.set_road(missing,true));w.roads.rebuild(&w.map);
+    w.go(driver,home,Act::Home);
+    wait_until(&mut w,|w|w.people[driver].state==State::Inside&&w.people[driver].place==home);
+    assert_eq!(w.traffic.vehicles.len(),1);
+    assert_eq!(w.traffic.vehicles[id].owner,Owner::Citizen(h));
+}
+
+#[test]
+fn deleting_reserved_destination_can_be_saved_before_the_next_tick() {
+    let mut w=test_city();
+    let home=w.place(kind::HOUSE,21,21,1,1.0).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    let start=w.place(PARKING,21,18,1,1.0).unwrap();
+    let dest=w.place(PARKING,39,18,1,1.0).unwrap();
+    let driver=resident(&mut w,home);let h=w.ph(driver);
+    let id=w.add_vehicle(Owner::Citizen(h),start).unwrap();
+    w.go(driver,work,Act::Work);
+    wait_until(&mut w,|w|w.is_road_trip(h));
+    w.remove_building(slot(dest),false);
+    let save=w.save();let mut w=World::load(&save).expect("ordinary pending cancellation can be saved");
+    assert_eq!(w.save(),save);
+    wait_until(&mut w,|w|w.traffic.vehicles[id].trip.is_none());
+    assert_eq!(w.active_car(h),None);
+    assert_eq!(w.traffic.vehicles.len(),1);
+}
+
+#[test]
+fn spouse_can_use_the_other_family_car_when_own_driveway_is_closed() {
+    let mut w=test_city();
+    let home=w.place(kind::HOUSE,21,21,1,1.0).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    let shared=w.place(PARKING,21,18,1,1.0).unwrap();
+    let own=w.place(PARKING,25,18,1,1.0).unwrap();
+    w.place(PARKING,39,18,1,1.0).unwrap();
+    w.draw_road(24,20,24,25);
+    w.draw_road(24,25,28,25);
+    w.draw_road(28,25,28,20);
+    w.roads.rebuild(&w.map);
+    let a=resident(&mut w,home);let b=resident(&mut w,home);
+    let (ah,bh)=(w.ph(a),w.ph(b));
+    w.people[a].spouse=bh;w.people[b].spouse=ah;
+    let own_id=w.add_vehicle(Owner::Citizen(ah),own).unwrap();
+    let shared_id=w.add_vehicle(Owner::Citizen(bh),shared).unwrap();
+    let before=(w.traffic.vehicles[own_id].x,w.traffic.vehicles[own_id].z);
+    let closed=w.b(own).unwrap().access as usize;
+    assert_ne!(closed,w.b(shared).unwrap().access as usize);
+    assert!(w.set_road(closed,false));w.roads.rebuild(&w.map);
+    w.go(a,work,Act::Work);
+    wait_until(&mut w,|w|w.active_car(ah)==Some(shared_id)||w.people[a].place==work);
+    assert_eq!(w.active_car(ah),Some(shared_id),"unused accessible family vehicle should be selected");
+    wait_until(&mut w,|w|w.people[a].place==work&&w.people[a].state==State::Inside);
+    assert_eq!((w.traffic.vehicles[own_id].x,w.traffic.vehicles[own_id].z),before);
+    assert_eq!(w.traffic.vehicles[shared_id].owner,Owner::Citizen(bh));
+}

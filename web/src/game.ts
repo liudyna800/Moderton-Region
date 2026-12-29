@@ -9,7 +9,7 @@ import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
 import { decorate } from './icons';
-import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, type Metric } from './city-hud';
+import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, readDistrictReport, districtOverviewRows, districtDetailsRows, districtPage, districtPlotCenter, DISTRICT_NAMES, DISTRICT_BANDS, type Metric } from './city-hud';
 /** Moderton Region: the god game on top of Moderton Engine. */
 import { EventKind, ModertonEngine, Shot, Subject, type CameraMode, type GameEvent, type Hit, type Quality } from './index';
 import { Terrain } from './engine';
@@ -317,9 +317,49 @@ async function town(id: number, market = false): Promise<void> {
   if (token !== cardEpoch) return;
   const rows: Row[] = market ? cityMarket(c) : [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Зданий', num(c.buildings)], ['Строится', num(c.sites)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Зданий без света', num(c.dark)], ['Бюджет', num(c.cash)]];
   card(market ? c.name+' · Рынок' : c.name, rows,
-    [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
+    [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Участки', run: () => townDistricts(id) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
     { key: (market ? 'market:' : 'city:')+id, metrics: market ? [] : cityMetrics(c), refresh: () => town(id, market) });
 }
+/** Districts are derived by the simulation, without changing old saved cities. */
+async function townDistricts(id: number, zone = 0, requestedPage = 0): Promise<void> {
+  const token = beginCard();
+  const [c, raw] = await Promise.all([
+    engine.describe(Subject.City, id),
+    engine.describe(Subject.Districts, id),
+  ]);
+  if (token !== cardEpoch) return;
+  if (!c) return say('Город больше не существует');
+  const report=readDistrictReport(raw,id);
+  if (!report) return say('Не удалось загрузить участки города');
+  // An old button can still be visible while the next card loads. It must
+  // not move the camera or open a new card over that more recent request.
+  const action=(label:string,run:()=>unknown):Action=>({label,run:()=>token===cardEpoch?run():undefined});
+  const overview=action('Все участки',()=>townDistricts(id));
+  const city=action('Обзор города',()=>town(id));
+  const market=action('Рынок и ресурсы',()=>town(id,true));
+  const active=[...new Set(report.plots.map(p=>p.zone))].sort((a,b)=>a-b);
+  if (!active.includes(zone)) {
+    card(c.name+' · Участки',districtOverviewRows(report),[
+      ...active.map(s=>action(DISTRICT_NAMES[s],()=>townDistricts(id,s))),
+      city,market,
+    ],false,{key:'districts:'+id,refresh:()=>townDistricts(id)});
+    return;
+  }
+  const {plots,visible,page,pages,representative}=districtPage(report,zone,requestedPage);
+  const actions:Action[]=[];
+  if (representative) actions.push(action('Показать участок',()=>look(...districtPlotCenter(representative,CELL))));
+  actions.push(overview,city);
+  if (page>0) actions.push(action('← Участки',()=>townDistricts(id,zone,page-1)));
+  if (page+1<pages) actions.push(action('Участки →',()=>townDistricts(id,zone,page+1)));
+  visible.forEach((p,i)=>actions.push(action(
+    'Участок '+(page*8+i+1)+' · '+(p.occupied?'занят':'свободен')+' · '+DISTRICT_BANDS[p.band],
+    ()=>look(...districtPlotCenter(p,CELL)))));
+  const rows=districtDetailsRows(plots);
+  if (pages>1) rows.push(['Список участков',String(page+1)+' / '+String(pages)]);
+  card(c.name+' · '+DISTRICT_NAMES[zone],rows,actions,false,
+    {key:'district:'+id+':'+zone+':'+page,refresh:()=>townDistricts(id,zone,page)});
+}
+
 async function state(id: number): Promise<void> {
   const token = beginCard();
   const c = await engine.describe(Subject.Country, id), w = await engine.describe(Subject.World);

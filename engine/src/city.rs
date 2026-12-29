@@ -10,6 +10,35 @@ use std::collections::{BTreeSet, BinaryHeap};
 const PX: i32 = 8;
 const PZ: i32 = 8;
 
+/// Smaller values are preferred. Planned land use is a soft restriction:
+/// tiny or geographically constrained cities may still fill usable lots.
+fn district_rank(kind: u8, zone: u8) -> u8 {
+    use crate::districts::{AGRICULTURAL as AGR, CENTER, COMMERCIAL, INDUSTRIAL, MIXED, RESIDENTIAL, SUBURBAN};
+    match crate::districts::civilian_zone(kind) {
+        Some(RESIDENTIAL) => match kind {
+            HOUSE | COTTAGE | DUPLEX | TOWNHOUSE => match zone {
+                RESIDENTIAL | SUBURBAN => 0, MIXED => 1, CENTER | COMMERCIAL => 2, _ => 4,
+            },
+            _ => match zone {
+                RESIDENTIAL => 0, CENTER | SUBURBAN => 1, COMMERCIAL | MIXED => 2, _ => 4,
+            },
+        },
+        Some(COMMERCIAL) => match kind {
+            OFFICE => match zone { CENTER | COMMERCIAL => 0, MIXED => 1, RESIDENTIAL | SUBURBAN => 2, _ => 4 },
+            _ => match zone { CENTER | COMMERCIAL => 0, RESIDENTIAL | SUBURBAN | MIXED => 1, _ => 3 },
+        },
+        Some(INDUSTRIAL) => match zone { INDUSTRIAL => 0, MIXED => 2, _ => 4 },
+        Some(AGR) => if zone == AGR {0} else {4},
+        Some(CENTER) => match zone { CENTER => 0, COMMERCIAL => 1, RESIDENTIAL | MIXED => 2, _ => 3 },
+        Some(MIXED) => match kind {
+            DUMP | CEMETERY => match zone { INDUSTRIAL | SUBURBAN => 0, AGR => 1, _ => 3 },
+            _ => match zone { CENTER | RESIDENTIAL | COMMERCIAL | MIXED => 0, SUBURBAN => 1, _ => 3 },
+        },
+        // The non-civilian branch never calls this function to choose a lot.
+        _ => 0,
+    }
+}
+
 impl World {
     pub fn add_country(&mut self) -> Option<u16> {
         if self.countries.len() >= 60 {
@@ -148,25 +177,122 @@ impl World {
         (x..x + w).all(|cx| clear(cx, z - 1) && clear(cx, z + d)) && (z..z + d).all(|cz| clear(x - 1, cz) && clear(x + w, cz))
     }
 
-    /// Finds a lot; heavy industry prefers the outskirts, everything else the centre.
-    fn find_lot(&self, k: usize, kind: u8) -> Option<(i32, i32)> {
+    fn civilian_lot_use(&self, kind:u8)->Option<u8> {
+        let def=self.defs.get(kind as usize)?;
+        crate::districts::known_use(kind,def.role,def.output)
+    }
+
+    /// A preferred civilian expansion may add at most two contiguous street
+    /// blocks. Usually the first step is the whole extension; the second is
+    /// only needed to reach the first outer industrial/agricultural block.
+    /// Compactness is measured against the cheapest ordinary frontier step.
+    fn extend_for_district(&mut self, k: usize, kind: u8) -> bool {
+        use crate::districts::planned_zone;
+        let c=&self.cities[k];
+        let mut frontier=BTreeSet::new();
+        for &(x,z) in &c.blocks {
+            for (dx,dz) in [(0,-1),(1,0),(0,1),(-1,0)] {
+                let b=(x+dx,z+dz);
+                if !c.blocks.contains(&b) {frontier.insert(b);}
+            }
+        }
+        let dist=|(x,z):(i16,i16)| (x as i32).pow(2)+(z as i32).pow(2);
+        let mut available=Vec::new();
+        // Test each candidate only once; on islands a cell outside the
+        // municipal grid or belonging to another city must never be added.
+        for b in frontier {
+            if self.block_ok(c.cx,c.cz,b,k as u16+1) {available.push(b);}
+        }
+        let Some(min)=available.iter().map(|&b|dist(b)).min() else {return false;};
+        let rank=|b| district_rank(kind,planned_zone(c.seed,b));
+        // A large city's compact frontier is wider. Permit one contiguous
+        // block beside an established sector even if a few nearer empty
+        // parcels belong to another land use; never extend a detached road.
+        let radius=c.blocks.iter().map(|&(x,z)|(x as i32).abs().max((z as i32).abs())).max().unwrap_or(0);
+        let direct_limit=min+(2*radius+3).max(4);
+        let direct=available.iter().copied().filter(|&b|dist(b)<=direct_limit&&rank(b)<=1)
+            .min_by_key(|&b|(rank(b),dist(b),b));
+        if let Some(b)=direct {self.add_block(k,b);return true;}
+        // Only the first two outskirts sectors need a two-step bootstrap.
+        // Once the town has enough surrounding blocks, grow compactly as
+        // usual instead of sending roads far out to force a zoning label.
+        if c.blocks.len()>5 || !matches!(self.civilian_lot_use(kind),Some(crate::districts::INDUSTRIAL|crate::districts::AGRICULTURAL)) {return false;}
+        let mut best=None;
+        for first in available.into_iter().filter(|&b|dist(b)<=min+2) {
+            for (dx,dz) in [(0,-1),(1,0),(0,1),(-1,0)] {
+                let second=(first.0+dx,first.1+dz);
+                if c.blocks.contains(&second)||dist(second)>min+4||rank(second)>1 {continue;}
+                let score=(dist(second),dist(first),first,second);
+                if best.is_none_or(|old|score<old)&&self.block_ok(c.cx,c.cz,second,k as u16+1) {best=Some(score);}
+            }
+        }
+        if let Some((_,_,first,second))=best {self.add_block(k,first);self.add_block(k,second);return true;}
+        false
+    }
+
+    /// Prefer the stable plan for empty parcels; an established old city
+    /// can already have a different actual use. Give its existing compatible
+    /// footprint credit and avoid inserting farms/factories among established
+    /// homes. Only ordinary civilian buildings participate in this score.
+    fn district_blocks(&self,k:usize,kind:u8)->Vec<(u8,i32,(i16,i16))> {
+        use crate::districts::{planned_zone,CENTER,MIXED,RESIDENTIAL,INDUSTRIAL,AGRICULTURAL};
+        use std::collections::BTreeMap;
+        let c=&self.cities[k];
+        let mut use_by_block=BTreeMap::<(i16,i16),[u32;8]>::new();
+        for &i in &c.buildings {
+            let b=&self.buildings[i as usize];
+            if !b.alive||b.city!=k as u16+1 {continue;}
+            let Some(use_kind)=self.civilian_lot_use(b.kind) else {continue;};
+            if matches!(use_kind,CENTER|MIXED) {continue;}
+            let block=(((b.x as i32+b.w as i32/2-c.cx).div_euclid(PX)) as i16,((b.z as i32+b.d as i32/2-c.cz).div_euclid(PZ)) as i16);
+            use_by_block.entry(block).or_default()[use_kind as usize]+=b.w as u32*b.d as u32;
+        }
+        let desired=self.civilian_lot_use(kind);
+        let mut ranked:Vec<_>=c.blocks.iter().map(|&b|{
+            let plan=planned_zone(c.seed,b);
+            let mut rank=district_rank(kind,plan);
+            if let Some(land)=use_by_block.get(&b) {
+                let total:u32=land.iter().sum();
+                let (dominant,&weight)=land.iter().enumerate().max_by_key(|&(i,v)|(*v,std::cmp::Reverse(i))).unwrap();
+                if weight>0&&weight*2>=total {
+                    let actual=dominant as u8;
+                    let conflict=matches!((desired,actual),(Some(RESIDENTIAL),INDUSTRIAL|AGRICULTURAL)|(Some(INDUSTRIAL|AGRICULTURAL),RESIDENTIAL));
+                    if conflict {rank=rank.max(3);}
+                    // Keep the original centre free for civic/commercial use,
+                    // even if a legacy town has some houses there already.
+                    else if plan!=CENTER {rank=rank.min(district_rank(kind,actual).saturating_add(2));}
+                }
+            }
+            let distance=(b.0 as i32*PX).pow(2)+(b.1 as i32*PZ).pow(2);
+            (rank,distance,b)
+        }).collect();
+        ranked.sort_unstable();ranked
+    }
+
+    /// Finds a lot, including its civilian district preference.
+    fn find_lot(&self, k: usize, kind: u8) -> Option<(i32, i32, u8)> {
         let c = &self.cities[k];
         let def = &self.defs[kind as usize];
         let (w, d) = (def.w as i32, def.d as i32);
         let far = matches!(kind, DUMP | CEMETERY | WAREHOUSE) || matches!(def.role, Role::ThermalPower | Role::NuclearPower | Role::AirDefense | Role::DroneBase | Role::Barracks)
             || def.role == Role::Producer && def.output as usize != SERVICE;
-        let mut blocks: Vec<(i32, (i16, i16))> =
-            c.blocks.iter().map(|&b| ((b.0 as i32 * PX).pow(2) + (b.1 as i32 * PZ).pow(2), b)).collect();
-        blocks.sort_unstable();
-        if far {
-            blocks.reverse();
-        }
-        for (_, b) in blocks {
+        let civil=self.civilian_lot_use(kind).is_some();
+        let blocks=if civil {
+            self.district_blocks(k,kind)
+        } else {
+            // Preserve the exact pre-existing ordering outside the civilian allowlist.
+            let mut blocks: Vec<(i32, (i16, i16))> =
+                c.blocks.iter().map(|&b| ((b.0 as i32 * PX).pow(2) + (b.1 as i32 * PZ).pow(2), b)).collect();
+            blocks.sort_unstable();
+            if far {blocks.reverse();}
+            blocks.into_iter().map(|(d,b)|(0,d,b)).collect()
+        };
+        for (rank, _, b) in blocks {
             let (x0, z0) = (c.cx + b.0 as i32 * PX + 1, c.cz + b.1 as i32 * PZ + 1);
             for z in [z0, z0 + PZ - 1 - d] {
                 for x in x0..=x0 + PX - 1 - w {
                     if self.fits(x, z, w, d).is_some() && self.airy(x, z, w, d) {
-                        return Some((x, z));
+                        return Some((x, z, rank));
                     }
                 }
             }
@@ -174,7 +300,7 @@ impl World {
                 for z in z0 + 1..z0 + PZ - 2 {
                     for x in [x0, x0 + PX - 2] {
                         if self.fits(x, z, w, d).is_some() && self.airy(x, z, w, d) {
-                            return Some((x, z));
+                            return Some((x, z, rank));
                         }
                     }
                 }
@@ -281,9 +407,20 @@ impl World {
     }
 
     fn build(&mut self, k: usize, kind: u8, progress: f32) -> Option<Handle> {
+        let civil=self.civilian_lot_use(kind).is_some();
+        // The first few parcels of a tiny settlement remain compact and
+        // mixed; only separate uses once residents have a local centre.
+        let initial_limit=if self.frontier {2}else{4};
+        let bootstrap=self.cities[k].blocks.len()==1&&self.cities[k].buildings.len()<initial_limit;
+        let mut tried_preferred=!civil||bootstrap;
         for _ in 0..12 {
-            if let Some((x, z)) = self.find_lot(k, kind) {
-                return self.place(kind, x, z, k as u16 + 1, progress);
+            let lot=self.find_lot(k,kind);
+            if lot.is_none_or(|(_,_,rank)|rank>1)&&!tried_preferred {
+                tried_preferred=true;
+                if self.extend_for_district(k,kind) {continue;}
+            }
+            if let Some((x,z,_))=lot {
+                return self.place(kind,x,z,k as u16+1,progress);
             }
             if !self.extend(k) {
                 return None;
@@ -1000,5 +1137,78 @@ mod frontier_capacity94_tests {
         assert!(people>=20.0);w.cities[0].stats.people=people as u32;
         let next=w.wanted(0,people,people*0.6).unwrap();
         assert_eq!(w.defs[next as usize].role,Role::Home,"build homes in advance of admitted settlers");
+    }
+}
+
+#[cfg(test)]
+mod civilian_district98_plan_tests {
+    use super::*;
+    use crate::districts::planned_zone;
+
+    fn fixture(seed: u32) -> World {
+        let mut w=World::new(128,97);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.frontier=true;
+        assert_eq!(w.found_city(country,64,64,0),Some(1));
+        w.cities[0].seed=seed;
+        w
+    }
+    fn block_of(w:&World,h:Handle)->(i16,i16) {
+        let c=&w.cities[0];let b=w.b(h).unwrap();
+        (((b.x as i32+b.w as i32/2-c.cx).div_euclid(PX)) as i16,((b.z as i32+b.d as i32/2-c.cz).div_euclid(PZ)) as i16)
+    }
+
+    #[test]
+    fn established_grid_clusters_ordinary_buildings_by_land_use() {
+        for seed in 0..4 {
+            let mut w=fixture(seed);
+            let old:Vec<_>=w.cities[0].buildings.iter().map(|&i|{
+                let b=&w.buildings[i as usize];(i,b.x,b.z,b.kind,b.access)
+            }).collect();
+            for x in -2..=2 {for z in -2..=2 {if (x,z)!=(0,0){w.add_block(0,(x,z));}}}
+            let mut uses=Vec::new();
+            for kind in [COTTAGE,APARTMENT,OFFICE,SHOP,FACTORY,FARM,WAREHOUSE] {
+                let h=w.build(0,kind,1.0).expect("civilian lot available");
+                let block=block_of(&w,h);let zone=planned_zone(seed,block);
+                uses.push((kind,block,zone));
+            }
+            assert!(uses.iter().all(|&(kind,_,zone)|match kind {
+                COTTAGE=>matches!(zone,2|6), APARTMENT=>zone==2,
+                OFFICE|SHOP=>matches!(zone,1|3), FACTORY|WAREHOUSE=>zone==4, FARM=>zone==5,
+                _=>false
+            }),"ordinary land uses should cluster in their own districts, seed={seed}: {uses:?}");
+            assert_eq!(w.cities[0].blocks.len(),25,"already available lots must not force growth");
+            for (i,x,z,kind,access) in old {let b=&w.buildings[i as usize];assert_eq!((b.x,b.z,b.kind,b.access),(x,z,kind,access));}
+            let restored=World::load(&w.save()).unwrap();
+            assert_eq!(restored.cities[0].blocks,w.cities[0].blocks);
+        }
+    }
+
+    #[test]
+    fn farming_prefers_a_compact_connected_outskirts_extension() {
+        for seed in 0..4 {
+            let mut w=fixture(seed);
+            // Fill out a tiny settlement, then establish its first farm.
+            assert!(w.build(0,HOUSE,1.0).is_some());
+            assert!(w.build(0,SHOP,1.0).is_some());
+            let before=w.cities[0].blocks.len();
+            let h=w.build(0,FARM,1.0).expect("farm must build");
+            assert_eq!(planned_zone(seed,block_of(&w,h)),5,"farm should establish a rural district if close suitable land exists");
+            assert!(w.cities[0].blocks.len()<=before+2,"no chain of empty blocks for one farm");
+        }
+    }
+
+    #[test]
+    fn small_isolated_settlement_may_use_mixed_center_lots() {
+        let mut w=fixture(3);
+        for z in 0..128 {for x in 0..128 {
+            if !(63..=73).contains(&x)||!(63..=73).contains(&z) {
+                let i=w.map.idx(x,z).unwrap();w.map.kind[i]=terrain::DEEP;
+            }
+        }}
+        let h=w.build(0,SHOP,1.0).expect("a compact island still needs a shop");
+        assert_eq!(block_of(&w,h),(0,0));
+        assert_eq!(w.cities[0].blocks.len(),1);
+        assert!(w.map.road[w.b(h).unwrap().access as usize]);
     }
 }

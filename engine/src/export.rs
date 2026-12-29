@@ -540,6 +540,14 @@ impl World {
                 }
                 None => write!(s, "null"),
             },
+            // District reports are computed from the current civilian city
+            // layout on request, without storing additional save fields.
+            11 => {
+                if self.cities.get(k).is_some_and(|c| c.alive) {
+                    return self.district_report(k);
+                }
+                write!(s, "null")
+            }
             3 => match self.cities.get(k) {
                 Some(c) => {
                     let t = &c.stats;

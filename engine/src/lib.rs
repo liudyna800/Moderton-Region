@@ -2,6 +2,7 @@
 pub mod api;
 pub mod catalog;
 pub mod city;
+pub mod districts;
 pub mod combat;
 pub mod destruction;
 pub mod economy;

@@ -13,7 +13,7 @@ function fixture(){
   getBoundingClientRect(){return {left:10,top:20,width:100,height:100}},getContext(){return new Proxy({measureText:()=>({width:1})},{get:(t,k)=>t[k]??(()=>{})})}});
  const document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)},createElement:tag=>({...make(),tag}),hidden:false,pointerLockElement:null};
  const window={setInterval(){},addEventListener(){}};
- const Subject={Territories:1,World:2,City:3,Country:4};
+ const Subject={Territories:1,World:2,City:3,Country:4,Districts:11};
  const engine={active:true,speed:1,renderer:{size:2,politics:1,cells:new Uint32Array(4),setTerritories:grid=>updates.push([...grid])},controls:{enabled:true,reset(){}},describe:(what,id)=>{
   calls.push([what,id]);return new Promise((resolve,reject)=>pending.push({what,id,resolve,reject}));
  }};

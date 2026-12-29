@@ -154,3 +154,21 @@ aside h2{margin:0;font-size:16px}
 @media(max-height:500px){
  #card .cardHead{top:-16px}
 }
+
+/* Atlas-only district layer, with compact touch-friendly controls. */
+#atlasModes{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+#atlasModes button{min-height:36px;border-radius:9px;padding:5px 4px;font-size:12px}
+#atlasModes button[aria-pressed=false]{background:#223d54;color:#e0edf7;border:1px solid #63829c;box-shadow:none}
+#atlasModes button[aria-pressed=true]{background:#ffcf69;color:#102236;border:1px solid #ffdc8d;box-shadow:inset 0 -3px #ab672550}
+#districtLegend{font-size:11px;color:#d8e6ee}
+#districtLegend small{display:block;color:#abc6db;font-size:10px;margin-top:3px}
+.districtSwatches{display:grid;grid-template-columns:1fr 1fr;gap:3px 6px}
+.districtSwatches span{display:flex;align-items:center;gap:4px;white-space:nowrap}
+.districtSwatches i{width:9px;height:9px;flex:none;border-radius:2px;background:var(--zone)}
+#places button.districtPlace{font-size:11px;padding:5px 4px 5px 14px;line-height:1.4;min-height:32px}
+#sheet[data-map-mode=districts] aside{min-height:390px}
+@media(max-width:610px){
+ #sheet[data-map-mode=districts] aside{height:46dvh;min-height:325px;padding:8px 10px}
+ #sheet[data-map-mode=districts]{width:min(94vw,56dvh)}
+ #places button.districtPlace{min-height:38px}
+}

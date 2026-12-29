@@ -385,7 +385,10 @@ export class Occupants {
     let route:IndoorPoint[]=[];
     if(j.phase>1){
       if(p.unplaced)return;
-      const way=outside?[point]:i.routeAt(point,entry);
+      // A delayed visitor may still be outside when its reserved departure
+      // starts. Its route ends at the same exterior handoff as a normal
+      // departure, rather than freezing at the old queue point.
+      const way=outside?[this.entrance()[0],point]:i.routeAt(point,entry);
       if(way.length)route=this.throughDoor(outside?way:[...way,...this.entrance().reverse()].reverse());
     }else{
       const old=p.spot,fit=old.floor<i.b.floors&&i.present(old.cell,old.floor)&&(!i.requiresFit(act)||i.fit(old.cell,old.floor))&&i.support(old.x,old.z,old.y)!==null;

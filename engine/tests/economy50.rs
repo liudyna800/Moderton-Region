@@ -248,3 +248,38 @@ fn bankrupt_civilian_shop_releases_jobs_without_touching_other_employers() {
     assert_eq!(w.b(cafe).unwrap().workers,2);
     assert_eq!(w.people[p].money,money);
 }
+
+#[test]
+fn bankrupt_civilian_producers_release_workers_and_old_shifts() {
+    let (mut w,shop,_,farm,p)=city();
+    let factory=w.place(kind::FACTORY,40,21,1,1.).unwrap();
+    let office=w.place(kind::OFFICE,48,21,1,1.).unwrap();
+    w.found_company(moderton_engine::types::slot(shop),w.ph(p));
+    for place in [farm,factory,office] {
+        w.found_company(moderton_engine::types::slot(place),w.ph(p));
+        let firm=w.b(place).unwrap().company as usize-1;
+        w.people[p].job=place;
+        w.b_mut(place).unwrap().workers=1;
+        w.companies[firm].cash=100.;
+        w.companies[firm].losses=7;
+        w.companies[firm].spent=1.;
+        w.company_day(firm);
+        assert!(!w.companies[firm].alive);
+        assert_eq!(w.b(place).unwrap().company,0);
+        assert_eq!(w.people[p].job,0,"bankrupt civilian producer must release its employee");
+        assert_eq!(w.b(place).unwrap().workers,0);
+        let mut restored=World::load(&w.save()).unwrap();
+        assert_eq!(restored.people[p].job,0);
+        // Former employee has already found a replacement job when an
+        // obsolete work activity completes. It cannot change the new job.
+        restored.people[p].job=shop;
+        restored.b_mut(shop).unwrap().workers=1;
+        let money=restored.people[p].money;
+        let stock=restored.cities[0].stock;
+        restored.pay_shift(p,place);
+        assert_eq!(restored.people[p].job,shop);
+        assert_eq!(restored.b(shop).unwrap().workers,1);
+        assert_eq!(restored.people[p].money,money);
+        assert_eq!(restored.cities[0].stock,stock);
+    }
+}

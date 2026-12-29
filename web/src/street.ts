@@ -4,6 +4,16 @@ import { CELL } from './protocol';
 export const ROAD = 3.6, KERB = 0.15, ROUND = 1.6;
 const HALF = CELL / 2;
 const N = 1, E = 2, S = 4, W = 8;
+// Each rounded corner has the same six subdivisions. Reuse the exact
+// trigonometric coefficients for every ordinary street cell.
+const cornerArc = Array.from({length: 6}, (_,i) => {
+  const a = ((i+1)/6)*Math.PI/2;
+  return [Math.sin(a),Math.cos(a)] as const;
+});
+const cornerNormal = Array.from({length: 6}, (_,i) => {
+  const a = ((i+.5)/6)*Math.PI/2;
+  return [Math.sin(a),Math.cos(a)] as const;
+});
 type Cell = (x: number, z: number) => number;
 
 /** Whether a point of a street cell, relative to its middle, belongs to the carriageway. */
@@ -35,7 +45,16 @@ export function writeStreets(cell: Cell, ground: (x: number, z: number) => numbe
     // Just inside the cell, so that heights come from its own two triangles.
     const y = (px: number, pz: number): number => ground(cx + px * 0.9999, cz + pz * 0.9999);
     const top = (...p: [number, number][]): void => {
-      for (let k = 1; k + 1 < p.length; k++) for (const [px, pz] of [p[0], p[k], p[k + 1]]) out.push(cx + px, y(px, pz) + KERB, cz + pz, 0, 1, 0);
+      if (p.length < 3) return;
+      // A fan repeats its first vertex in every triangle and each edge
+      // vertex twice. Sample the same terrain location only once per fan.
+      const [ax,az]=p[0], ay=y(ax,az)+KERB;
+      let [bx,bz]=p[1], by=y(bx,bz)+KERB;
+      for (let k=2;k<p.length;k++) {
+        const [dx,dz]=p[k], dy=y(dx,dz)+KERB;
+        out.push(cx+ax,ay,cz+az,0,1,0,cx+bx,by,cz+bz,0,1,0,cx+dx,dy,cz+dz,0,1,0);
+        bx=dx;bz=dz;by=dy;
+      }
     };
     const side = (ax: number, az: number, bx: number, bz: number, nx: number, nz: number): void => {
       const a = y(ax, az), b = y(bx, bz);
@@ -54,8 +73,8 @@ export function writeStreets(cell: Cell, ground: (x: number, z: number) => numbe
       const inner = h && v ? ROAD + ROUND : ROAD;
       const arc: [number, number][] = [[sx * inner, sz * ROAD]];
       if (h && v) {
-        for (let k = 1; k <= 6; k++) { const a = (k / 6) * Math.PI / 2; arc.push([sx * (inner - ROUND * Math.sin(a)), sz * (inner - ROUND * Math.cos(a))]); }
-        for (let k = 0; k < 6; k++) { const a = ((k + 0.5) / 6) * Math.PI / 2; side(...arc[k], ...arc[k + 1], -sx * Math.sin(a), -sz * Math.cos(a)); }
+        for (const [sin,cos] of cornerArc) arc.push([sx * (inner - ROUND * sin), sz * (inner - ROUND * cos)]);
+        for (let k = 0; k < 6; k++) { const [sin,cos]=cornerNormal[k]; side(...arc[k], ...arc[k + 1], -sx * sin, -sz * cos); }
       }
       // The fan starts in the outer corner: its middle edge lies on the diagonal of the terrain cell.
       top([sx * HALF, sz * HALF], [sx * HALF, sz * ROAD], ...arc, [sx * ROAD, sz * HALF]);

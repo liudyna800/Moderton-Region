@@ -161,8 +161,10 @@ export class Controls {
       const d = Math.hypot(a.x - b.x, a.y - b.y);
       if (this.pinch > 1 && d > 1) this.zoom(this.pinch / d, ((a.x + b.x) / 2 - r.left) / r.width, ((a.y + b.y) / 2 - r.top) / r.height);
       // Turning two fingers turns the city.
-      const angle = Math.atan2(b.y - a.y, b.x - a.x);
-      if (c.mode === 'iso' && this.twist !== null) { this.yawTarget = null; c.yaw += Math.atan2(Math.sin(angle - this.twist), Math.cos(angle - this.twist)); }
+      // A coincident pair has no direction. Rebase when it separates,
+      // rather than turning the city towards an arbitrary atan2(0, 0).
+      const angle = d > 1 ? Math.atan2(b.y - a.y, b.x - a.x) : null;
+      if (c.mode === 'iso' && this.twist !== null && angle !== null) { this.yawTarget = null; c.yaw += Math.atan2(Math.sin(angle - this.twist), Math.cos(angle - this.twist)); }
       this.twist = angle;
       this.pinch = d;
       this.pan(dx / 2, dy / 2);

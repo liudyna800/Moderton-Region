@@ -203,3 +203,23 @@ test('captured terrain stroke does not paint outside canvas but resumes inside',
  assert.deepEqual(brush,[[380/400,200/400]]);
  assert.deepEqual(taps,[]);
 });
+
+test('coincident pinch contacts do not snap the isometric camera around',()=>{
+ const {controls,fire}=fixture(),camera=new Camera();
+ camera.mode='iso';camera.x=500;camera.z=500;camera.zoom=200;camera.width=400;camera.height=400;
+ const ground=()=>0;camera.update(ground);
+ controls.engine.camera=camera;
+ const yaw=camera.yaw;
+ fire('pointerdown',1,100,100);
+ fire('pointerdown',2,100,200);
+ fire('pointermove',2,100,100);
+ assert.equal(camera.yaw,yaw,'angle at zero separation is undefined');
+ // Resume using the new angle as a baseline; crossing the coincident point
+ // cannot turn the city by half a revolution.
+ fire('pointermove',2,100,90);
+ assert.equal(camera.yaw,yaw);
+ fire('pointermove',2,110,90);
+ assert.ok(Math.abs(camera.yaw-yaw-Math.PI/4)<1e-8,'ordinary twist resumes');
+ fire('pointerup',2,110,90);
+ fire('pointerup',1,100,100);
+});

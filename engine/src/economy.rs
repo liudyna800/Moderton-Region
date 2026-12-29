@@ -15,6 +15,14 @@ fn civilian_quote(old: f32, base: f32, gap: f32) -> f32 {
     (old + (target - old) * 0.16).clamp(base * 0.5, base * 2.5)
 }
 
+/// Ordinary private employers whose closed premises release their workers.
+fn civilian_employer(def: &Def) -> bool {
+    !def.public && (matches!(def.role, Role::Shop | Role::Meal)
+        || (def.role == Role::Producer
+            && matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
+            && matches!(def.output as usize, FOOD | GOODS | SERVICE)))
+}
+
 impl World {
     /// The state pays; when the treasury is empty it issues money, and `minted` records it.
     pub fn state_pays(&mut self, country: u16, amount: f64) -> f64 {
@@ -50,9 +58,9 @@ impl World {
     pub fn pay_shift(&mut self, i: usize, place: Handle) {
         let Some(b) = self.b(place) else { return };
         let (def, company, city, powered) = (self.def(b).clone(), b.company, b.city, b.powered);
-        // An old retail shift can finish after its business went bankrupt.
+        // An old civilian shift can finish after its business went bankrupt.
         // It must not pay a former employee or revoke their new job.
-        if matches!(def.role, Role::Shop | Role::Meal) && self.people[i].job != place { return; }
+        if civilian_employer(&def) && self.people[i].job != place { return; }
         let health = b.integrity();
         let skill = self.people[i].skill;
         let gross = WAGE * (0.6 + 0.4 * skill as f64);
@@ -265,14 +273,14 @@ impl World {
         let (cash, city) = (std::mem::take(&mut c.cash), c.city);
         let mut released = std::collections::BTreeSet::new();
         for h in std::mem::take(&mut c.buildings) {
-            // A bankrupt shop or cafe is no longer an employer, unlike
-            // a temporarily closed venue that retains its workforce.
-            let retail = self.b(h).is_some_and(|b| b.company as usize == id + 1
-                && matches!(self.def(b).role, Role::Shop | Role::Meal));
+            // Bankrupt civilian producers and venues are no longer
+            // employers, unlike temporarily closed workplaces.
+            let civilian = self.b(h).is_some_and(|b| b.company as usize == id + 1
+                && civilian_employer(self.def(b)));
             if let Some(b) = self.b_mut(h) {
                 b.company = 0;
             }
-            if retail { released.insert(h); }
+            if civilian { released.insert(h); }
         }
         if !released.is_empty() {
             for i in 0..self.people.len() {

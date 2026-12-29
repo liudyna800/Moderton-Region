@@ -300,7 +300,13 @@ export class Occupants {
   }
   private doorRouteAt(p:Person):IndoorPoint[] {
     const i=this.inside!,cell=i.cellAt(p.x,p.z),floor=Math.max(0,Math.min(i.top,Math.round((p.y-i.b.y)/FLOOR)));
-    if(cell<0)return this.doorRoute(p.spot);
+    if(cell<0){
+      // A short visit can finish while its visual arrival still waits
+      // outside. Walk only to the exterior handoff position, never back
+      // into the reserved upstairs room of the now-ended visit.
+      if(Math.abs(p.y-i.b.y)<.15)return [this.entrance()[0],this.point(p)];
+      return this.doorRoute(p.spot);
+    }
     // The exit route is stored door-to-body and walked backwards. A
     // staircase is not a BFS cell; start from the actual supported point
     // on its flight, not the obsolete reserved room above or below it.

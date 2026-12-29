@@ -267,3 +267,40 @@ fn dealerships_defer_night_orders_and_preserve_stock_until_open() {
     assert_eq!(w.people[customer].money, before - 360.0);
     assert!((w.total_money() - total).abs() < 1e-5);
 }
+
+#[test]
+fn dealership_slot_is_released_when_customer_buys_used_car_while_waiting() {
+    let mut w = test_city();
+    w.tick = 9 * w.hour_ticks();
+    let dealer = w.place(DEALER, 34, 21, 1, 1.0).unwrap();
+    let home = w.place(kind::HOUSE, 45, 21, 1, 1.0).unwrap();
+    w.place(PARKING, 34, 18, 1, 1.0).unwrap();
+    w.place(PARKING, 45, 18, 1, 1.0).unwrap();
+    let first = resident(&mut w, home);
+    let second = resident(&mut w, home);
+    let first_id = w.ph(first);
+    w.found_company(slot(dealer), first_id);
+    w.buildings[slot(dealer)].workers = 1;
+    w.buildings[slot(dealer)].powered = true;
+    w.people[first].money = 800.0;
+    w.people[second].money = 400.0; // not eligible for the first appointment
+    let vehicle = w.add_vehicle(Owner::Business(dealer), dealer).unwrap();
+    w.vehicle_market(false);
+    // Overnight, before accepting the new-car order, the first resident
+    // purchases a used car through ordinary household bills.
+    w.tick = 23 * w.hour_ticks();
+    let total = w.total_money();
+    w.pay_bills(first, 1);
+    assert!(w.people[first].has_car);
+    let used = w.traffic.owned[&first_id];
+    assert_ne!(used, vehicle);
+    assert!((w.total_money() - total).abs() < 1e-5);
+    w.people[second].money = 800.0;
+    w = World::load(&w.save()).unwrap();
+    w.tick = w.cfg.day_ticks + 9 * w.hour_ticks();
+    w.vehicle_market(false);
+    assert!(w.visit_dealer(second), "the used-car buyer's obsolete reservation must not block a new buyer");
+    assert_eq!(w.people[second].goal, dealer);
+    assert_eq!(w.traffic.vehicles[vehicle].owner, Owner::Business(dealer));
+    assert_eq!(w.traffic.vehicles[used].owner, Owner::Citizen(first_id));
+}

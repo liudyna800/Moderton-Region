@@ -105,7 +105,11 @@ export class Controls {
   private zoom(f: number, u: number, v: number): void {
     const { camera: c } = this.engine;
     if (c.mode === 'person') return;
-    if (c.mode === 'free') { const s = (1 - f) * 260; c.eye = [c.eye[0] + c.dir[0] * s, c.eye[1] + c.dir[1] * s, c.eye[2] + c.dir[2] * s]; return; }
+    if (c.mode === 'free') {
+      const s = (1 - f) * 260, d = c.lookDirection();
+      c.eye = [c.eye[0] + d[0] * s, c.eye[1] + d[1] * s, c.eye[2] + d[2] * s];
+      return;
+    }
     // Other pointer events may have moved the camera since the last frame.
     c.update(this.engine.renderer.ground);
     const before = this.engine.pick(u, v);
@@ -181,7 +185,9 @@ export class Controls {
       if (this.yawTarget !== null) { c.yaw += (this.yawTarget - c.yaw) * (1 - Math.exp(-dt * 9)); if (Math.abs(this.yawTarget - c.yaw) < 0.002) this.yawTarget = null; }
     } else if (c.mode === 'free') {
       const s = (this.held('ShiftLeft') ? 160 : 45) * dt, up = +this.held('KeyE') - +this.held('KeyQ') + this.lift;
-      c.eye = [c.eye[0] + (c.dir[0] * mz + c.right[0] * mx) * s, c.eye[1] + (c.dir[1] * mz + up) * s, c.eye[2] + (c.dir[2] * mz + c.right[2] * mx) * s];
+      // Pointer input may have changed the look angle before this frame's camera update.
+      const d = c.lookDirection(), rx = -Math.cos(c.lookYaw), rz = Math.sin(c.lookYaw);
+      c.eye = [c.eye[0] + (d[0] * mz + rx * mx) * s, c.eye[1] + (d[1] * mz + up) * s, c.eye[2] + (d[2] * mz + rz * mx) * s];
       c.eye[1] = Math.max(c.eye[1], Math.max(0, renderer.ground(c.eye[0], c.eye[2])) + 1.2);
     }
     const limit = renderer.size * CELL;

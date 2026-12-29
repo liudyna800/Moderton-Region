@@ -323,3 +323,33 @@ test('an ordinary departure begins at the occupied staircase point, not the rese
   assert.ok(Math.hypot(p.x-entrance[0],p.y-entrance[1],p.z-entrance[2])<.05,'finish at actual exterior doorway');
  }
 });
+
+test('a queued arrival whose ordinary visit ends outside never walks back to the upstairs reservation',()=>{
+ for(let side=0;side<4;side++){
+  const b={...building(1,2,2,3),side},i=Interior.of(b),g=new Occupants();
+  g.sync(b,Uint32Array.of(100,11,0,b.slot+1,1,0,150,0,2),0);
+  const p=g.people.get(100),spot=p.spot;
+  assert.equal(spot.floor,2);
+  const [dx,dz]=[[0,-1],[1,0],[0,1],[-1,0]][side],entrance=g.entrance()[0];
+  const queued=[entrance[0]+dx*1.14,entrance[1],entrance[2]+dz*1.14];
+  // The local visual approach may still be queued at the entrance when
+  // the core marks the visit complete. Reconstruct that already-visible
+  // state explicitly, keeping the old upstairs reservation.
+  Object.assign(p,{x:queued[0],y:queued[1],z:queued[2],journey:{phase:0,start:0,end:0,from:0,floor:2},local:{route:[queued,...p.route],start:0,end:300},path:[[spot.x,spot.y,spot.z]]});
+  assert.equal(i.cellAt(p.x,p.z),-1);
+  const tick=10;
+  g.sync(b,Uint32Array.of(100,11,0,b.slot+1,2,tick,tick+30,0x3f800000,0),tick);
+  assert.deepEqual(p.route.at(-1),queued,'start from the actual outside position');
+  assert.deepEqual(p.route[0],entrance,'end at the exterior handoff point');
+  assert.deepEqual([p.x,p.y,p.z],queued);
+  let maxStep=0;
+  for(let t=tick+1;t<=tick+30;t++){
+   const before=[p.x,p.y,p.z];g.update(.1,t);
+   maxStep=Math.max(maxStep,Math.hypot(p.x-before[0],p.y-before[1],p.z-before[2]));
+   assert.equal(p.y,b.y);
+   assert.equal(i.cellAt(p.x,p.z),-1,'never enter a building while finishing an outside visit');
+  }
+  assert.ok(maxStep<.4);
+  assert.ok(Math.hypot(p.x-entrance[0],p.z-entrance[2])<.05);
+ }
+});

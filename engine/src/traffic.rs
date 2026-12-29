@@ -1,7 +1,7 @@
 //! Persistent civilian vehicles and the parking spaces reserved for their trips.
 use crate::catalog::MATERIALS;
 use crate::map::{CELL, DIRS};
-use crate::types::{slot, Act, Handle, Ride, State};
+use crate::types::{handle, slot, Act, Handle, Ride, State};
 use crate::world::World;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -441,6 +441,7 @@ impl World {
         if let Owner::Citizen(h) = owner {
             self.traffic.owned.insert(h, id);
             self.people[slot(h)].has_car = true;
+            self.traffic.orders.remove(&h);
         }
         Some(id)
     }
@@ -526,6 +527,7 @@ impl World {
             {
                 self.traffic.owned.insert(spouse, id);
                 self.people[slot(spouse)].has_car = true;
+                self.traffic.orders.remove(&spouse);
                 Owner::Citizen(spouse)
             } else {
                 Owner::City(city)
@@ -1905,6 +1907,13 @@ impl World {
             return;
         }
 
+        // Old saves may still hold reservations belonging to residents who
+        // acquired cars elsewhere. They no longer count against shop stock.
+        let people = &self.people;
+        self.traffic.orders.retain(|&h, _| h != 0 &&
+            people.get(slot(h)).is_some_and(|p| p.alive && p.state != State::Corpse &&
+                handle(slot(h), p.gen) == h && !p.has_car));
+
         let mut stock = BTreeMap::<Handle, Vec<usize>>::new();
         let mut inbound = BTreeMap::<Handle, usize>::new();
         for (id, car) in self.traffic.vehicles.iter().enumerate() {
@@ -2087,6 +2096,7 @@ impl World {
         self.companies[seller].income += PRICE;
         self.people[i].has_car = true;
         self.traffic.owned.insert(who, id);
+        self.traffic.orders.remove(&who);
         self.traffic.vehicles[id].owner = Owner::Citizen(who);
     }
 
@@ -2807,5 +2817,83 @@ mod walk51_tests {
         assert!(progress>6.5,"following cannot stop the pedestrian");
         assert!(min_gap>=0.499,"body overlap {min_gap}");
         assert!(max_side<0.20&&turns<=2,"unnecessary dance behind another walker");
+    }
+}
+
+#[cfg(test)]
+mod civilian_market77_tests {
+    use super::*;
+    use crate::{catalog::kind, map::terrain};
+
+    fn ordinary_market() -> (World, Handle, Handle, usize, usize) {
+        let mut w = World::new(128, 42);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country = w.add_country().unwrap();
+        w.found_city(country, 84, 84, 0).unwrap();
+        w.cfg.auto_growth = false;
+        w.cfg.auto_war = false;
+        w.draw_road(10, 20, 60, 20);
+        w.roads.rebuild(&w.map);
+        w.tick = 9 * w.hour_ticks();
+        let dealer = w.place(DEALER, 34, 21, 1, 1.0).unwrap();
+        let home = w.place(kind::HOUSE, 45, 21, 1, 1.0).unwrap();
+        for x in [34, 45] { w.place(PARKING, x, 18, 1, 1.0).unwrap(); }
+        let first = w.spawn(1, 30.0, true, 1).unwrap();
+        let second = w.spawn(1, 30.0, false, 2).unwrap();
+        for i in [first, second] {
+            w.people[i].has_car = false;
+            w.people[i].home = home;
+            w.people[i].money = 800.0;
+            w.put_inside(i, home, Act::Home, 5000);
+        }
+        w.found_company(slot(dealer), w.ph(first));
+        w.buildings[slot(dealer)].workers = 1;
+        w.buildings[slot(dealer)].powered = true;
+        (w, dealer, home, first, second)
+    }
+
+    #[test]
+    fn old_saved_owned_customer_order_is_removed_without_discarding_valid_orders() {
+        let (mut w, dealer, home, first, second) = ordinary_market();
+        let first_id = w.ph(first);
+        let second_id = w.ph(second);
+        let used = w.add_vehicle(Owner::Citizen(first_id), home).unwrap();
+        let stock = w.add_vehicle(Owner::Business(dealer), dealer).unwrap();
+        // Exact legacy reservation state after a household bought elsewhere.
+        w.traffic.orders.insert(first_id, dealer);
+        let saved = w.save();
+        let mut w = World::load(&saved).unwrap();
+        assert_eq!(w.save(), saved);
+        let money = w.total_money();
+        w.vehicle_market(false);
+        assert_eq!(w.traffic.orders.get(&first_id), None);
+        assert_eq!(w.traffic.orders.get(&second_id), Some(&dealer));
+        assert_eq!(w.traffic.owned[&first_id], used);
+        assert_eq!(w.traffic.vehicles[stock].owner, Owner::Business(dealer));
+        // A valid reservation survives the next market pass, e.g. while
+        // the customer waits to leave home or for the storefront to open.
+        w.vehicle_market(false);
+        assert_eq!(w.traffic.orders.get(&second_id), Some(&dealer));
+        assert_eq!(w.total_money(), money);
+    }
+
+    #[test]
+    fn successful_retail_sale_clears_outstanding_reservation() {
+        let (mut w, dealer, _, first, second) = ordinary_market();
+        let first_id = w.ph(first);
+        let second_id = w.ph(second);
+        let car = w.add_vehicle(Owner::Business(dealer), dealer).unwrap();
+        w.traffic.orders.insert(first_id, dealer);
+        w.traffic.orders.insert(second_id, dealer);
+        let money = w.total_money();
+        let before = w.people[first].money;
+        w.buy_vehicle(first, dealer);
+        assert_eq!(w.traffic.orders.get(&first_id), None);
+        assert_eq!(w.traffic.orders.get(&second_id), Some(&dealer));
+        assert_eq!(w.traffic.owned[&first_id], car);
+        assert_eq!(w.traffic.vehicles[car].owner, Owner::Citizen(first_id));
+        assert_eq!(w.people[first].money, before - PRICE);
+        assert!((w.total_money() - money).abs() < 1e-7);
     }
 }

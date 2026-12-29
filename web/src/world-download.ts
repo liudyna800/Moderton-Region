@@ -6,7 +6,10 @@ export async function exportWorld(
 ): Promise<boolean> {
   const data = await (active ? snapshot() : stored());
   if (data == null && !active) return false;
-  if (!(data instanceof Uint8Array) || data.length < 8) throw new Error('Сохранение повреждено или пустое');
+  // Match the portable import format; do not label unrelated bytes a world backup.
+  if (!(data instanceof Uint8Array) || data.length < 8 ||
+      data[0] !== 0x4d || data[1] !== 0x44 || data[2] !== 0x52 || data[3] !== 0x45)
+    throw new Error('Сохранение повреждено или пустое');
   download(data);
   return true;
 }

@@ -108,3 +108,27 @@ test('consecutive wheel events before the next render preserve the point under t
   }
  }
 });
+
+test('free-camera wheel follows a look turn delivered before the next render',()=>{
+ const {controls,handlers}=fixture(),camera=new Camera();
+ camera.mode='free';camera.eye=[500,150,500];camera.lookYaw=0;camera.lookPitch=0;camera.update(()=>0);
+ controls.engine.camera=camera;
+ // A browser may deliver a drag and wheel or keyboard event in a single frame.
+ camera.lookYaw=Math.PI/2;camera.lookPitch=-.3;
+ const d=[Math.cos(.3),-Math.sin(.3),0];
+ handlers.get('wheel')({deltaY:-120,clientX:200,clientY:200,preventDefault(){}});
+ const distance=(1-Math.exp(-120*.0016))*260;
+ for(let i=0;i<3;i++)assert.ok(Math.abs(camera.eye[i]-([500,150,500][i]+d[i]*distance))<1e-8,'wheel axis '+i);
+});
+test('free-camera keyboard flight follows a look turn delivered before the next render',()=>{
+ const {controls}=fixture(),camera=new Camera();
+ camera.mode='free';camera.eye=[500,150,500];camera.lookYaw=Math.PI/2;camera.lookPitch=-.3;camera.update(()=>0);
+ controls.engine.camera=camera;
+ camera.lookYaw=0;camera.lookPitch=.2;
+ const before=[...camera.eye];
+ controls.keys.add('KeyW');controls.keys.add('KeyD');
+ controls.update(.1);
+ const step=45*.1/Math.sqrt(2);
+ const expected=[before[0]-step,before[1]+Math.sin(.2)*step,before[2]+Math.cos(.2)*step];
+ for(let i=0;i<3;i++)assert.ok(Math.abs(camera.eye[i]-expected[i])<1e-8,'flight axis '+i);
+});

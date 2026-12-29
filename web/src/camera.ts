@@ -29,6 +29,12 @@ export class Camera {
 
   get aspect(): number { return this.width / this.height; }
 
+  /** Latest look direction, including pointer events since the last rendered frame. */
+  lookDirection(): Vec3 {
+    const c = Math.cos(this.lookPitch);
+    return [Math.sin(this.lookYaw) * c, Math.sin(this.lookPitch), Math.cos(this.lookYaw) * c];
+  }
+
   update(ground: (x: number, z: number) => number): void {
     if (this.mode === 'pixel') return this.updatePixel();
     if (this.mode === 'iso') {
@@ -39,8 +45,7 @@ export class Camera {
       this.eye = [this.x - this.dir[0] * this.zoom, y - this.dir[1] * this.zoom, this.z - this.dir[2] * this.zoom];
     } else {
       this.fov = this.mode === 'person' ? 1.25 : 1.05;
-      const c = Math.cos(this.lookPitch);
-      this.dir = [Math.sin(this.lookYaw) * c, Math.sin(this.lookPitch), Math.cos(this.lookYaw) * c];
+      this.dir = this.lookDirection();
       if (this.mode === 'free') { this.x = this.eye[0]; this.z = this.eye[2]; }
     }
     const near = this.mode === 'person' || this.close ? 0.08 : this.mode === 'iso' ? Math.max(1, this.zoom * 0.1) : 0.4;

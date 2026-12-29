@@ -2,7 +2,7 @@ import { bindStick, bindLift } from './touch-controls';
 import { hash } from './math';
 import { intParam } from './lifecycle';
 import { store } from './world-store';
-import { exportWorld } from './world-download';
+import { exportWorld, isWorldBackup } from './world-download';
 import { readWorldFile } from './world-import';
 import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK_LINE_TICKS, TALK_LINES, type Line, type Topic } from './talk';
 import { trips as listTrips } from './fleet';
@@ -368,7 +368,7 @@ async function save(): Promise<void> {
   await menuTask(async () => {
     if (!engine.active) return say('Сначала запусти мир');
     const data = await engine.save();
-    if (!(data instanceof Uint8Array) || data.length < 8) throw new Error('Симуляция вернула пустое сохранение');
+    if (!isWorldBackup(data)) throw new Error('Симуляция вернула пустое или повреждённое сохранение');
     await store('readwrite', (s) => s.put(data, 'main'));
     say('Мир сохранён');
   });
@@ -693,8 +693,9 @@ $('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value)
 
 const pad = $('#stick'), knob = $('#knob');
 const steer = (x: number, y: number): void => { engine.controls.stick.x = x; engine.controls.stick.y = y; knob.style.transform = `translate(${x * 34}px,${y * 34}px)`; };
-bindStick(pad, steer);
-bindLift($('#rise'), $('#sink'), v => { engine.controls.lift = v; });
+const cancelStick = bindStick(pad, steer);
+const cancelLift = bindLift($('#rise'), $('#sink'), v => { engine.controls.lift = v; });
+engine.controls.onReset = () => { cancelStick(); cancelLift(); };
 for (const e of ['gesturestart', 'dblclick']) document.addEventListener(e, (x) => x.preventDefault());
 
 setInterval(() => {

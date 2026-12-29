@@ -6,6 +6,8 @@ import { CELL } from './protocol';
 export class Controls {
   /** Called for a click or tap that was not a drag, with canvas coordinates 0..1. */
   onTap: (u: number, v: number) => void = () => {};
+  /** Release the HUD's captured contacts whenever camera input is reset. */
+  onReset: () => void = () => {};
   private readonly keys = new Set<string>();
   private readonly pointers = new Map<number, { x: number; y: number; button: number }>();
   /** While set, one finger or the left button paints instead of moving the view. */
@@ -95,6 +97,7 @@ export class Controls {
     this.keys.clear(); this.pointers.clear(); this.stick.x = this.stick.y = this.lift = 0;
     this.multiGesture = false;
     this.pinch = this.moved = this.lockMove = 0; this.twist = this.yawTarget = null;
+    this.onReset();
   }
 
   held(code: string): boolean { return this.keys.has(code); }

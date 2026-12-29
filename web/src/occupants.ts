@@ -156,7 +156,8 @@ export class Occupants {
       let p=this.people.get(id);
       const paused=pausedExit(j),scheduled=scheduledExit(j,tick);
       const flat=info&4095,apartmentOwner=flat>0&&(b.style===1||b.style===2);
-      const missingAssignedFlat=apartmentOwner&&!inside.flatUnit(flat,j.floor);
+      const assignedFlat=apartmentOwner?inside.flatUnit(flat,j.floor):null;
+      const missingAssignedFlat=apartmentOwner&&!assignedFlat;
       if(!p) {
         if(paused||scheduled) {
           indexPlacement();
@@ -195,6 +196,11 @@ export class Occupants {
           }}
       } else {
         const was=p.journey.phase;
+        // A household can be reassigned within the same building while
+        // keeping its current activity (e.g. at home). An old private
+        // destination is not valid for the new unit, even with no act change.
+        const oldRoom=assignedFlat&&!j.phase?inside.room(p.spot.cell,p.spot.floor):null;
+        const newFlatDestination=!!assignedFlat&&!j.phase&&((p.info&4095)!==flat||p.spot.floor!==assignedFlat[0]||!!oldRoom&&oldRoom.unit>0&&oldRoom.unit!==assignedFlat[1]);
         if(affected||p.recovery||p.routeBlocked||paused||pausedExit(p.journey)||scheduled||missingAssignedFlat){
           const changedDirection=(was===1)!==(j.phase===1)||!was!==!j.phase;
           const changedPause=paused!==pausedExit(p.journey);
@@ -246,8 +252,8 @@ export class Occupants {
             p.path=[p.route[p.route.length-1]];
           }else{p.path=[];p.local=undefined;p.cursor=undefined;}
           p.route=[];
-          if(p.act!==act){const next=this.choose(id,act,0,info,j.floor);if(next&&next!==p.spot)this.send(p,next,id);}
-        } else if(p.act!==act) {
+          if(p.act!==act||newFlatDestination){const next=this.choose(id,act,0,info,j.floor);if(next&&next!==p.spot)this.send(p,next,id);}
+        } else if(p.act!==act||newFlatDestination) {
           const next=this.choose(id,act,0,info,j.floor);
           if(next && next!==p.spot)this.send(p,next,id);
         }
@@ -509,9 +515,15 @@ export class Occupants {
     const color=(hex:number)=>((hex&255)<<16)|(hex&0xff00)|(hex>>16);
     m.slot=this.inside.b.slot;
     for(const p of this.people.values()){
-      if(p.routeBlocked||p.unplaced||p.journey.phase||p.path.length||(this.inside.requiresFit(p.act)&&!this.inside.fit(p.spot.cell,p.spot.floor))||p.spot.floor<from||p.spot.floor>to||Math.hypot(p.x-eye[0],p.y-eye[1],p.z-eye[2])>14)continue;
+      // Most residents have no task prop. Reject them before testing
+      // room condition, distance or computing the prop transform.
+      switch(p.act){
+        case Act.Clean: case Act.Cook: case Act.Wash: case Act.Dishes:
+        case Act.Bathe: case Act.Read: case Act.Plants: case Act.Laundry: break;
+        default: continue;
+      }
+      if(p.routeBlocked||p.unplaced||p.journey.phase||p.path.length||p.spot.floor<from||p.spot.floor>to||Math.hypot(p.x-eye[0],p.y-eye[1],p.z-eye[2])>14||(this.inside.requiresFit(p.act)&&!this.inside.fit(p.spot.cell,p.spot.floor)))continue;
       const a=p.heading,c=Math.cos(a),s=Math.sin(a),wave=Math.sin(clock*4+(p.info>>>12&4095)*.17);
-      if(![Act.Clean,Act.Cook,Act.Wash,Act.Dishes,Act.Bathe,Act.Read,Act.Plants,Act.Laundry].includes(p.act))continue;
       m.lamp=[p.x,p.z];m.flags=0;m.move=[c,0,s,p.x,0,1,0,p.y,-s,0,c,p.z];
       const box=(x:number,y:number,z:number,w:number,h:number,d:number,tint:number)=>m.box(x-w/2,y,z-d/2,x+w/2,y+h,z+d/2,color(tint),12);
       if(p.act===Act.Clean&&p.spot.use==='clean'){

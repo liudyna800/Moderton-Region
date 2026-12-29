@@ -1,3 +1,10 @@
+/** Cheap format guard before exporting or replacing a local backup.
+ * The core still validates versions and the full save on load. */
+export function isWorldBackup(data: unknown): data is Uint8Array {
+  return data instanceof Uint8Array && data.length >= 8 &&
+    data[0] === 0x4d && data[1] === 0x44 && data[2] === 0x52 && data[3] === 0x45;
+}
+
 /** Export the current simulation or the existing local slot without changing
  * either of them. The downloaded bytes are exactly those returned by the core. */
 export async function exportWorld(
@@ -7,8 +14,7 @@ export async function exportWorld(
   const data = await (active ? snapshot() : stored());
   if (data == null && !active) return false;
   // Match the portable import format; do not label unrelated bytes a world backup.
-  if (!(data instanceof Uint8Array) || data.length < 8 ||
-      data[0] !== 0x4d || data[1] !== 0x44 || data[2] !== 0x52 || data[3] !== 0x45)
+  if (!isWorldBackup(data))
     throw new Error('Сохранение повреждено или пустое');
   download(data);
   return true;

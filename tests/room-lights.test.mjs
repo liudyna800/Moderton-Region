@@ -177,3 +177,24 @@ test('active roster checks a powered building only once before grouping its resi
  const off=a.update(roster,world,flags);assert.ok(off);assert.equal(off.meta[12*4+3],0);
  flags[12]=1;const restored=a.update(roster,world,flags);assert.deepEqual(restored,first);
 });
+
+test('overlapping awake residents only check presence once for each already-lit module',()=>{
+ const b=make(9,0,2,1,1),i=Interior.of(b),flags=new Uint8Array(10);flags[9]=1;
+ const world=new Map([[9,b]]),roster=[],cells=new Set();
+ // Warm immutable room and circulation outlines; all subsequent presence
+ // checks are for the same actual lighting mask, not room construction.
+ for(let id=1;id<=180;id++){
+  roster.push(...packet(9,id,1,0,12));
+  const room=i.activityRoom(id,12,1,0);assert.ok(room);
+  for(const c of room.cells)cells.add(room.floor*i.layer+c);
+  for(const c of i.circulation(room.floor))cells.add(room.floor*i.layer+c);
+ }
+ const baseline=new RoomLights().update(Uint32Array.from(roster),world,flags);
+ const original=Interior.prototype.present;let calls=0,actual;
+ Interior.prototype.present=function(c,y){calls++;return original.call(this,c,y);};
+ try{actual=new RoomLights().update(Uint32Array.from(roster),world,flags);}
+ finally{Interior.prototype.present=original;}
+ assert.deepEqual(actual,baseline);
+ assert.ok(cells.size>0);assert.equal(calls,cells.size);
+ for(let y=0;y<b.floors;y++)for(let c=0;c<i.layer;c++)assert.equal(at(actual,b,c,y),cells.has(y*i.layer+c));
+});

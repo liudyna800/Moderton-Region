@@ -853,3 +853,51 @@ impl World {
         made
     }
 }
+
+#[cfg(test)]
+mod civilian_migration82_tests {
+    use super::*;
+
+    #[test]
+    fn homeless_children_and_retirees_relocate_without_taking_jobs() {
+        let mut w=World::new(128,82);
+        w.map.kind.fill(terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        assert_eq!(w.found_city(country,32,32,0),Some(1));
+        assert_eq!(w.found_city(country,88,88,0),Some(2));
+        w.cfg.auto_growth=false;
+        w.cfg.auto_war=false;
+        w.draw_road(60,70,112,70);
+        let home1=w.place(HOUSE,68,71,2,1.).unwrap();
+        let home2=w.place(HOUSE,76,71,2,1.).unwrap();
+        let work1=w.place(OFFICE,84,71,2,1.).unwrap();
+        let work2=w.place(OFFICE,96,71,2,1.).unwrap();
+        for h in [work1,work2] { w.found_company(slot(h),0); }
+        w.cities[0].stats.open_homes.clear();
+        w.cities[0].stats.open_jobs.clear();
+        w.cities[1].stats.open_homes=vec![home1,home2];
+        w.cities[1].stats.open_jobs=vec![work1,work2];
+        let child=w.spawn(1,10.,false,1).unwrap();
+        let retiree=w.spawn(1,70.,true,2).unwrap();
+        let adult=w.spawn(1,35.,true,3).unwrap();
+        // All three have no home. Run the ordinary migration method until
+        // deterministic daily sampling has considered every one of them.
+        for _ in 0..256 { w.migrate(); }
+        for i in [child,retiree,adult] {
+            assert_eq!(w.people[i].city,2);
+            assert!([home1,home2].contains(&w.people[i].home));
+        }
+        assert_eq!(w.people[child].job,0,"a child must not be employed by the new city's office");
+        assert_eq!(w.people[retiree].job,0,"a retiree must not be re-employed by relocation");
+        assert!([work1,work2].contains(&w.people[adult].job));
+        assert_eq!(w.b(work1).unwrap().workers+w.b(work2).unwrap().workers,1);
+        let loaded=World::load(&w.save()).unwrap();
+        for i in [child,retiree,adult] {
+            assert_eq!(loaded.people[i].city,w.people[i].city);
+            assert_eq!(loaded.people[i].home,w.people[i].home);
+            assert_eq!(loaded.people[i].job,w.people[i].job);
+        }
+        assert_eq!(loaded.b(work1).unwrap().workers+loaded.b(work2).unwrap().workers,1);
+    }
+}

@@ -61,8 +61,9 @@ export class RoomLights {
       const words=new Uint32Array(Math.ceil(i.layer*b.floors/32));
       const damaged=b.hurt??b.scars.some(v=>v>1);
       const on=(c:number,y:number):void=>{
-        if(!i.present(c,y)||(damaged&&i.unlit(c,y)))return;
-        const at=y*i.layer+c;words[at>>>5]|=1<<(at&31);
+        const at=y*i.layer+c,word=at>>>5,bit=1<<(at&31);
+        if((words[word]&bit)||!i.present(c,y)||(damaged&&i.unlit(c,y)))return;
+        words[word]|=bit;
       };
       const floors=new Set<number>();
       let transitTop=-1;

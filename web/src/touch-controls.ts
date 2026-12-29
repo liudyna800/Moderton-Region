@@ -1,14 +1,19 @@
 /** Bind the on-screen movement pad. */
-export function bindStick(pad: HTMLElement, steer: (x:number,y:number)=>void): void {
+export function bindStick(pad: HTMLElement, steer: (x:number,y:number)=>void): () => void {
   let owner: number | null = null;
+  const cancel = (): void => {
+    const id = owner;
+    if (id === null) return;
+    owner = null;
+    steer(0,0);
+    if (pad.hasPointerCapture(id)) pad.releasePointerCapture(id);
+  };
   const touch = (e: PointerEvent): void => {
     const r = pad.getBoundingClientRect();
     // A captured contact can outlive its visible HUD, for example while
     // switching cameras or opening a menu. Cancel it before dividing by 0.
     if (!(r.width > 0 && r.height > 0)) {
-      owner = null;
-      steer(0,0);
-      if (pad.hasPointerCapture(e.pointerId)) pad.releasePointerCapture(e.pointerId);
+      cancel();
       return;
     }
     const x = ((e.clientX-r.left)/r.width)*2-1, y = ((e.clientY-r.top)/r.height)*2-1, l = Math.max(1,Math.hypot(x,y));
@@ -26,12 +31,13 @@ export function bindStick(pad: HTMLElement, steer: (x:number,y:number)=>void): v
     owner = null;
     steer(0,0);
   };
+  return cancel;
 }
 
 /** The two vertical-flight buttons share a single active contact, just
  * like the movement stick. A different finger (or delayed capture loss)
  * must never change the held direction or cancel it. */
-export function bindLift(rise: HTMLElement, sink: HTMLElement, steer: (v:number)=>void): void {
+export function bindLift(rise: HTMLElement, sink: HTMLElement, steer: (v:number)=>void): () => void {
   let owner: {id:number;button:HTMLElement} | null = null;
   for (const [button,v] of [[rise,1],[sink,-1]] as const) {
     button.onpointerdown = e => {
@@ -46,4 +52,11 @@ export function bindLift(rise: HTMLElement, sink: HTMLElement, steer: (v:number)
       steer(0);
     };
   }
+  return (): void => {
+    const held = owner;
+    if (!held) return;
+    owner = null;
+    steer(0);
+    if (held.button.hasPointerCapture(held.id)) held.button.releasePointerCapture(held.id);
+  };
 }

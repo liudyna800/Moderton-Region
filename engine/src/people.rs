@@ -2232,6 +2232,12 @@ impl World {
     }
 
     pub fn find_job(&mut self, i: usize) {
+        // Every hiring entry point, including relocation to a new city,
+        // uses the same working-age limits as the resident's daily routine.
+        // Finding housing must not reserve an office job for a child or a retiree.
+        if !(18.0..65.0).contains(&self.age(&self.people[i])) {
+            return;
+        }
         let city = self.people[i].city;
         let Some(c) = self.cities.get(city.wrapping_sub(1) as usize) else { return };
         let n = c.stats.open_jobs.len();

@@ -2044,7 +2044,7 @@ impl World {
             self.go(i, p.home, Act::Home);
             return true;
         }
-        let Some(dealer) = self.traffic.orders.remove(&who) else {
+        let Some(&dealer) = self.traffic.orders.get(&who) else {
             return false;
         };
         if !self.business_ready(dealer)
@@ -2053,15 +2053,23 @@ impl World {
             || p.hunger > 1.0
             || p.energy < 0.3
         {
+            self.traffic.orders.remove(&who);
             return false;
         }
+        // A normal appointment can wait until the dealership reopens.
+        // Do not send a customer to a closed door or discard a valid order.
+        if !self.b(dealer).is_some_and(|b| self.open_now(b)) {
+            return false;
+        }
+        self.traffic.orders.remove(&who);
         self.go(i, dealer, Act::Shop);
         true
     }
 
     pub fn buy_vehicle(&mut self, i: usize, dealer: Handle) {
         let c = &self.people[i];
-        if c.has_car || c.money < PRICE || !self.business_ready(dealer) {
+        if c.has_car || c.money < PRICE || !self.business_ready(dealer)
+            || !self.b(dealer).is_some_and(|b| self.open_now(b)) {
             return;
         }
         let Some(id) = self

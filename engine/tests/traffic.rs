@@ -85,6 +85,8 @@ fn carpool_drives_to_a_reserved_space_and_back_after_reload() {
 #[test]
 fn factory_delivery_and_retail_keep_the_same_registration_and_money() {
     let mut w = test_city();
+    // The ordinary market runs during the dealership's business hours.
+    w.tick = 9 * w.hour_ticks();
     let factory = w.place(FACTORY, 24, 21, 1, 1.0).unwrap();
     let dealer = w.place(DEALER, 34, 21, 1, 1.0).unwrap();
     let home = w.place(kind::HOUSE, 45, 21, 1, 1.0).unwrap();
@@ -225,4 +227,43 @@ fn release_023_save_clears_stalled_cars_without_losing_their_registrations() {
     assert!(!restored.car_on_cell(road));
     let next = restored.save();
     assert_eq!(World::load(&next).unwrap().save(), next);
+}
+
+#[test]
+fn dealerships_defer_night_orders_and_preserve_stock_until_open() {
+    let mut w = test_city();
+    let dealer = w.place(DEALER, 34, 21, 1, 1.0).unwrap();
+    let home = w.place(kind::HOUSE, 45, 21, 1, 1.0).unwrap();
+    w.place(PARKING, 34, 18, 1, 1.0).unwrap();
+    w.place(PARKING, 45, 18, 1, 1.0).unwrap();
+    let customer = resident(&mut w, home);
+    let buyer = w.ph(customer);
+    w.found_company(slot(dealer), buyer);
+    w.buildings[slot(dealer)].workers = 1;
+    w.buildings[slot(dealer)].powered = true;
+    w.people[customer].money = 800.0;
+    let vehicle = w.add_vehicle(Owner::Business(dealer), dealer).unwrap();
+    let total = w.total_money();
+    w.tick = 9 * w.hour_ticks();
+    w.vehicle_market(false); // Existing stock offers a customer an order.
+    w.tick = 23 * w.hour_ticks();
+    assert!(!w.open_now(w.b(dealer).unwrap()));
+    let before = w.people[customer].money;
+    assert!(!w.visit_dealer(customer), "a closed shop must not draw customers from home");
+    assert_eq!(w.people[customer].place, home);
+    w.buy_vehicle(customer, dealer);
+    assert_eq!(w.people[customer].money, before);
+    assert_eq!(w.traffic.vehicles[vehicle].owner, Owner::Business(dealer));
+    let mut w = World::load(&w.save()).unwrap();
+    assert!((w.total_money() - total).abs() < 1e-5);
+    w.tick = w.cfg.day_ticks + 9 * w.hour_ticks();
+    assert!(w.open_now(w.b(dealer).unwrap()));
+    assert!(w.visit_dealer(customer), "the still-valid order is available the next morning");
+    assert_eq!(w.people[customer].goal, dealer, "the reopened dealership becomes the resident's goal");
+    // The delivery-and-retail test above exercises the complete actual walk;
+    // here test sale accounting directly after the accepted daytime order.
+    w.buy_vehicle(customer, dealer);
+    assert_eq!(w.traffic.vehicles[vehicle].owner, Owner::Citizen(buyer));
+    assert_eq!(w.people[customer].money, before - 360.0);
+    assert!((w.total_money() - total).abs() < 1e-5);
 }

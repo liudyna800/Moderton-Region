@@ -355,7 +355,7 @@ export class ModertonEngine {
     if (previous) this.recycle(previous);
     this.send({ type: 'consumed' });
     const at = f.length - f.words[26] * OCCUPANT_WORDS;
-    r.syncLights(f.words.subarray(at-f.words[29]*LIGHT_WORDS,at));
+    r.syncLights(f.words.subarray(at-f.words[29]*LIGHT_WORDS,at),this.speedValue===0);
     r.syncOccupants(f.words[25]-1,f.words.subarray(at,f.length),f.words[0]);
     for (const e of r.readEvents(f)) { r.effect(e); this.sound.event(e, this.camera); this.onEvent(e); }
     const s = this.status, u = f.words, v = new Float32Array(u.buffer, 0, HEADER);

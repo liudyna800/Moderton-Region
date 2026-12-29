@@ -301,6 +301,13 @@ export class Occupants {
   private doorRouteAt(p:Person):IndoorPoint[] {
     const i=this.inside!,cell=i.cellAt(p.x,p.z),floor=Math.max(0,Math.min(i.top,Math.round((p.y-i.b.y)/FLOOR)));
     if(cell<0)return this.doorRoute(p.spot);
+    // The exit route is stored door-to-body and walked backwards. A
+    // staircase is not a BFS cell; start from the actual supported point
+    // on its flight, not the obsolete reserved room above or below it.
+    if(cell===i.stairs){
+      const path=i.routeAt(this.point(p),{cell:i.entry,floor:0});
+      if(path.length)return this.throughDoor([...path,...this.entrance().reverse()].reverse());
+    }
     const path=i.route({cell:i.entry,floor:0},{cell,floor});
     return path.length?this.throughDoor([...this.entrance(),...path,[p.x,p.y,p.z]]):this.doorRoute(p.spot);
   }

@@ -278,8 +278,23 @@ async function vehicle(id: number): Promise<void> {
     ['Пассажиры', riders.map((p) => p?.name).filter(Boolean).join(', ') || 'нет']];
   if (driver) rows.push(['Водитель', driver.name]);
   if (goal) rows.push(['Куда едет', nameOfBuilding(goal) ?? 'Здание']);
+  // The vehicle may move while the card stays open. Read its current
+  // location at click time, and discard replies for superseded requests.
+  let locationRequest = 0;
+  const locate = async (): Promise<void> => {
+    if (token !== cardEpoch) return;
+    const request = ++locationRequest;
+    try {
+      const current = await engine.describe(Subject.Vehicle, id);
+      if (token !== cardEpoch || request !== locationRequest) return;
+      if (!current) return say('Этой машины больше нет');
+      look(current.x, current.z);
+    } catch (e) {
+      if (token === cardEpoch && request === locationRequest) report(e);
+    }
+  };
   card(`Машина №${id}`, rows, [
-    { label: 'Показать на карте', run: () => look(v.x, v.z) },
+    { label: 'Показать на карте', run: locate },
     ...(v.driver ? [{ label: 'О водителе', run: () => citizen(v.driver) }, { label: 'Глазами водителя', run: () => person(v.driver, false) }] : []),
   ], false, { key: 'vehicle:'+id, refresh: () => vehicle(id) });
 }

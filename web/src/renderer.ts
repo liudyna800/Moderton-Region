@@ -624,8 +624,9 @@ export class Renderer {
   }
 
   /** Upload room states only when the underlying resident activity or layout changes. */
-  syncLights(roster:Uint32Array):void {
-    const update=this.roomLights.update(roster,this.buildings,this.flags);
+  syncLights(roster:Uint32Array,paused=false):void {
+    if(!paused)this.roomLights.invalidatePaused();
+    const update=paused?this.roomLights.updatePaused(roster,this.buildings,this.flags):this.roomLights.update(roster,this.buildings,this.flags);
     if(!update)return;
     const gl=this.gl;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);

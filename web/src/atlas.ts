@@ -57,7 +57,8 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   async function refreshWorld(token:number,n:number) {
     const current=()=>token===serial && n===r.size;
     const grid=new Uint16Array(await engine.describe(Subject.Territories));
-    if(!current() || grid.length!==n*n) return;
+    if(!current()) return;
+    if(grid.length!==n*n) throw new Error('Неполные данные карты');
     r.setTerritories(grid);
     if(panel.hidden) return;
     const w=await engine.describe(Subject.World);

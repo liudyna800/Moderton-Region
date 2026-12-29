@@ -15,6 +15,31 @@ export class RoomLights {
   private metadata=new Uint32Array(0);
   private data=new Uint32Array(0);
   private metaRows=0;
+  private pausedRoster:Uint32Array|undefined;
+  private pausedSources:{slots:number[];sources:(Building|undefined)[]}|undefined;
+  /** A paused camera sweep may receive identical light snapshots. The frame
+   * buffer is transferable/recycled, so check owned bytes and every source. */
+  updatePaused(roster:Uint32Array,buildings:ReadonlyMap<number,Building>,flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
+    if(this.pausedRoster&&this.pausedSources&&same(roster,this.pausedRoster)){
+      const {slots,sources}=this.pausedSources;
+      let valid=true;
+      for(let k=0;k<slots.length;k++){
+        const slot=slots[k];
+        if(((flags[slot]&1)?buildings.get(slot):undefined)!==sources[k]){valid=false;break;}
+      }
+      if(valid)return null;
+    }
+    const picture=this.update(roster,buildings,flags);
+    // Include dark and missing slots; a building loaded or powered during a
+    // pause must invalidate its previous picture even with the same roster.
+    const seen=new Set<number>(),slots:number[]=[],sources:(Building|undefined)[]=[];
+    for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){
+      const slot=roster[k];if(slot>=SLOTS||seen.has(slot))continue;
+      seen.add(slot);slots.push(slot);sources.push((flags[slot]&1)?buildings.get(slot):undefined);
+    }
+    this.pausedRoster=roster.slice();this.pausedSources={slots,sources};return picture;
+  }
+  invalidatePaused():void { if(this.pausedRoster){this.pausedRoster=undefined;this.pausedSources=undefined;} }
   update(roster:Uint32Array,buildings:ReadonlyMap<number,Building>, flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
     const groups=new Map<number,number[]>();
     for(let k=0;k+LIGHT_WORDS<=roster.length;k+=LIGHT_WORDS){

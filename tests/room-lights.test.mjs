@@ -131,3 +131,32 @@ test('night roster skips stationary sleeper room lookups but still lights all ac
   for(let y=0;y<b.floors;y++)for(let c=0;c<i.layer;c++)assert.equal(at(actual,b,c,y),cells.has(y*i.layer+c)&&i.present(c,y));
  }
 });
+
+test('an unchanged paused 5400-resident frame checks each referenced building once without regrouping residents',()=>{
+ class CountedMap extends Map { reads=0; get(k){this.reads++;return super.get(k);} has(k){this.reads++;return super.has(k);} }
+ const world=new CountedMap(),flags=new Uint8Array(542),records=[];
+ for(let slot=1;slot<=540;slot++){
+  world.set(slot,make(slot,1,5,2,2));flags[slot]=1;
+  for(let j=0;j<10;j++)records.push(...packet(slot,slot*10+j,1+j%4,j%5,j<8?1:12));
+ }
+ const roster=Uint32Array.from(records),atlas=new RoomLights();
+ const initial=atlas.updatePaused(roster,world,flags);assert.ok(initial);
+ world.reads=0;
+ assert.equal(atlas.updatePaused(roster.slice(),world,flags),null,'fresh buffer with identical data keeps atlas unchanged');
+ assert.equal(world.reads,540,'one dependency check per building, not per resident');
+ // A recycled source buffer can change contents without changing identity.
+ roster[2]=(roster[2]&~(63<<20))|(12<<20);
+ const changed=atlas.updatePaused(roster,world,flags);assert.ok(changed);
+ assert.equal(atlas.updatePaused(roster,world,flags),null);
+ // A powered-off building or a missing slot can later become a lit source,
+ // even while the resident roster itself stays exactly the same.
+ flags[1]=0;const blackout=atlas.updatePaused(roster,world,flags);assert.ok(blackout);assert.equal(blackout.meta[4+3],0);
+ flags[1]=1;assert.ok(atlas.updatePaused(roster,world,flags).meta[4+3]);
+ const old=world.get(540);world.delete(540);
+ const missing=atlas.updatePaused(roster,world,flags);assert.ok(missing);assert.equal(missing.meta[540*4+3],0);
+ world.set(540,{...old,x:old.x+1});const newSource=atlas.updatePaused(roster,world,flags);assert.ok(newSource);assert.ok(newSource.meta[540*4+3]);
+ assert.equal(newSource.meta[540*4]&65535,old.x+1);
+ // Renderer invalidates the paused cache before consuming an active frame.
+ atlas.invalidatePaused();assert.ok(atlas.update(Uint32Array.from(records),world,flags));
+ assert.ok(atlas.updatePaused(roster,world,flags));
+});

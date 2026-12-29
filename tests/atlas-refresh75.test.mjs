@@ -54,3 +54,13 @@ test('the same atlas can be retried after a failed read and display a current or
  assert.ok(f.el('places').children.some(b=>b.textContent.includes('Джонсон')));
  assert.equal(typeof f.el('geo').onclick,'function');
 });
+
+test('an incomplete map response is reported instead of leaving the atlas stuck loading',async()=>{
+ const f=fixture();f.el('mapStats').textContent='Обновляю карту…';
+ const work=f.map.refresh();f.pending.shift().resolve(new Uint16Array([1,0,0]));await work;
+ assert.match(f.el('mapStats').textContent,/Не удалось обновить карту/);
+ assert.equal(f.updates.length,0);assert.equal(f.calls.filter(([what])=>what===f.Subject.World).length,0);
+ const retry=f.map.refresh();f.pending.shift().resolve(new Uint16Array([1,1,0,0]));await settle();
+ f.pending.shift().resolve({cities:[],countries:[],population:0,buildings:0,companies:0});await retry;
+ assert.match(f.el('mapStats').textContent,/Жителей 0/);
+});

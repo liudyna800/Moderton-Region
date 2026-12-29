@@ -298,3 +298,28 @@ test('a resident redirected halfway up an ordinary staircase follows the stair f
   assert.ok(!p.local&&maxStep<.4,'new staircase route completes without positional jumps');
  }
 });
+
+test('an ordinary departure begins at the occupied staircase point, not the reserved room',()=>{
+ for(let side=0;side<4;side++){
+  const b={...building(1,2,2,3),side},i=Interior.of(b),g=new Occupants();
+  g.sync(b,Uint32Array.of(100,8,0,b.slot+1,0,0,0,0,2),0);
+  const p=g.people.get(100),spot=p.spot;
+  const flight=i.route({cell:i.landing,floor:0},{cell:i.landing,floor:1});
+  const point=flight.find(q=>i.cellAt(q[0],q[2])===i.stairs&&q[1]>b.y+.5&&q[1]<b.y+2.5);
+  assert.ok(point);
+  Object.assign(p,{x:point[0],y:point[1],z:point[2],path:[[spot.x,spot.y,spot.z]],local:{route:[point,[spot.x,spot.y,spot.z]],start:0,end:200}});
+  const tick=10;
+  g.sync(b,Uint32Array.of(100,8,0,b.slot+1,2,tick,tick+300,0x3f800000,0),tick);
+  assert.deepEqual(p.route.at(-1),point,'departure path must end at actual stair position when reversed');
+  assert.deepEqual([p.x,p.y,p.z],point,'no positional jump at transition');
+  const entrance=g.entrance()[0];
+  assert.deepEqual(p.route[0],entrance);
+  let maxStep=0;
+  for(let t=tick+1;t<=tick+300;t++){
+   const before=[p.x,p.y,p.z];g.update(.1,t);
+   maxStep=Math.max(maxStep,Math.hypot(p.x-before[0],p.y-before[1],p.z-before[2]));
+  }
+  assert.ok(maxStep<.4,'must descend without positional jumps');
+  assert.ok(Math.hypot(p.x-entrance[0],p.y-entrance[1],p.z-entrance[2])<.05,'finish at actual exterior doorway');
+ }
+});

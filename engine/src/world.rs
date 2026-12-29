@@ -16,6 +16,9 @@ pub struct World {
     pub frontier: bool,
     #[serde(skip)]
     pub services: crate::services::Dispatch,
+    // Active public street construction is a versioned save tail.
+    #[serde(skip)]
+    pub roadworks: crate::roadworks::RoadWorks,
     #[serde(skip)]
     pub traffic: crate::traffic::Traffic,
     /// Head of a household: their house and the flat in it.
@@ -96,6 +99,7 @@ impl World {
         World {
             frontier: false,
             services: Default::default(),
+            roadworks: Default::default(),
             traffic: Default::default(),
             flats: BTreeMap::new(),
             hosts: BTreeMap::new(),
@@ -312,7 +316,7 @@ impl World {
         for cz in z..z + d {
             for cx in x..x + w {
                 let i = self.map.idx(cx, cz)?;
-                if !self.map.buildable(i) || self.car_on_cell(i) {
+                if !self.map.buildable(i) || self.roadworks_reserved(i) || self.car_on_cell(i) {
                     return None;
                 }
                 let h = self.map.cell_height(i);
@@ -492,8 +496,18 @@ impl World {
     }
 
     pub fn save(&self) -> Vec<u8> {
-        let mut out = (if self.frontier { b"MDRE\x1c" } else { b"MDRE\x1b" }).to_vec();
+        let active_roadworks = !self.roadworks.is_empty() || self.services.fleet.iter()
+            .any(|trip| trip.duty == crate::services::Duty::RoadBuild);
+        let mut out = match (active_roadworks, self.frontier) {
+            (true, true) => b"MDRE\x1e", (true, false) => b"MDRE\x1d",
+            (false, true) => b"MDRE\x1c", (false, false) => b"MDRE\x1b",
+        }.to_vec();
+        // Keep precisely the same old tuple layout for an idle world. The
+        // new variant appends its queue after the last existing save field.
         out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion(), &self.flats, &self.hosts, &self.talks, &self.indoor_journeys, &self.routines)).expect("world is serialisable"));
+        if active_roadworks {
+            out.extend(postcard::to_allocvec(&self.roadworks).expect("roadworks are serialisable"));
+        }
         out
     }
     /// Postcard checks the wire format, but parallel arrays and their
@@ -538,12 +552,13 @@ impl World {
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
         // 0.0.28 forgot how fast the trucks were going.
-        let routines = bytes.starts_with(b"MDRE\x1b") || bytes.starts_with(b"MDRE\x1c");
+        let roadworks = bytes.starts_with(b"MDRE\x1d") || bytes.starts_with(b"MDRE\x1e");
+        let routines = roadworks || bytes.starts_with(b"MDRE\x1b") || bytes.starts_with(b"MDRE\x1c");
         let indoors = routines || bytes.starts_with(b"MDRE\x19") || bytes.starts_with(b"MDRE\x1a");
         let talks = indoors || bytes.starts_with(b"MDRE\x17") || bytes.starts_with(b"MDRE\x18");
         let flats = talks || bytes.starts_with(b"MDRE\x15") || bytes.starts_with(b"MDRE\x16");
         let motion = flats || bytes.starts_with(b"MDRE\x13") || bytes.starts_with(b"MDRE\x14");
-        let rules = bytes.strip_prefix(b"MDRE\x1b").or_else(|| bytes.strip_prefix(b"MDRE\x1c")).or_else(|| bytes.strip_prefix(b"MDRE\x19")).or_else(|| bytes.strip_prefix(b"MDRE\x1a")).or_else(|| bytes.strip_prefix(b"MDRE\x17")).or_else(|| bytes.strip_prefix(b"MDRE\x18")).or_else(|| bytes.strip_prefix(b"MDRE\x15")).or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
+        let rules = bytes.strip_prefix(b"MDRE\x1d").or_else(|| bytes.strip_prefix(b"MDRE\x1e")).or_else(|| bytes.strip_prefix(b"MDRE\x1b")).or_else(|| bytes.strip_prefix(b"MDRE\x1c")).or_else(|| bytes.strip_prefix(b"MDRE\x19")).or_else(|| bytes.strip_prefix(b"MDRE\x1a")).or_else(|| bytes.strip_prefix(b"MDRE\x17")).or_else(|| bytes.strip_prefix(b"MDRE\x18")).or_else(|| bytes.strip_prefix(b"MDRE\x15")).or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
         let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
@@ -565,7 +580,11 @@ impl World {
                     let ((homes, hosts), rest): ((BTreeMap<Handle, (Handle, u16)>, BTreeMap<Handle, Handle>), &[u8]) = postcard::take_from_bytes(rest).map_err(|_| "damaged save")?;
                     (world.flats, world.hosts) = (homes, hosts);
                     if talks {
-                        if routines {
+                        if roadworks {
+                            let ((talks, journeys, diary, queue), trailing) = postcard::take_from_bytes(rest).map_err(|_| "damaged save")?;
+                            if !trailing.is_empty() { return Err("damaged roadworks save"); }
+                            world.talks=talks; world.indoor_journeys=journeys; world.routines=diary; world.roadworks=queue;
+                        } else if routines {
                             let (talks, journeys, diary) = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
                             world.talks=talks; world.indoor_journeys=journeys; world.routines=diary;
                         } else if indoors {
@@ -605,10 +624,18 @@ impl World {
             world
         };
         w.validate_layout()?;
+        if !roadworks && w.services.fleet.iter().any(|trip| trip.duty == crate::services::Duty::RoadBuild) {
+            return Err("missing roadworks save tail");
+        }
+        w.validate_roadworks()?;
+        if roadworks {
+            w.validate_roadwork_trips()?;
+            w.reconcile_roadworks();
+        }
         if rules.is_none() && traffic.is_none() && modern.is_none() && stages.is_none() && crews.is_none() {
             w.restore_sites();
         }
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18") || bytes.starts_with(b"MDRE\x1a") || bytes.starts_with(b"MDRE\x1c");
+        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18") || bytes.starts_with(b"MDRE\x1a") || bytes.starts_with(b"MDRE\x1c") || bytes.starts_with(b"MDRE\x1e");
         w.routines.resize(w.people.len(), Default::default());
         if traffic.is_some() {
             w.repair_legacy_traffic();

@@ -548,6 +548,14 @@ impl World {
                 }
                 write!(s, "null")
             }
+            // Current queued civilian road works for the requested city.
+            // No state mutation or additional per-frame packets.
+            12 => {
+                if self.cities.get(k).is_some_and(|c| c.alive) {
+                    return self.roadwork_report(k);
+                }
+                write!(s, "null")
+            }
             3 => match self.cities.get(k) {
                 Some(c) => {
                     let t = &c.stats;

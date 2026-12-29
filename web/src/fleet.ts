@@ -6,17 +6,17 @@ import { CELL } from './protocol';
 
 /** Words per row: x, z, yaw, kind, phase, load, timer, nozzle x, z, target x, z, id. */
 export const STRIDE = 12;
-export const enum Duty { Fire, Medic, Morgue, Police, Demolish, Haul, Loader, Supply, Repair, Funeral, Crane }
+export const enum Duty { Fire, Medic, Morgue, Police, Demolish, Haul, Loader, Supply, Repair, Funeral, Crane, RoadBuild }
 const enum Phase { Out, Work, Board, Back, Unload }
 /** Kinds of rows that are not vehicles. */
 const RUBBLE = 101, PLANKS = 102, STRETCHER = 103, HEAP = 200, PALLETS = 201, INDOORS = 300, HOSE = 301;
 
-export const DUTIES = ['Пожарные', 'Скорая помощь', 'Скорая, перевозка погибшего', 'Полиция', 'Экскаватор', 'Вывоз завалов', 'Погрузчик', 'Доставка материалов', 'Бригада строителей', 'Похоронная служба', 'Подъёмный кран'];
-const AT_WORK = ['тушат и спасают', 'помогают пострадавшему', 'забирают погибшего', 'оцепление', 'разбирает дом', 'грузят завал', 'грузит завал', 'выгружают материалы', 'ремонтируют', 'забирают погибшего', 'поднимает материалы'];
+export const DUTIES = ['Пожарные', 'Скорая помощь', 'Скорая, перевозка погибшего', 'Полиция', 'Экскаватор', 'Вывоз завалов', 'Погрузчик', 'Доставка материалов', 'Бригада строителей', 'Похоронная служба', 'Подъёмный кран', 'Дорожная служба'];
+const AT_WORK = ['тушат и спасают', 'помогают пострадавшему', 'забирают погибшего', 'оцепление', 'разбирает дом', 'грузят завал', 'грузит завал', 'выгружают материалы', 'ремонтируют', 'забирают погибшего', 'поднимает материалы', 'строят дорожный участок'];
 
 export interface Trip { id: number; duty: Duty; x: number; z: number; label: string }
 
-const PAINT: Vec3[] = [[0.62, 0.03, 0.025], [0.86, 0.87, 0.86], [0.86, 0.87, 0.86], [0.82, 0.84, 0.87], [0.86, 0.5, 0.05], [0.85, 0.42, 0.04], [0.88, 0.6, 0.06], [0.16, 0.3, 0.5], [0.8, 0.8, 0.77], [0.025, 0.026, 0.03], [0.85, 0.55, 0.04]];
+const PAINT: Vec3[] = [[0.62, 0.03, 0.025], [0.86, 0.87, 0.86], [0.86, 0.87, 0.86], [0.82, 0.84, 0.87], [0.86, 0.5, 0.05], [0.85, 0.42, 0.04], [0.88, 0.6, 0.06], [0.16, 0.3, 0.5], [0.8, 0.8, 0.77], [0.025, 0.026, 0.03], [0.85, 0.55, 0.04], [0.98, 0.36, 0.055]];
 const STONE: Vec3[] = [[0.47, 0.44, 0.4], [0.39, 0.37, 0.35], [0.5, 0.33, 0.26]];
 const WOOD: Vec3 = [0.6, 0.43, 0.25], WATER: Vec3 = [0.72, 0.84, 0.92];
 
@@ -209,6 +209,16 @@ function prism2(m: ModelWriter, pts: [number, number][], x: number, half: number
 }
 /** One metre along z, square and one metre thick: beams, boards, hoses and boxes. */
 function beam(): ModelWriter { const m = new ModelWriter(); m.slot = 2; m.box(-0.5, -0.5, 0, 0.5, 0.5, 1); return m; }
+/** Small temporary work-site cone. Purely visual: no extra vehicle body or
+ * permanent road tile is created by the renderer. */
+function roadCone(): ModelWriter {
+  const m=new ModelWriter();
+  m.slot=5;m.box(-.24,0,-.24,.24,.055,.24);
+  m.slot=2;m.loft(0,0,[[.17,.17,.055],[.13,.13,.24]],8);
+  m.slot=10;m.loft(0,0,[[.13,.13,.24],[.102,.102,.35]],8);
+  m.slot=2;m.loft(0,0,[[.102,.102,.35],[.045,.045,.60],[0,0,.61]],8);
+  return m;
+}
 function pallet(): ModelWriter {
   const m = new ModelWriter();
   m.slot = 2;
@@ -218,13 +228,13 @@ function pallet(): ModelWriter {
   return m;
 }
 
-const VEHICLE = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse', 'cranetruck'];
+const VEHICLE = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse', 'cranetruck', 'crewvan'];
 /** Rendered bodies must fit the civilian service collision dimensions
  * (engine/src/services.rs, half; 1.55m pedestrian clearance minus .32m body radius).
  * Trim only models that exceed their bounds, and transform lighting normals
  * once during creation rather than rescale every rendered frame. */
 export const SERVICE_WIDTH = 1.23;
-export const SERVICE_LENGTH = [4.2, 2.7, 2.7, 2.7, 2.2, 4.2, 1.9, 4.2, 2.7, 2.7, 4.2] as const;
+export const SERVICE_LENGTH = [4.2, 2.7, 2.7, 2.7, 2.2, 4.2, 1.9, 4.2, 2.7, 2.7, 4.2, 2.7] as const;
 function fitBody(m: ModelWriter, length: number): ModelWriter {
   let width = 0, depth = 0;
   for (let i = 0; i < m.data.length; i += 8) {
@@ -243,7 +253,7 @@ function fitBody(m: ModelWriter, length: number): ModelWriter {
 export function serviceModels(): Record<string, ModelWriter> {
   const models = {
     engine: fireEngine(), ambulance: van('ambulance'), crewvan: van('crew'), patrol: saloon(false), hearse: saloon(true),
-    cranetruck: craneTruck(), craneFeet: craneFeet(), lorry: lorry(false), flatbed: lorry(true), tub: tub(), skid: skid(), bucket: bucket(), excavator: excavator(), beam: beam(), pallet: pallet(),
+    cranetruck: craneTruck(), craneFeet: craneFeet(), lorry: lorry(false), flatbed: lorry(true), tub: tub(), skid: skid(), bucket: bucket(), excavator: excavator(), beam: beam(), pallet: pallet(), roadcone: roadCone(),
   };
   for (const [kind, half] of new Map(VEHICLE.map((name, duty) => [name, SERVICE_LENGTH[duty]]))) {
     fitBody(models[kind as keyof typeof models], half);
@@ -252,7 +262,7 @@ export function serviceModels(): Record<string, ModelWriter> {
   return models;
 }
 
-export const isTrip = (kind: number): boolean => kind < 100;
+export const isTrip = (kind: number): boolean => Number.isInteger(kind) && kind >= 0 && kind < DUTIES.length;
 export function trips(data: Float32Array): Trip[] {
   const ids = new Uint32Array(data.buffer, data.byteOffset, data.length), out: Trip[] = [];
   for (let i = 0; i < data.length; i += STRIDE) {
@@ -348,7 +358,20 @@ export class Fleet {
     // Beacons: emergencies on the way, slow machines while they work.
     const urgent = duty === Duty.Fire || duty === Duty.Police ? phase < Phase.Back : duty === Duty.Medic ? phase < Phase.Back || load > 0 : duty >= Duty.Demolish && duty !== Duty.Funeral && phase === Phase.Work;
     this.put(VEHICLE[duty], x, y, z, yaw, 1, 1, 1, paint, 0, urgent ? 2 : 1);
-    if (duty === Duty.Haul) {
+    if (duty === Duty.RoadBuild) {
+      // The engine exports the actual queued target in aim x/z. Show a
+      // few temporary cones only after the service vehicle arrives, and
+      // remove them automatically when the crew boards/returns. Asphalt
+      // still appears exclusively through an authoritative terrain update.
+      const tx=d[i+9], tz=d[i+10];
+      if(phase===Phase.Work && Number.isFinite(tx) && Number.isFinite(tz) && tx>=0 && tz>=0
+          && Math.hypot(tx-x,tz-z)<=CELL*8) {
+        for(const dx of [-3.8,3.8]) for(const dz of [-3.8,3.8]) {
+          const px=tx+dx,pz=tz+dz;
+          this.put('roadcone',px,ground(px,pz)+.04,pz,0,1,1,1,paint);
+        }
+      }
+    } else if (duty === Duty.Haul) {
       const tip = phase === Phase.Unload && load > 0 ? -0.85 * Math.min(1, timer / 22) : 0, s = Math.sin(-tip), c = Math.cos(tip);
       const [hx, hz] = local(0, -3.25);
       this.put('tub', hx, y + 1.0, hz, yaw, 1, 1, 1, paint, tip);

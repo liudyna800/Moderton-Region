@@ -142,3 +142,35 @@ export function districtPage(report: DistrictReport, zone: number, requested: nu
     !best || (b.x-mx)**2+(b.z-mz)**2<(best.x-mx)**2+(best.z-mz)**2?b:best,undefined);
   return {plots, visible:plots.slice(page*size,(page+1)*size),page,pages,representative};
 }
+
+/** Read-only municipal road queue. Active means next reachable candidate,
+ * not a crew already performing the work at that point. */
+export interface RoadworkPlot { cell:number; x:number; z:number; active:boolean }
+export interface RoadworkReport {
+  city:number; pending:number; completed:number; plots:RoadworkPlot[];
+}
+export function readRoadworkReport(raw:unknown, city:number):RoadworkReport|null {
+  if(!raw || typeof raw!=='object') return null;
+  const report=raw as RoadworkReport;
+  if(report.city!==city || !count(report.pending) || !count(report.completed) ||
+    !Array.isArray(report.plots) || report.plots.length>report.pending) return null;
+  const seen=new Set<number>(); let active=0;
+  for(const p of report.plots) {
+    if(!p || !count(p.cell) || seen.has(p.cell) || !scalar(p.x) || !scalar(p.z) ||
+       p.x<0 || p.z<0 || typeof p.active!=='boolean') return null;
+    seen.add(p.cell); active+=Number(p.active);
+    if(active>1) return null;
+  }
+  return report;
+}
+export function roadworkTarget(report:RoadworkReport, activeOnly=false):RoadworkPlot|undefined {
+  return report.plots.find(p=>p.active) ?? (activeOnly?undefined:report.plots[0]);
+}
+export function roadworkRows(report:RoadworkReport):[string,string][] {
+  const next=roadworkTarget(report,true);
+  return [
+    ['В очереди',n(report.pending)],
+    ['Построено в текущем проекте',n(report.completed)],
+    ['Следующий участок',next?'Доступен':report.pending?'Ожидает доступа':'Нет очереди'],
+  ];
+}

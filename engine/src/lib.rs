@@ -16,6 +16,7 @@ pub mod rng;
 pub mod services;
 pub mod signals;
 pub mod roads;
+pub mod roadworks;
 pub mod traffic;
 pub mod types;
 pub mod world;

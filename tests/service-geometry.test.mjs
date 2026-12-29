@@ -5,9 +5,9 @@ import { rolldown } from 'rolldown';
 const bundle = await rolldown({ input: new URL('../web/src/fleet.ts', import.meta.url).pathname });
 const { output } = await bundle.generate({ format: 'esm' });
 const { Fleet, serviceModels } = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'));
-const models = serviceModels(), names = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse', 'cranetruck'];
+const models = serviceModels(), names = ['engine', 'ambulance', 'ambulance', 'patrol', 'excavator', 'lorry', 'skid', 'flatbed', 'crewvan', 'hearse', 'cranetruck', 'crewvan'];
 // These correspond to the simulation's conservative service-car dimensions.
-const length = [4.2, 2.7, 2.7, 2.7, 2.2, 4.2, 1.9, 4.2, 2.7, 2.7, 4.2], width = 1.23;
+const length = [4.2, 2.7, 2.7, 2.7, 2.2, 4.2, 1.9, 4.2, 2.7, 2.7, 4.2, 2.7], width = 1.23;
 const corners = (model, x, y, z, yaw, w, h, l, pitch) => {
   const all = [];
   for (let k = 0; k < model.data.length; k += 8) {

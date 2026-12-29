@@ -9,7 +9,7 @@ import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
 import { decorate } from './icons';
-import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, readDistrictReport, districtOverviewRows, districtDetailsRows, districtPage, districtPlotCenter, DISTRICT_NAMES, DISTRICT_BANDS, type Metric } from './city-hud';
+import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, readDistrictReport, districtOverviewRows, districtDetailsRows, districtPage, districtPlotCenter, DISTRICT_NAMES, DISTRICT_BANDS, readRoadworkReport, roadworkRows, roadworkTarget, type Metric } from './city-hud';
 /** Moderton Region: the god game on top of Moderton Engine. */
 import { EventKind, ModertonEngine, Shot, Subject, type CameraMode, type GameEvent, type Hit, type Quality } from './index';
 import { Terrain } from './engine';
@@ -317,8 +317,38 @@ async function town(id: number, market = false): Promise<void> {
   if (token !== cardEpoch) return;
   const rows: Row[] = market ? cityMarket(c) : [['Страна', country?.name ?? '—'], ['Кварталов', num(c.blocks)], ['Зданий', num(c.buildings)], ['Строится', num(c.sites)], ['Мэр', c.mayorName || 'не выбран'], ['Жителей', num(c.people)], ['Без работы', num(c.jobless)], ['Без дома', num(c.homeless)], ['Зданий без света', num(c.dark)], ['Бюджет', num(c.cash)]];
   card(market ? c.name+' · Рынок' : c.name, rows,
-    [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Участки', run: () => townDistricts(id) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
+    [{ label: market ? 'Обзор города' : 'Рынок и ресурсы', run: () => town(id, !market) }, { label: 'Участки', run: () => townDistricts(id) }, { label: 'Дорожные работы', run: () => townRoadworks(id) }, { label: 'Показать на карте', run: () => look(c.x, c.z) }, { label: 'Страна', run: () => state(c.country) }, ...(c.mayor ? [{ label: 'О мэре', run: () => citizen(c.mayor) }] : [])], false,
     { key: (market ? 'market:' : 'city:')+id, metrics: market ? [] : cityMetrics(c), refresh: () => town(id, market) });
+}
+/** Road queues are requested only when visiting/refreshing the city card,
+ * never every simulation tick or animation frame. */
+async function townRoadworks(id:number):Promise<void> {
+  const token=beginCard();
+  const [c,raw]=await Promise.all([
+    engine.describe(Subject.City,id),
+    engine.describe(Subject.Roadworks,id),
+  ]);
+  if(token!==cardEpoch)return;
+  if(!c)return say('Город больше не существует');
+  const queue=readRoadworkReport(raw,id);
+  if(!queue)return say('Не удалось загрузить дорожные работы');
+  const action=(label:string,run:()=>unknown):Action=>({label,run:()=>token===cardEpoch?run():undefined});
+  const actions:Action[]=[];
+  const active=roadworkTarget(queue,true);
+  const available=roadworkTarget(queue);
+  if(available) actions.push(action(active?'Показать следующий участок':'Показать участок из очереди',async()=>{
+    // The queue can advance while this snapshot is displayed. Navigate to
+    // an actual current queued cell, not a completed construction site.
+    const current=readRoadworkReport(await engine.describe(Subject.Roadworks,id),id);
+    if(token!==cardEpoch)return;
+    if(!current)return say('Не удалось обновить дорожные работы');
+    const target=roadworkTarget(current);
+    if(!target)return townRoadworks(id);
+    look(target.x,target.z);
+  }));
+  actions.push(action('Обзор города',()=>town(id)),action('Участки',()=>townDistricts(id)));
+  card(c.name+' · Дорожные работы',roadworkRows(queue),actions,false,
+    { key:'roadworks:'+id,refresh:()=>townRoadworks(id) });
 }
 /** Districts are derived by the simulation, without changing old saved cities. */
 async function townDistricts(id: number, zone = 0, requestedPage = 0): Promise<void> {

@@ -146,18 +146,22 @@ impl World {
             }
             4 => {
                 self.brush(f(1), f(2), f(3), u(4) as u8, f(5));
+                if !self.roadworks.is_empty() { self.reconcile_roadworks(); }
                 1.0
             }
             5 => {
                 let made = self.draw_road(i(1), i(2), i(3), i(4));
+                if !self.roadworks.is_empty() { self.reconcile_roadworks(); }
                 self.roads.rebuild(&self.map);
                 made as f64
             }
             6 => {
                 let on = self.map.idx(i(1), i(2)).is_some_and(|c| {
-                    let planned = self.road_repairs.remove(&(c as u32)).is_some();
-                    self.set_road(c, false) || planned
+                    let repaired = self.road_repairs.remove(&(c as u32)).is_some();
+                    let planned = self.cancel_roadwork(c);
+                    self.set_road(c, false) || repaired || planned
                 });
+                if !self.roadworks.is_empty() { self.reconcile_roadworks(); }
                 self.roads.rebuild(&self.map);
                 flag(on)
             }

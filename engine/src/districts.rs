@@ -160,7 +160,7 @@ fn vacant_parcels(world: &World, city: u16, x0: i32, z0: i32, zone: u8, ring: u8
     for (z,row) in free.iter_mut().enumerate() {
         for (x,cell) in row.iter_mut().enumerate() {
             *cell = world.map.idx(x0 + 1 + x as i32, z0 + 1 + z as i32)
-                .is_some_and(|i| world.map.city[i] == city && world.map.buildable(i));
+                .is_some_and(|i| world.map.city[i] == city && world.map.buildable(i) && !world.roadworks_reserved(i));
         }
     }
     for z in 0..N {
@@ -353,6 +353,34 @@ mod tests {
         let mut repeat=Vec::new();
         vacant_parcels(&w,1,x0,z0,AGRICULTURAL,3,&mut repeat);
         assert_eq!(plots,repeat);
+    }
+
+    #[test]
+    fn planned_street_is_reserved_outside_vacant_building_parcels() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,80,80,0).unwrap();
+        let (x0,z0)=(20,20);
+        for z in z0..=z0+8 { for x in x0..=x0+8 {
+            let i=w.map.idx(x,z).unwrap();
+            w.map.city[i]=1;
+            w.map.road[i]=z==z0;
+        }}
+        let a=w.map.idx(x0+4,z0+1).unwrap();
+        let b=w.map.idx(x0+4,z0+2).unwrap();
+        assert!(w.queue_roadworks(1,vec![a as u32,b as u32]));
+        let mut plots=Vec::new();
+        vacant_parcels(&w,1,x0,z0,RESIDENTIAL,2,&mut plots);
+        let mut seen=BTreeSet::new();
+        for p in plots { for dz in 0..p.d as i32 { for dx in 0..p.w as i32 {
+            let i=w.map.idx(p.x+dx,p.z+dz).unwrap();
+            assert!(!w.roadworks_reserved(i));
+            assert!(seen.insert(i));
+        }}}
+        assert_eq!(seen.len(),47);
+        assert!(!w.map.road[a] && !w.map.road[b]);
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub enum Duty {
     Funeral,
     /// A mobile crane lifts bricks to the upper storeys.
     Crane,
+    /// Municipal street construction. Append-only save/protocol ordinal.
+    RoadBuild,
 }
 use Duty::*;
 
@@ -83,6 +85,8 @@ const SHIFT: u32 = 3000;
 /// Ticks in a jam before a vehicle may crawl past the others.
 const SQUEEZE: u16 = 200;
 /// Initial crew disembark stage. Uses the existing saved step byte.
+const ROADWORK_MAX_ROUNDS: u8 = 8;
+const ROADWORK_MAX_WALK: f32 = 84.0;
 const EXITING_CAB:u8=u8::MAX;
 const ABANDON_CAB:u8=u8::MAX-1;
 
@@ -1063,6 +1067,12 @@ impl World {
         let mut calls: Vec<(Duty, u16, Handle, u32, (f32, f32))> = vec![];
         let mut bases: BTreeMap<(u16, u8), Vec<Handle>> = BTreeMap::new();
         let mut later = vec![];
+        self.reconcile_roadworks();
+        let road_calls = if day { self.roadwork_calls() } else { Vec::new() };
+        let road_cities:BTreeSet<_> = road_calls.iter().map(|c|c.0).collect();
+        for (city,target,road,aim) in road_calls {
+            calls.push((RoadBuild,city,target,road,aim));
+        }
         for (i, b) in self.buildings.iter().enumerate() {
             if !b.alive || b.city == 0 {
                 continue;
@@ -1080,7 +1090,7 @@ impl World {
                     calls.push((Demolish, b.city, h, b.access, b.door));
                 }
             } else {
-                if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) && b.integrity() > 0.35 {
+                if (matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | CEMETERY | POLICE) || b.kind==CITY_HALL && road_cities.contains(&b.city)) && b.integrity() > 0.35 {
                     bases.entry((b.city, b.kind)).or_default().push(h);
                 }
                 let state = self.repair_state(i);
@@ -1183,7 +1193,7 @@ impl World {
             if c.state == State::Inside && c.place == c.job && c.act == Act::Work && c.health >= 0.6
                 && !trapped && !self.indoor_journeys.contains_key(&self.ph(i)) {
                 if let Some(b) = self.b(c.job) {
-                    if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | POLICE) {
+                    if matches!(b.kind, FIRE | HOSPITAL | DUMP | WAREHOUSE | BUILDERS | FUNERAL | POLICE) || b.kind==CITY_HALL && road_cities.contains(&b.city) {
                         staff.entry(c.job).or_default().push(self.ph(i));
                     }
                 }
@@ -1254,6 +1264,9 @@ impl World {
             if sent >= 8 {
                 break;
             }
+            if duty==RoadBuild && self.services.fleet.iter().any(|t|t.duty==RoadBuild
+                && matches!(t.phase,Out|Work) && t.step!=ABANDON_CAB
+                && self.b(t.base).is_some_and(|b|b.city==city)) { continue; }
             let most = match duty {
                 Fire if assistance.contains(&target) && self.b(target).is_some_and(|b|b.fire<=0.0) => 1,
                 Fire => 2,
@@ -1278,6 +1291,7 @@ impl World {
                 Repair => (&[BUILDERS], 4),
                 Demolish | Crane => (&[BUILDERS], 2),
                 Funeral => (&[FUNERAL], 2),
+                RoadBuild => (&[BUILDERS, CITY_HALL], 2),
             };
             let (rx, rz) = self.map.xz(road as usize);
             // More vehicles than this only jam the streets. Account to the
@@ -1286,16 +1300,16 @@ impl World {
                 Fire | Haul | Repair => 5,
                 Medic | Supply => 4,
                 Loader => 3,
-                Funeral => 1,
+                Funeral | RoadBuild => 1,
                 _ => 2,
             } * kinds.iter().filter_map(|&k| bases.get(&(city,k))).map(Vec::len).max().unwrap_or(1);
             let available = |h:Handle| {
                 let b=&self.buildings[slot(h)];
                 // Person and building handles live in separate arenas. Their
                 // numbers can match without the patient being the hospital.
-                (matches!(duty,Medic|Morgue|Funeral)||h!=target)
+                (matches!(duty,Medic|Morgue|Funeral|RoadBuild)||h!=target)
                     && !gates.contains(&h) && staff.get(&h).is_some_and(|s| {
-                        let minimum = if matches!(duty,Medic|Morgue|Funeral) { 2 } else { 1 };
+                        let minimum = if matches!(duty,Medic|Morgue|Funeral|RoadBuild) { 2 } else { 1 };
                         s.len() >= minimum
                     })
                     && self.roads.net.get(b.access as usize)==Some(&net)
@@ -1373,6 +1387,7 @@ impl World {
                 v: 0.0,
                 wait: 0,
             };
+            if duty==RoadBuild {t.road=self.roadwork_parking_access(road,aim);}
             self.drive_out(&mut t);
             self.services.fleet.push(t);
             sent += 1;
@@ -1449,6 +1464,57 @@ impl World {
         };
         let n = if x_side { (if dx < 0.0 { -1.0 } else { 1.0 }, 0.0) } else { (0.0, if dz < 0.0 { -1.0 } else { 1.0 }) };
         Site { r, n, d: (n.1, -n.0) }
+    }
+    /// The roadwork queue tail is validated before a saved active road
+    /// van is used by the ordinary service scheduler. Older duties keep
+    /// their existing save handling and ordinals.
+    pub fn validate_roadwork_trips(&self)->Result<(), &'static str>{
+        let cells=self.map.road.len();
+        let bound=self.map.n as f32*crate::map::CELL;
+        let point=|(x,z):(f32,f32)|x.is_finite()&&z.is_finite()
+            && x>=-2.0*crate::map::CELL && z>=-2.0*crate::map::CELL
+            && x<=bound+2.0*crate::map::CELL && z<=bound+2.0*crate::map::CELL;
+        for t in self.services.fleet.iter().filter(|t|t.duty==RoadBuild){
+            if t.road as usize>=cells || t.target==0 || t.target as usize>cells
+                || t.bay as usize>=BAYS.len() || !point((t.x,t.z)) || !point(t.aim)
+                || !t.yaw.is_finite() || t.way.len()>u16::MAX as usize
+                || t.next as usize>t.way.len() || t.way.iter().any(|&p|!point(p))
+                || t.base==0 || slot(t.base)>=self.buildings.len() || t.crew.len()>2
+                || t.crew.iter().any(|w|w.who==0||slot(w.who)>=self.people.len()||w.step>1||w.carry!=0)
+                || t.rounds>ROADWORK_MAX_ROUNDS || t.load!=0 {
+                return Err("invalid street construction crew");
+            }
+        }
+        Ok(())
+    }
+    /// A street extension typically starts at a dead end. Face the van
+    /// parallel to that existing road, not across its unbuilt continuation.
+    fn roadwork_parking_access(&self, road:u32, aim:(f32,f32))->u32 {
+        let k=road as usize;
+        let (x,z)=self.map.xz(k);
+        let net=self.roads.net.get(k).copied().unwrap_or(0);
+        let mut best:Option<(f32,u32)>=None;
+        for dz in -2..=2 {for dx in -2..=2 {
+            let Some(i)=self.map.idx(x+dx,z+dz)else{continue;};
+            if !self.map.road[i] || self.roads.net.get(i)!=Some(&net) {continue;}
+            let mask=self.map.road_mask(i);
+            if mask==0 || mask&0b1010!=0 && mask&0b0101!=0 {continue;}
+            let (a,b)=self.map.center(i);
+            let score=(a-aim.0).hypot(b-aim.1);
+            if best.is_none_or(|v|score<v.0){best=Some((score,i as u32));}
+        }}
+        best.map_or(road,|v|v.1)
+    }
+    fn trip_site(&self, t:&Trip) -> Site {
+        if t.duty!=RoadBuild { return self.site(t.road,t.aim); }
+        let r=self.map.center(t.road as usize);
+        let mask=self.map.road_mask(t.road as usize);
+        let along_x=mask&0b1010!=0;
+        let along_z=mask&0b0101!=0;
+        if along_x==along_z {return self.site(t.road,t.aim);}
+        let n=if along_x {(0.0,if t.aim.1<r.1 {-1.0}else{1.0})}
+              else {(if t.aim.0<r.0 {-1.0}else{1.0},0.0)};
+        Site{r,n,d:(n.1,-n.0)}
     }
     fn drive_out(&mut self, t: &mut Trip) {
         let b = &self.buildings[slot(t.base)];
@@ -1646,7 +1712,7 @@ impl World {
     fn service_body(t: &Trip, at:(f32,f32), yaw:f32) -> Car {
         let (width,body_half)=match t.duty {
             Fire => (1.24,3.85),
-            Medic | Morgue | Repair => (1.21,2.73),
+            Medic | Morgue | Repair | RoadBuild => (1.21,2.73),
             Police => (0.97,2.35),
             Funeral => (0.97,2.8),
             Haul | Supply => (1.24,3.49),
@@ -2055,6 +2121,7 @@ impl World {
         let mut crew = std::mem::take(&mut t.crew);
         let crew_size = crew.len();
         let done = match t.duty {
+            RoadBuild => self.build_street(t,&mut crew),
             Haul => {
                 t.load = (t.load + self.services.scoop.remove(&h).unwrap_or(0)).min(CAPACITY + 2);
                 let mut held: u32 = crew.iter().filter(|w| w.carry != 0 || w.step >= CLIMB).map(|w| w.job.max(1) as u32).sum();
@@ -2459,6 +2526,53 @@ impl World {
         done
     }
 
+    /// Two ordinary employees must actually approach and work beside the
+    /// next reserved street cell. A blocked or interrupted job retries
+    /// later; neither a missing van nor elapsed time creates roads.
+    fn build_street(&mut self,t:&mut Trip,crew:&mut [Hand])->bool{
+        let Some(city)=self.b(t.base).map(|b|b.city)else{return true;};
+        if crew.len()<2 || t.timer>1250 || !self.roadwork_target_valid(city,t.target) {return true;}
+        let Some(cell)=t.target.checked_sub(1).map(|v|v as usize)else{return true;};
+        let at=self.map.center(cell);
+        // Stand on opposite future pavements (outside the traffic lanes).
+        let previous=(0..4).filter_map(|d|self.map.step(cell,d)).filter(|&r|self.map.road[r])
+            .min_by(|&a,&b| {
+                let distance=|r|{let q=self.map.center(r);(q.0-t.x).hypot(q.1-t.z)};
+                distance(a).total_cmp(&distance(b)).then(a.cmp(&b))
+            }).unwrap_or(t.road as usize);
+        let origin=self.map.center(previous);
+        let (dx,dz)=(at.0-origin.0,at.1-origin.1);
+        let across=if dx.abs()>=dz.abs(){(0.0,4.5)}else{(4.5,0.0)};
+        for (k,w) in crew.iter_mut().enumerate(){
+            let side=if k%2==0{-1.0}else{1.0};
+            let q=(at.0+across.0*side,at.1+across.1*side);
+            if !self.p(w.who).is_some_and(|p|p.state==State::Duty&&p.health>=0.6){return true;}
+            // Road builders must use physically clear outdoor paths,
+            // never the indoor-lot shortcut used by some other jobs.
+            self.walk_bearer(w.who,q);
+            if self.p(w.who).is_some_and(|p|(p.x-q.0).hypot(p.z-q.1)<0.65){
+                w.step=1;w.t=w.t.saturating_add(1);self.face(w.who,at);
+            }else{w.step=0;w.t=0;}
+        }
+        if !crew.iter().all(|w|w.step==1&&w.t>=75){return false;}
+        if !self.complete_roadwork(city,t.target){return true;}
+        t.rounds=t.rounds.saturating_add(1);
+        // Use the same parked road van for a compact street segment, rather
+        // than consuming a long drive home after every few cells. Keep
+        // the individual physical work timer, range and crew cap intact.
+        if t.rounds>=ROADWORK_MAX_ROUNDS{return true;}
+        let Some((_,next,_,aim))=self.roadwork_call(city)else{return true;};
+        if (aim.0-t.x).hypot(aim.1-t.z)>ROADWORK_MAX_WALK{return true;}
+        t.target=next;t.timer=0;
+        for w in crew{w.step=0;w.t=0;}
+        false
+    }
+    fn roadwork_target_valid(&self,city:u16,target:u32)->bool{
+        let Some(cell)=target.checked_sub(1).map(|n|n as usize)else{return false;};
+        self.roadwork_contains(city,target) && self.map.city.get(cell)==Some(&city)
+            && self.map.buildable(cell) && (0..4).filter_map(|d|self.map.step(cell,d)).any(|r|self.map.road[r])
+    }
+
     /// A patient who is still weak is not a cancelled call just because
     /// they are leaving a building or have briefly stood up.
     fn medic_needed(&self, h: Handle) -> bool {
@@ -2779,7 +2893,7 @@ impl World {
         }
         t.timer += 1;
         let fast = Self::speed(t.duty);
-        let s = self.site(t.road, t.aim);
+        let s = self.trip_site(t);
         match t.phase {
             Out => {
                 let gone = match t.duty {
@@ -2787,6 +2901,7 @@ impl World {
                     Haul | Loader => self.services.waste.get(&t.target).is_none_or(|w| w.left == 0),
                     Medic => !self.medic_needed(t.target),
                     Morgue | Funeral => !self.services.bodies.contains_key(&t.target),
+                    RoadBuild => self.b(t.base).is_none_or(|b|!self.roadwork_target_valid(b.city,t.target)),
                 };
                 // A legacy one-person stretcher trip already on ordinary
                 // road can be cancelled like any other unavailable call.
@@ -2852,6 +2967,7 @@ impl World {
                     return true;
                 }
                 if self.work(t, &s) {
+                    if t.duty==RoadBuild {for w in &mut t.crew {w.step=0;w.t=0;}}
                     (t.phase, t.timer) = (Board, 0);
                 }
             }
@@ -2861,11 +2977,13 @@ impl World {
                     let who = t.crew[k].who;
                     if self.p(who).is_some_and(|c| c.state == State::Duty) {
                         if let Some(door)=self.cab_door(t,who,false){
-                            if self.walk(who,door){self.hide(who,true);}else{all=false;}
+                            let arrived=if t.duty==RoadBuild{self.walk_bearer(who,door)}else{self.walk(who,door)};
+                            if arrived{self.hide(who,true);}else{all=false;}
                         }else{all=false;}
                     }
                 }
-                if all || t.timer>600 {
+                let boarding_limit=if t.duty==RoadBuild {900}else{600};
+                if all || t.timer>boarding_limit {
                     // Timed-out crew stay at their actual real position and
                     // resume their own routine. They are never teleported
                     // through a traffic jam into a departing truck.
@@ -3022,7 +3140,7 @@ impl World {
         self.services.bays = fleet.iter().filter(parked).map(|t| {
             if t.phase!=Out {(t.x,t.z)}
             else if t.duty==Loader {self.site(t.road,t.aim).at(LOADER_APRON,-5.2)}
-            else{self.site(t.road,t.aim).at(KERB,BAYS[t.bay as usize])}
+            else{self.trip_site(t).at(KERB,BAYS[t.bay as usize])}
         }).collect();
         self.services.ready = fleet.iter().filter(|t| t.duty == Haul && t.phase == Work && t.load < CAPACITY && t.timer > 5).map(|t| (t.target, BAYS[t.bay as usize])).collect();
         self.services.shifts = fleet.iter().filter(|t| t.duty == Repair && matches!(t.phase, Out | Work)).map(|t| t.target).collect();
@@ -3057,7 +3175,7 @@ impl World {
                 let p = match (t.duty, w.step) {
                     _ if w.carry != 0 => pose::CARRY,
                     (Fire | Repair, 9) => pose::HOSE,
-                    (Haul, 1) | (Repair, 2) | (Medic | Morgue | Funeral, 5) => pose::WORK,
+                    (Haul | RoadBuild, 1) | (Repair, 2) | (Medic | Morgue | Funeral, 5) => pose::WORK,
                     _ => pose::WALK,
                 };
                 self.services.poses.insert(slot(w.who) as u32, (p, t.duty as u8));
@@ -3102,7 +3220,13 @@ impl World {
         };
         for t in &self.services.fleet {
             let hose = t.crew.iter().filter(|w| w.step == 9 && t.phase == Work && t.duty != Fire).filter_map(|w| self.p(w.who)).next().map_or((0.0, 0.0), |c| (c.x, c.z));
-            row([t.x, t.z, t.yaw, t.duty as u8 as f32, t.phase as u8 as f32, if t.duty == Fire { slot(t.target) as f32 + 1.0 } else { t.load as f32 }, t.timer as f32, hose.0, hose.1, t.aim.0, t.aim.1], t.id);
+            // Road cones follow the currently worked segment. The parked
+            // van retains the original aim for its stable kerb orientation.
+            let aim=if t.duty==RoadBuild {t.target.checked_sub(1)
+                .filter(|&cell|(cell as usize)<self.map.road.len())
+                .map_or(t.aim,|cell|self.map.center(cell as usize))}
+                else{t.aim};
+            row([t.x, t.z, t.yaw, t.duty as u8 as f32, t.phase as u8 as f32, if t.duty == Fire { slot(t.target) as f32 + 1.0 } else { t.load as f32 }, t.timer as f32, hose.0, hose.1, aim.0, aim.1], t.id);
             for w in t.crew.iter().filter(|_| t.phase == Work) {
                 if w.step >= CLIMB {
                     // The renderer knows the rooms and stairs between two bays.
@@ -4560,4 +4684,174 @@ mod municipal_maintenance71_tests {
         w.dispatch();
         assert_eq!(w.services.fleet.iter().filter(|t|t.duty==Demolish&&t.target==hall).count(),2,"active job remains exclusive and fleet cap still applies");
     }
+}
+
+#[cfg(test)]
+mod civilian_roadworks99_tests {
+    use super::*;
+
+    fn fixture(staffed:bool)->(World,Vec<usize>,Vec<Handle>){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);
+        w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();
+        w.found_city(country,84,84,0).unwrap();
+        w.cfg.auto_growth=false;
+        w.tick=w.hour_ticks()*9;
+        w.draw_road(10,20,40,20);
+        w.roads.rebuild(&w.map);
+        let base=w.place(BUILDERS,24,21,1,1.0).unwrap();
+        let cells:Vec<_>=(41..45).map(|x|w.map.idx(x,20).unwrap()).collect();
+        for &cell in &cells{w.map.city[cell]=1;}
+        assert!(w.queue_roadworks(1,cells.iter().map(|&i|i as u32).collect()));
+        let mut workers=vec![];
+        if staffed{
+            for seed in 0..2 {
+                let i=w.spawn(1,30.0,true,seed).unwrap();
+                w.people[i].job=base;
+                w.put_inside(i,base,Act::Work,3000);
+                workers.push(w.ph(i));
+            }
+        }
+        (w,cells,workers)
+    }
+    fn service_tick(w:&mut World){
+        w.tick+=1;
+        if w.roads.dirty && w.tick%10==0{w.roads.rebuild(&w.map);}
+        w.index_pedestrians();w.update_services();
+    }
+
+    #[test]
+    fn street_project_requires_real_employees_and_cancels_unbuilt_cell(){
+        let (mut w,cells,_)=fixture(false);
+        for _ in 0..400{service_tick(&mut w);}
+        assert!(cells.iter().all(|&i|!w.map.road[i]));
+        assert!(w.services.fleet.iter().all(|t|t.duty!=RoadBuild));
+        // Cancel a queued cell before anyone is dispatched.
+        assert!(w.cancel_roadwork(cells[0]));
+        assert!(!w.roadworks_reserved(cells[0]));
+        assert!(!w.map.road[cells[0]]);
+    }
+    #[test]
+    fn street_van_arrives_then_two_people_build_connected_cells_one_at_a_time(){
+        let (mut w,cells,workers)=fixture(true);
+        if let Ok(path)=std::env::var("ROAD99_FIXTURE"){
+            std::fs::write(path,w.save()).unwrap();
+            eprintln!("fixture cells={:?} workers={:?} tick={}",cells,workers,w.tick);
+        }
+        w.dispatch();
+        let t=w.services.fleet.iter().find(|t|t.duty==RoadBuild).expect("real crew dispatched");
+        assert_eq!(t.crew.iter().map(|h|h.who).collect::<Vec<_>>(),workers);
+        assert_eq!(t.phase,Out);
+        assert!(w.save().starts_with(b"MDRE\x1d"));
+        assert!(cells.iter().all(|&i|!w.map.road[i]));
+        let mut old=0;let mut times=vec![];let mut worked=false;let mut reloaded=false;
+        for _ in 0..4200{
+            service_tick(&mut w);
+            let count=cells.iter().filter(|&&i|w.map.road[i]).count();
+            assert!(count<=old+1,"never constructs a whole street instantly");
+            assert!(cells.iter().take(count).all(|&i|w.map.road[i]),"only connected cells are built");
+            if count>old {
+                assert!(worked,"real workers reached site before completing road");
+                times.push(w.tick);old=count;
+            }
+            worked|=w.services.fleet.iter().any(|t|t.duty==RoadBuild&&t.phase==Work&&t.crew.iter().all(|h|h.step==1&&w.p(h.who).is_some_and(|p|p.state==State::Duty)));
+            if worked&&!reloaded{
+                let saved=w.save();
+                assert!(saved.starts_with(b"MDRE\x1d"));
+                let staff_before=w.services.fleet.iter().find(|t|t.duty==RoadBuild).unwrap().crew.iter().map(|h|h.who).collect::<Vec<_>>();
+                w=World::load(&saved).unwrap();
+                assert_eq!(w.services.fleet.iter().find(|t|t.duty==RoadBuild).unwrap().crew.iter().map(|h|h.who).collect::<Vec<_>>(),staff_before);
+                reloaded=true;
+            }
+            if count==cells.len(){break;}
+        }
+        if old<cells.len(){eprintln!("roads={old} times={times:?} trips={:?}",w.services.fleet.iter().map(|t|(t.duty,t.phase,t.x,t.z,t.timer,t.step,t.target,t.wait,t.crew.iter().map(|h|(h.who,h.step,h.t,w.p(h.who).map(|p|(p.x,p.z,p.state)))).collect::<Vec<_>>())).collect::<Vec<_>>());}
+        assert_eq!(old,cells.len(),"real crew completes the ordinary street");
+        assert!(reloaded);
+        assert!(times.windows(2).all(|p|p[1]-p[0]>=75),"{times:?}");
+        assert!(!w.roadworks_pending(1));
+        assert!(workers.iter().all(|&h|w.p(h).is_some()));
+        // A returning road van is still serialized with the new version
+        // even though the construction queue itself has disappeared.
+        assert!(w.services.fleet.iter().any(|t|t.duty==RoadBuild));
+        let returning=w.save();assert!(returning.starts_with(b"MDRE\x1d"));
+        w=World::load(&returning).unwrap();
+        assert!(w.services.fleet.iter().any(|t|t.duty==RoadBuild));
+        for _ in 0..1500{service_tick(&mut w);if w.services.fleet.iter().all(|t|t.duty!=RoadBuild){break;}}
+        assert!(w.services.fleet.iter().all(|t|t.duty!=RoadBuild));
+        assert!(w.save().starts_with(b"MDRE\x1b"));
+    }
+    #[test]
+    fn street_crew_returns_when_its_reserved_cell_is_cancelled_in_flight(){
+        let (mut w,cells,_)=fixture(true);
+        w.dispatch();assert!(w.services.fleet.iter().any(|t|t.duty==RoadBuild));
+        assert!(w.cancel_roadwork(cells[0]));
+        for _ in 0..2000{service_tick(&mut w);if w.services.fleet.iter().all(|t|t.duty!=RoadBuild){break;}}
+        assert!(cells.iter().all(|&i|!w.map.road[i]));
+        assert!(w.services.fleet.iter().all(|t|t.duty!=RoadBuild));
+    }
+    #[test]
+    fn city_hall_staff_can_pave_when_builder_yard_is_unstaffed(){
+        let (mut w,cells,_)=fixture(false);
+        let base=w.place(CITY_HALL,20,21,1,1.0).unwrap();
+        for seed in 0..2{
+            let i=w.spawn(1,30.0,true,seed).unwrap();
+            w.people[i].job=base;
+            w.put_inside(i,base,Act::Work,3000);
+        }
+        w.dispatch();
+        assert_eq!(w.services.fleet.iter().find(|t|t.duty==RoadBuild).unwrap().base,base);
+        for _ in 0..4000{service_tick(&mut w);if w.map.road[cells[0]]{break;}}
+        assert!(w.map.road[cells[0]]);
+    }
+    #[test]
+    fn street_trip_validation_and_export_follow_current_target(){
+        let (mut w,cells,_)=fixture(true);
+        w.dispatch();w.validate_roadwork_trips().unwrap();
+        let idx=w.services.fleet.iter().position(|t|t.duty==RoadBuild).unwrap();
+        w.services.fleet[idx].target=cells[1] as u32+1;
+        let aim=w.map.center(cells[1]);
+        let mut words=vec![];w.write_fleet(&mut words);
+        let row=words.chunks_exact(12).find(|r|f32::from_bits(r[3])==RoadBuild as u8 as f32).unwrap();
+        assert_eq!((f32::from_bits(row[9]),f32::from_bits(row[10])),aim);
+        w.services.fleet[idx].road=u32::MAX;
+        assert!(w.validate_roadwork_trips().is_err());
+    }
+
+    #[test]
+    fn a_single_road_crew_builds_a_long_bent_segment_without_repeated_return_trips(){
+        let (mut w,old,workers)=fixture(true);
+        assert!(w.cancel_roadwork(old[0]));
+        let cells:Vec<_>=(41..45).map(|x|w.map.idx(x,20).unwrap())
+            .chain((21..25).map(|z|w.map.idx(44,z).unwrap())).collect();
+        for &cell in &cells{w.map.city[cell]=1;}
+        assert!(w.queue_roadworks(1,cells.iter().map(|&i|i as u32).collect()));
+        w.dispatch();let id=w.services.fleet.iter().find(|t|t.duty==RoadBuild).unwrap().id;
+        let mut last=0;let mut first_rounds=0;let mut ticks=vec![];let mut reloaded=false;
+        for _ in 0..6500{
+            service_tick(&mut w);
+            let done=cells.iter().filter(|&&c|w.map.road[c]).count();
+            assert!(done<=last+1);
+            if done>last{ticks.push(w.tick);last=done;}
+            if let Some(t)=w.services.fleet.iter().find(|t|t.id==id){first_rounds=first_rounds.max(t.rounds);}
+            if let (Some(a),Some(b))=(w.p(workers[0]),w.p(workers[1])){
+                if a.state==State::Duty&&b.state==State::Duty{
+                    assert!((a.x-b.x).hypot(a.z-b.z)>0.47,"workers must remain separate while walking");
+                }
+            }
+            if last>=5&&!reloaded{
+                w=World::load(&w.save()).unwrap();reloaded=true;
+            }
+            if done==cells.len(){break;}
+        }
+        eprintln!("first road outing built {first_rounds}; completed {last}; times={ticks:?}");
+        assert_eq!(last,8);
+        assert!(first_rounds>4,"long street must reuse the first actual crew");
+        assert!(reloaded);
+        assert!(ticks.windows(2).all(|pair|pair[1]-pair[0]>=75));
+        for _ in 0..2000{service_tick(&mut w);if w.services.fleet.iter().all(|t|t.duty!=RoadBuild){break;}}
+        assert!(w.services.fleet.iter().all(|t|t.duty!=RoadBuild));
+    }
+
 }

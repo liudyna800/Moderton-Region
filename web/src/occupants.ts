@@ -182,6 +182,12 @@ export class Occupants {
         this.people.set(id,p);
         this.taken.reserve(id,spot);
         if((affected||apartmentOwner)&&!selected){p.routeBlocked=true;p.unplaced=j.phase!==1;p.noInitialPosition=p.unplaced;p.fresh=false;p.blockedRetry=tick+12;}
+        else if(!selected&&!j.phase){
+          // A full ordinary building may stream an exterior waiting body.
+          // Retry when indoor space frees instead of treating the queue
+          // position as its permanent activity destination.
+          p.routeBlocked=true;p.fresh=false;p.blockedRetry=tick+12;
+        }
         else if(j.phase){p.route=this.doorRoute(spot);if(p.route.length){const fraction=journeyFraction(j,tick),sample=sampleRoute(p.route,fraction,j.phase!==1);p.heading=sample.heading;[p.x,p.y,p.z]=sample.point;p.cursor={route:p.route,fraction,tick,offset:0};}
           else if(affected){
             // This person has never been drawn. Use a free standing point
@@ -1054,7 +1060,8 @@ export class Occupants {
       p.heading=turnToward(oldHeading,p.heading,_dt);
       const gait=walking&&!waiting?1:0;
       p.gait=(p.gait??gait)+Math.max(-_dt*4,Math.min(_dt*5,gait-(p.gait??gait)));
-      const moved=Math.min(1,Math.hypot(p.x-oldX,p.z-oldZ));
+      const dx=p.x-oldX,dz=p.z-oldZ;
+      const moved=dx===0&&dz===0?0:Math.min(1,Math.hypot(dx,dz));
       p.stride=wrapAngle((p.stride??((p.info>>>12)&4095)/4096*6.2831853)+(_dt>0?moved*strideFactor(!!(p.info&0x40000000),false):0));
       const pair=this.talkPairs.get(id),partner=pair&&tick-pair.start<288?this.people.get(pair.other):undefined,chat=!!(pair&&partner&&!travelling&&this.chatValid(p,partner));
       const speaker=chat&&pair!.first===(Math.floor((tick-pair!.start)/36)%2===0);
@@ -1067,7 +1074,15 @@ export class Occupants {
       if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
       if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
       const index=this.count++,o=index*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;
-      this.floats[o]=p.x;this.floats[o+1]=p.z;this.floats[o+2]=p.x+Math.sin(p.heading)*step;this.floats[o+3]=p.z+Math.cos(p.heading)*step;
+      this.floats[o]=p.x;this.floats[o+1]=p.z;
+      // At rest the endpoint is identical. Retain the exact signed-zero
+      // and non-finite fallback, but never compute two trig functions for
+      // ordinary stationary world coordinates.
+      if(step===0&&p.x!==0&&p.z!==0&&Number.isFinite(p.heading)){
+        this.floats[o+2]=p.x;this.floats[o+3]=p.z;
+      }else{
+        this.floats[o+2]=p.x+Math.sin(p.heading)*step;this.floats[o+3]=p.z+Math.cos(p.heading)*step;
+      }
       this.words[o+4]=id;const emotion=p.info>>>24&63;this.words[o+5]=(p.info&0xc0fff000)|((p.act&31|((emotion&7)<3?32:0))<<24)|turn|p.pose<<8;this.floats[o+6]=p.y;
       const j=index*4;this.motion[j]=p.heading;this.motion[j+1]=emotion|(chat?(speaker?64:128):0)|(gazeByte<<8);this.motion[j+2]=packGait(p.gait,p.gait);this.motion[j+3]=p.stride;
     }

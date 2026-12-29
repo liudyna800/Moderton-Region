@@ -6,7 +6,7 @@ use crate::world::World;
 
 const SALES_TAX: f64 = 0.05;
 const USED_CAR: f64 = 420.0;
-const PANTRY_CAP: u8 = 30;
+pub(crate) const PANTRY_CAP: u8 = 30;
 
 /// Stable civilian prices move toward a supply-dependent quote instead of
 /// compounding indefinitely. When a shortage ends, affordability recovers.

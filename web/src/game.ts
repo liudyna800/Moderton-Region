@@ -163,7 +163,16 @@ function card(title: string, rows: Row[], actions: Action[] = [], conversation =
   $('#updateCard').hidden = !refreshCard; showMetrics(detail?.metrics ?? []);
   $('#rows').innerHTML = rows.map(([a, b]) => `<dt>${safe(a)}</dt><dd>${safe(b)}</dd>`).join('');
   const box = $('#actions'); $('#card').scrollTop = 0;
-  box.replaceChildren(...actions.map((a) => { const b = document.createElement('button'); b.textContent = a.label; b.onclick = () => void a.run(); return b; }));
+  box.replaceChildren(...actions.map((a) => {
+    const b = document.createElement('button'); b.textContent = a.label;
+    b.onclick = async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      try { await a.run(); } catch (e) { report(e); }
+      finally { b.disabled = false; }
+    };
+    return b;
+  }));
   $('#card').hidden = false;
 }
 let tracking = 0, trackingEpoch = 0;

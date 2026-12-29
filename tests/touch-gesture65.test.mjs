@@ -10,7 +10,7 @@ function fixture(){
  const handlers=new Map();
  globalThis.addEventListener=(event,handler)=>handlers.set(event,handler);
  globalThis.document={pointerLockElement:null,addEventListener(){}};
- const canvas={style:{},clientHeight:400,addEventListener:(event,handler)=>handlers.set(event,handler),setPointerCapture(){},getBoundingClientRect:()=>({left:0,top:0,width:400,height:400})};
+ const canvas={style:{},clientHeight:400,addEventListener:(event,handler)=>handlers.set(event,handler),setPointerCapture(){},hasPointerCapture(){return false;},releasePointerCapture(){},getBoundingClientRect:()=>({left:0,top:0,width:400,height:400})};
  const camera={mode:'pixel',height:200,pixelStep:[1,1],x:200,z:200,zoom:200,update(){}};
  const engine={canvas,camera,sound:{unlock(){}},renderer:{size:128,ground:()=>0},pick:()=>null};
  const controls=new Controls(engine), brush=[],taps=[];

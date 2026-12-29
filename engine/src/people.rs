@@ -1743,7 +1743,7 @@ impl World {
             Act::Shop if self.b(place).is_some_and(|b| self.def(b).style == crate::traffic::DEALER) => self.buy_vehicle(i, place),
             Act::Shop => {
                 let c = &self.people[i];
-                let want = 14.0 + self.dependants(i) as f32 * 7.0 - c.meals as f32;
+                let want = self.grocery_target(i) as f32 - c.meals as f32;
                 self.buy(i, place, FOOD, want.max(0.0), 1.25);
                 if self.people[i].money > 200.0 {
                     self.buy(i, place, GOODS, 1.0, 1.25);
@@ -1957,11 +1957,16 @@ impl World {
         if city.stock[FOOD]<1.0 {return None;}
         let price=city.price[FOOD] as f64;
         let money=p.money;
+        let needs_groceries=p.meals<self.grocery_target(i);
         // A resident in a hurry or without a kitchen prefers a meal if
         // affordable. Save-minded households usually buy groceries instead.
         let meal_first=money>60.0 && (p.home==0||p.hunger>=0.95||self.aim(i)!="money");
         let order=if meal_first {[Role::Meal,Role::Shop]}else{[Role::Shop,Role::Meal]};
         for role in order {
+            // The shopping task buys only up to the household's desired
+            // pantry target. Choosing a shop with no room to buy anything
+            // strands hungry residents in repeated empty grocery trips.
+            if role==Role::Shop && !needs_groceries {continue;}
             let markup=if role==Role::Meal {2.2}else{1.25};
             if money<price*markup*1.05 {continue;}
             let to=self.pick(i,role);
@@ -2049,6 +2054,9 @@ impl World {
                     return self.go(i,to,act);
                 }
             }
+            // A resident already has a meal at home. If no worthwhile
+            // outing is available, eat it instead of delaying hunger.
+            if meals>0 && home!=0 {return self.go(i,home,Act::Eat);}
         }
         if self.frontier && (18.0..65.0).contains(&age) && energy > 0.25 && hunger < 1.2
             && (job == 0 || (self.on_shift(i) && self.b(job).is_some_and(|b| b.kind == kind::BUILDERS))) {
@@ -2266,6 +2274,10 @@ impl World {
     fn dependants(&self, i: usize) -> u32 {
         let c = &self.people[i];
         if self.age(c) < 58.0 { c.children as u32 } else { 0 }
+    }
+
+    fn grocery_target(&self,i:usize)->u8 {
+        (14 + self.dependants(i) * 7).min(crate::economy::PANTRY_CAP as u32) as u8
     }
 
     /// Real household supplies: children can take a parent's food, and
@@ -2487,6 +2499,38 @@ mod life50_tests {
         w.people[i].money=100.0;
         w.cities[0].stock[FOOD]=0.0;
         assert!(w.food_outing(i).is_none());
+    }
+
+    #[test]
+    fn hungry_resident_with_stocked_pantry_returns_home_when_cafes_closed() {
+        let mut w=civilian_city();
+        let i=w.people.iter().position(|c|c.alive&&c.home!=0&&w.age(c)>=18.0&&c.children==0).unwrap();
+        w.tick=w.hour_ticks()*10;
+        let home=w.people[i].home;
+        w.people[i].hunger=1.2;
+        w.people[i].money=100.0;
+        w.people[i].meals=14;
+        w.cities[0].stock[FOOD]=100.0;
+        w.cities[0].price[FOOD]=2.0;
+        let meal_ids:Vec<_>=w.cities[0].buildings.iter().copied().filter(|&j|w.role(j as usize)==Role::Meal).collect();
+        for j in meal_ids {w.buildings[j as usize].progress=0.5;}
+        // Their next grocery basket would be empty (already at desired stock).
+        assert!(w.food_outing(i).is_none(),"do not send a hungry resident to buy zero groceries");
+        // Stocking up is still allowed if below the desired supply.
+        w.people[i].meals=13;
+        assert_eq!(w.food_outing(i).unwrap().1,Act::Shop);
+        w.people[i].meals=14;
+        w.leave(i);
+        let (x,z) = w.b(home).unwrap().door;
+        w.people[i].x=x;
+        w.people[i].z=z;
+        w.people[i].place=0;
+        w.people[i].state=State::Moving;
+        w.people[i].since=w.tick;
+        w.people[i].goal=0;
+        w.decide(i);
+        assert_eq!(w.people[i].act,Act::Eat);
+        assert!(w.people[i].goal==home||w.people[i].place==home);
     }
 
     #[test]

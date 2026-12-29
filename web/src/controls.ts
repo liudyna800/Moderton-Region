@@ -94,7 +94,11 @@ export class Controls {
   }
 
   reset(): void {
+    // Drop gesture state before releasing native pointer captures: a late
+    // lostpointercapture/up must neither select a map cell nor resume movement.
+    const captures = [...this.pointers.keys()], canvas = this.engine.canvas;
     this.keys.clear(); this.pointers.clear(); this.stick.x = this.stick.y = this.lift = 0;
+    for (const id of captures) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
     this.multiGesture = false;
     this.pinch = this.moved = this.lockMove = 0; this.twist = this.yawTarget = null;
     this.onReset();

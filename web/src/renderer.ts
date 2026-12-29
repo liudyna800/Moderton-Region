@@ -74,7 +74,7 @@ export class Renderer {
     const groups=new Map<number,number[]>();
     for(let k=0;k<list.length;k+=OCCUPANT_WORDS){const at=list[k+3]-1;let g=groups.get(at);if(!g)groups.set(at,g=[]);for(let j=0;j<OCCUPANT_WORDS;j++)g.push(list[k+j]);}
     for(const k of this.occupantGroups.keys())if(!groups.has(k))this.occupantGroups.delete(k);
-    for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick,false);}
+    for(const [at,data] of groups){let g=this.occupantGroups.get(at);if(!g)this.occupantGroups.set(at,g=new Occupants());g.sync(this.buildings.get(at),Uint32Array.from(data),tick,false,!!((this.flags?.[at]??0)&2));}
   }
   updateOccupants(dt:number,tick:number):void {
     for(const [slot,g] of this.occupantGroups){const r=this.rooms.get(slot);g.update(dt,tick,!!r,r?[r.from,r.from+2]:undefined);}

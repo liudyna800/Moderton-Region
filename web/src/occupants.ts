@@ -50,6 +50,7 @@ export class Occupants {
   private readonly doorOwners=new Map<Leaf,number>();
   private readonly talkPairs=new Map<number,{other:number;start:number;first:boolean}>();
   private talkTurn=-1;
+  private fireAlarm=false;
   /** Building the people are in, -1 when it is empty or has no rooms. */
   get place(): number { return this.slot; }
   get talkTick():number{return this.atTick;}
@@ -73,7 +74,7 @@ export class Occupants {
   }
   private refreshChats(tick:number):void{
     const i=this.inside,turn=Math.floor(tick/340);
-    if(!i)return;
+    if(!i||this.fireAlarm)return;
     if(turn===this.talkTurn){
       for(const [id,t] of this.talkPairs)if(t.first){
         const p=this.people.get(id),q=this.people.get(t.other);
@@ -122,10 +123,10 @@ export class Occupants {
     }
   }
 
-  clear(): void { this.pausedPicture=undefined;this.people.clear(); this.taken.clear();this.lastList=new Uint32Array(0); this.slot = -1; this.inside = null; this.count = 0; this.doors=[];this.doorDemand.clear();this.traffic.clear();this.doorOwners.clear();this.talkPairs.clear();this.talkTurn=-1; }
+  clear(): void { this.pausedPicture=undefined;this.people.clear(); this.taken.clear();this.lastList=new Uint32Array(0); this.slot = -1; this.inside = null; this.count = 0; this.doors=[];this.doorDemand.clear();this.traffic.clear();this.doorOwners.clear();this.talkPairs.clear();this.talkTurn=-1;this.fireAlarm=false; }
 
   /** The real simulation owns the roster and transition clock; the camera never spawns a substitute crowd. */
-  sync(b: Building | undefined, list: Uint32Array, tick: number, immediate=true): void {
+  sync(b: Building | undefined, list: Uint32Array, tick: number, immediate=true, fireAlarm=false): void {
     const inside = b ? Interior.of(b) : null;
     if (!b || !inside) return this.clear();
     const previous=this.inside,affected=inside.navigationDefects()||!!previous?.navigationDefects();
@@ -135,6 +136,10 @@ export class Occupants {
     if (moved) this.clear();
     this.slot = b.slot; this.inside = inside;
     this.atTick=tick;
+    // The building flag and indoor roster need not change on the same
+    // frame. Invalidate both the speech bubbles and packed speaking poses,
+    // including a paused snapshot which otherwise reuses its visual cache.
+    if(this.fireAlarm!==fireAlarm){this.fireAlarm=fireAlarm;this.talkPairs.clear();this.talkTurn=-1;this.pausedPicture=undefined;}
     if(!immediate&&!changed&&!moved&&list.length===this.lastList.length&&list.every((n,k)=>n===this.lastList[k])&&
       !Array.from(this.people.values()).some(p=>p.routeBlocked&&tick>=(p.blockedRetry??0)))return;
     this.lastList=list;this.stamp++;
@@ -547,7 +552,7 @@ export class Occupants {
   /** A few props only for visible, stationary people; batched with moving doors.
    * They are not scene objects and do not add an extra draw call. */
   writeTaskProps(m:MeshWriter,from:number,to:number,eye:[number,number,number],clock:number):void {
-    if(!this.inside)return;
+    if(!this.inside||this.fireAlarm)return;
     const color=(hex:number)=>((hex&255)<<16)|(hex&0xff00)|(hex>>16);
     m.slot=this.inside.b.slot;
     for(const p of this.people.values()){
@@ -1066,7 +1071,7 @@ export class Occupants {
       const oldHeading=p.heading,oldX=p.x,oldZ=p.z;
       let walking=false,waiting=false,opening=false;
       let travelling=false;
-      const route=p.journey.phase?p.route:p.local?.route;
+      const route=p.journey.phase?p.route:this.fireAlarm?undefined:p.local?.route;
       if(route?.length){
         travelling=true;const reverse=p.journey.phase>1,target=p.journey.phase?this.journeyTarget(p,tick):Math.max(0,Math.min(1,(tick-p.local!.start)/Math.max(1,p.local!.end-p.local!.start)));
         let result:{sample:ReturnType<typeof sampleRoute>;moving:boolean;done:boolean};
@@ -1110,7 +1115,7 @@ export class Occupants {
       const gaze=p.gaze??0;p.gaze=gaze+Math.max(-_dt*3,Math.min(_dt*3,desiredGaze-gaze));
       const gazeByte=Math.max(0,Math.min(255,Math.round((p.gaze+1.2)/2.4*255)));
       const i=this.inside!,closed=i.requiresFit(p.act)&&!i.fit(p.spot.cell,p.spot.floor);
-      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling||closed||p.routeBlocked?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
+      p.pose=opening?HANDS:walking&&!waiting?WALK:travelling||closed||p.routeBlocked||this.fireAlarm?STAND:chat&&!p.spot.seated?TALK:restingPose(p);
       if(!showAll&&this.inside&&!this.inside.b.hurt&&this.inside.cellAt(p.x,p.z)>=0){const [x,z]=this.inside.front();if(Math.hypot(p.x-x,p.z-z)>1.25||Math.abs(p.y-this.inside.b.y)>1.2)continue;}
       if(visibleFloors&&this.inside){const y=Math.floor((p.y-this.inside.b.y+.05)/FLOOR);if(y<visibleFloors[0]||y>visibleFloors[1])continue;}
       const index=this.count++,o=index*7,step=walking&&!waiting?.006:0,turn=Math.round((p.heading/6.2831853)*256)&255;

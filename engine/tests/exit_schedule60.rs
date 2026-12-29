@@ -17,11 +17,11 @@ fn emergency_declared_home_exits_even_without_room_metadata(){
     w.b_mut(h).unwrap().fire=1.;
     let mut scheduled=false;let mut crossed=false;
     for _ in 0..500 {w.tick+=1;w.update_people();
-        scheduled|=w.indoor_journeys.get(&id).is_some_and(|j|j.phase==2);
+        scheduled|=w.indoor_journeys.get(&id).is_some_and(|j|j.phase==3);
         let p=w.p(id).unwrap();assert_eq!(p.home,h);assert!(p.alive);
         if p.place!=h {assert_eq!(p.state,State::Moving);assert!((p.x-door.0).hypot(p.z-door.1)<1.);crossed=true;break;}
     }
-    assert!(scheduled&&crossed);
+    assert!(scheduled&&crossed);assert_eq!(w.services.rescued,1,"an actual fire evacuation, not a routine errand");
 }
 #[test]
 fn old_stale_wake_does_not_strand_an_ordinary_departure(){

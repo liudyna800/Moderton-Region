@@ -16,3 +16,32 @@ test('same building revision retains actual resident, replaced slot clears actor
  assert.ok(i.cellAt(now.x,now.z)>=0);assert.notEqual(now,p);assert.equal(g.people.size,1);assert.equal(g.count,1);assert.ok(!g.people.has(102));assert.equal(g.words[4],101);
  r.syncOccupants(b.slot,new Uint32Array(0),3);r.updateOccupants(0,3);assert.equal(r.occupantGroups.size,0);assert.equal(r.occupants.count,0);
 });
+
+test('changing the fire flag silences an ongoing indoor conversation even on a paused unchanged roster',()=>{
+ const b=building();b.kind=1;b.style=1;
+ const f=new Uint8Array(64);
+ const r=Object.assign(Object.create(Renderer.prototype),{flags:f,buildings:new Map([[b.slot,b]]),occupantGroups:new Map(),focusSlot:-1,noOccupants:new Occupants(),rooms:new Map([[b.slot,{from:0}]])});
+ const list=roster(b,[100,101]);list[1]=list[10]=0;list[8]=list[17]=0;
+ r.syncOccupants(b.slot,list,0);r.updateOccupants(0,0);
+ const g=r.occupants,i=Interior.of(b);
+ let spots;
+ for(let c=0;c<i.layer&&!spots;c++){
+  if(c===i.stairs||c===i.landing||!i.present(c,0))continue;
+  const safe=i.standingSpots(c,0).filter(s=>i.leaves(0,0).every(l=>Math.hypot(l.x-s.x,l.z-s.z)>1.2));
+  for(const a of safe)for(const z of safe)if(Math.hypot(a.x-z.x,a.z-z.z)>.55&&Math.hypot(a.x-z.x,a.z-z.z)<3.1){spots=[a,z];break;}
+ }
+ assert.ok(spots);
+ for(let j=0;j<2;j++){const p=g.people.get(100+j),s=spots[j];Object.assign(p,{x:s.x,y:s.y,z:s.z,spot:s,heading:s.heading});}
+ let t;g.talkTurn=-1;
+ for(let turn=0;turn<20;turn++){const at=turn*340;r.updateOccupants(.1,at);if(g.chats(0).length){t=at;break;}}
+ assert.notEqual(t,undefined);r.updateOccupants(0,t);r.updateOccupants(0,t);
+ const roles=()=>Array.from({length:g.count},(_,n)=>(g.motion[n*4+1]|0)&192).sort((a,b)=>a-b);
+ assert.deepEqual(roles(),[64,128]);
+ f[b.slot]=2;r.syncOccupants(b.slot,list,t);r.updateOccupants(0,t);
+ assert.equal(g.people.size,2,'preserve actual occupants, not clear or hide the group');
+ assert.deepEqual(g.chats(0),[],'existing pair must stop on confirmed fire, not next roster update');
+ assert.deepEqual(roles(),[0,0],'a paused buffer must not retain speaking poses');
+ r.updateOccupants(.1,t+340);assert.deepEqual(g.chats(0),[],'no new chat during fire');
+ f[b.slot]=0;r.syncOccupants(b.slot,list,t);r.updateOccupants(.1,t);
+ assert.deepEqual(g.chats(0),[[100,101,t]],'nonfire conversation behavior returns');
+});

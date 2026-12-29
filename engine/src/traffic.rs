@@ -1460,6 +1460,44 @@ impl World {
         if crowd_block||near.iter().any(|n|gap2(n.p,from)<1.0){Some(from)}else{None}
     }
 
+    /// Yielding at an occupied gate is a short local foot movement, not a
+    /// new route. Under dense compression the normal preferred sidestep
+    /// can point exactly into another body. Search short legal directions
+    /// that clear the exit while still sweeping every body and vehicle.
+    pub(crate) fn porch_clearance_step(&self,i:usize,door:Point,normal:Point,speed:f32,to_pavement:bool)->Option<Point>{
+        let p=&self.people[i];let from=(p.x,p.z);
+        let tangent=(-normal.1,normal.0);
+        let off=(from.0-door.0,from.1-door.1);
+        let lateral=off.0*tangent.0+off.1*tangent.1;
+        let out=off.0*normal.0+off.1*normal.1;
+        let near=self.nearby_people(i,from,speed+1.25);
+        // Once a person is out of the outbound lane they only need to
+        // make extra space if someone is still immediately beside them.
+        if !to_pavement && lateral.abs()>=1.25 && room_at(from,&near)>0.72*0.72 {return None;}
+        let old_dist=off.0.hypot(off.1);
+        let sign=if lateral.abs()>0.05 {lateral.signum()}else if p.seed&1==0{1.0}else{-1.0};
+        let mut best=None::<(f32,Point)>;
+        const DIR:[(f32,f32);16]=[(1.,0.),(0.9238795,0.3826834),(0.7071068,0.7071068),(0.3826834,0.9238795),(0.,1.),(-0.3826834,0.9238795),(-0.7071068,0.7071068),(-0.9238795,0.3826834),(-1.,0.),(-0.9238795,-0.3826834),(-0.7071068,-0.7071068),(-0.3826834,-0.9238795),(0.,-1.),(0.3826834,-0.9238795),(0.7071068,-0.7071068),(0.9238795,-0.3826834)];
+        for factor in [1.0,0.5,0.25] {
+            let step=speed.min(0.24)*factor;
+            for &(side,forward) in &DIR {
+                let q=(from.0+(side*sign*tangent.0+forward*normal.0)*step,
+                    from.1+(side*sign*tangent.1+forward*normal.1)*step);
+                let lat=lateral+side*sign*step;let depth=out+forward*step;
+                let gain=lat.hypot(depth)-old_dist;
+                if gain<0.001 || to_pavement&&forward< -0.001 || self.pedestrian_roadway(q) || !self.pedestrian_surface(i,q,false)
+                    || !self.pedestrian_signal_open(from,q)||!clear_people(from,q,&near)
+                    || !self.pedestrian_clear(from,q){continue;}
+                let lateral_gain=lat.abs()-lateral.abs();
+                let score=if to_pavement{1.6*forward*step+0.4*lateral_gain+0.1*gain}
+                    else {gain+0.8*lateral_gain+0.1*forward*step} +0.12*room_at(q,&near);
+                if best.is_none_or(|v|score>v.0){best=Some((score,q));}
+            }
+            if best.is_some(){break;}
+        }
+        best.map(|v|v.1)
+    }
+
     /// Driver and rider are not available for a conversation while boarding.
     pub(crate) fn boarding_vehicle(&self,h:Handle)->bool{
         self.traffic.drivers.contains_key(&h)||self.traffic.riders.contains_key(&h)

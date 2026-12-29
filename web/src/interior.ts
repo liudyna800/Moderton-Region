@@ -610,6 +610,13 @@ export class Interior {
     return { x, y0: 2 * lo / FLOOR - 1, y1: 2 * hi / FLOOR - 1 };
   }
 
+  private makeLeaf(f: Floor,c: number,y: number,s: number,front: boolean): Leaf {
+    const [cx,cz]=this.centre(c),[dx,dz]=DIR[s],n=this.next(c,s),a=f.rooms[f.room[c]].unit,q=front?-1:f.rooms[f.room[n]]?.unit??-1;
+    const unit=this.homes()&&a!==q?Math.max(a,q,0):0;
+    return {cell:c,side:s,floor:y,x:cx+dx*(dx?this.sx:this.sz)/2,z:cz+dz*(dx?this.sx:this.sz)/2,
+      half:front?FRONT_DOOR:DOOR,height:front?2.3:DOOR_H,depth:front?OUTER:WALL,front,unit,open:0};
+  }
+
   private walls(f: Floor, c: number, y: number): void {
     const kind = f.rooms[f.room[c]].kind;
     const paint = BARE.has(kind) ? C.concrete : TILED.has(kind) ? C.white : PAPER[this.paper(f.room[c], y)];
@@ -662,11 +669,7 @@ export class Interior {
         for (const k of [-1, 1]) { this.put(f, c, y, s, k * (d - 0.03), k * (d + 0.02), e === 4 ? 0.02 : 0, t, 0, h, trim); this.put(f, c, y, s, k * (d - 0.03), k * (d + 0.06), t - 0.02, t + 0.015, 0, h, trim); }
         this.put(f, c, y, s, -d, d, e === 4 ? 0.02 : 0, t, h - 0.03, h + 0.02, trim); this.put(f, c, y, s, -d - 0.06, d + 0.06, t - 0.02, t + 0.015, h - 0.031, h + 0.06, trim);
         // One side of the opening owns the leaf; `writeLeaves` draws it as far open as it is.
-        if (e === 4 || s < 2) {
-          const [cx, cz] = this.centre(c), [dx, dz] = DIR[s], n = this.next(c, s), a = f.rooms[f.room[c]].unit, q = e === 4 ? -1 : f.rooms[f.room[n]]?.unit ?? -1;
-          const unit = this.homes() && a !== q ? Math.max(a, q, 0) : 0;
-          f.leaves.push({ cell: c, side: s, floor: y, x: cx + dx * (dx ? this.sx : this.sz) / 2, z: cz + dz * (dx ? this.sx : this.sz) / 2, half: d, height: h, depth: t, front: e === 4, unit, open: 0 });
-        }
+        if (e === 4 || s < 2) f.leaves.push(this.makeLeaf(f,c,y,s,e===4));
       }
     }
     const [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR;
@@ -1865,6 +1868,16 @@ export class Interior {
     m.move=null;
   }
 
+  /** The blocked passage already has a solid collision panel. Its rendering
+   * still needs the authored jamb and closed leaf on both sides, rather than
+   * depicting the centre of a plain reinforced wall in their place. Never
+   * put a leaf in a missing room or an originally doorless partition. */
+  private jammedLeaf(c:number,y:number,s:number):Leaf|null {
+    const floor=this.outline(y);
+    return this.present(c,y)&&this.present(this.next(c,s),y)&&this.edge(floor,c,y,s)===2
+      ?this.makeLeaf(floor,c,y,s,false):null;
+  }
+
   private tear(m: MeshWriter, t: Tear, y: number): void {
     const { cell: c, side } = t, [cx, cz] = this.centre(c), base = this.b.y + y * FLOOR, { lamp, flags } = this.lighting(c, y), core = { color: C.concrete, mat: In.Plain as number, iron: C.iron, ironMat: In.Plain as number };
     m.flags = flags || 8; m.lamp = lamp;
@@ -1887,9 +1900,32 @@ export class Interior {
       const [dx, dz] = DIR[side], half = (dx ? this.sx : this.sz) / 2, w = dx ? this.sz : this.sx, id = Math.min(c, this.next(c, side)) * 4 + (side % 2), flip = side > 1 ? -1 : 1;
       const mode=this.wallDamage(c,y,side), seed=hash(this.b.seed+id*131+y*17);
       if (mode==='bow') {
-        if (side<2) bowedPlate(m,(u,h,v)=>[cx+dx*(half-WALL+v)-dz*u,base+1.5+h,cz+dz*(half-WALL+v)+dx*u],
-          w,FLOOR,2*WALL,-.32,seed,{color:t.color,mat:In.Plain,lamp,normal:[-dx,0,-dz]},
-          {color:C.concrete,mat:In.Plain,lamp,normal:[dx,0,dz]});
+        if (side<2) {
+          const leaf=this.jammedLeaf(c,y,side);
+          const at=(u:number,h:number,v:number):[number,number,number]=>[cx+dx*(half-WALL+v)-dz*u,base+1.5+h,cz+dz*(half-WALL+v)+dx*u];
+          // Keep the original closed woodwork planar. Only the surrounding
+          // wall curves; fade its displacement to zero at the frame. The
+          // low 2cm threshold avoids zero-area cut strips at the floor.
+          const opening=leaf?{x:leaf.half*2/w,y0:.04/FLOOR-1,y1:2*leaf.height/FLOOR-1}:undefined;
+          const surface=leaf?(u:number,h:number,v:number):[number,number,number]=>{
+            const gap=Math.max(0,Math.abs(u)-leaf.half,h+1.5-leaf.height,.02-h-1.5);
+            return at(u,h,v+.32*deflection(2*u/w,2*h/FLOOR)*(1-Math.min(1,gap/.6)));
+          }:at;
+          bowedPlate(m,surface,w,FLOOR,2*WALL,-.32,seed,{color:t.color,mat:In.Plain,lamp,normal:[-dx,0,-dz]},
+            {color:C.concrete,mat:In.Plain,lamp,normal:[dx,0,dz]},opening);
+          if(leaf){
+            const jamb=(u:number,v:number,lo:number,hi:number)=>{
+              const a=at(u,lo-1.5,-.015),b=at(v,hi-1.5,2*WALL+.015);
+              m.box(Math.min(a[0],b[0]),a[1],Math.min(a[2],b[2]),Math.max(a[0],b[0]),b[1],Math.max(a[2],b[2]),C.wood,In.Plain);
+            };
+            m.lamp=lamp;
+            for(const sign of [-1,1])jamb(sign*(leaf.half-.04),sign*(leaf.half+.024),.02,leaf.height);
+            jamb(-leaf.half-.024,leaf.half+.024,leaf.height-.035,leaf.height+.04);
+            // This leaf is static: keep the existing blocked path/collision,
+            // not a second animated door that pretends it can open.
+            this.writeLeaves(m,[leaf]);
+          }
+        }
       } else if (mode==='fall') this.fragments(m,c,y,seed,t.color);
       else {
       this.fragments(m,c,y,seed,t.color,3);

@@ -321,3 +321,31 @@ fn empty_clinics_leave_patient_queued_until_a_real_pair_reports_for_work() {
     }
     panic!("a real available pair must be dispatched after the shift starts");
 }
+
+#[test]
+fn nearby_unstaffed_clinic_must_not_mask_a_reachable_morgue_crew() {
+    for near_staff in [0,1] {
+        let (mut w,near,far,i)=parallel_clinics(near_staff,4);
+        // A recorded ordinary death on a pavement between two connected-
+        // internally but separate streets, not a simulated cause of injury.
+        let who=w.ph(i);w.kill(i);assert_eq!(w.people[i].state,State::Corpse);
+        let initial=(w.people[i].x,w.people[i].z);
+        let mut w=World::load(&w.save()).unwrap();
+        let mut assigned=false;
+        let mut moved=false;
+        let mut loaded=false;
+        for _ in 0..4000 {
+            w.tick+=1;w.update_people();w.update_services();
+            for trip in w.services.fleet.iter().filter(|t|t.target==who) {
+                assert_ne!(trip.base,near);
+                if trip.duty==Duty::Morgue {assert_eq!(trip.base,far);assigned=true;loaded|=trip.load==1;}
+            }
+            if w.people[i].alive {
+                let p=&w.people[i];moved|=(p.x-initial.0).hypot(p.z-initial.1)>0.5;
+            }
+            if loaded {break;}
+        }
+        assert!(assigned,"staffed local clinic can walk to the same casualty and must receive the call");
+        assert!(moved&&loaded, "crew must physically move this exact person onto its van");
+    }
+}

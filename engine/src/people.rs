@@ -47,10 +47,13 @@ const READ:u16=16; const RELAX:u16=32; const LAUNDRY:u16=64; const PLANTS:u16=12
 pub(crate) struct Admissions {
     tick: Option<u32>,
     incoming_tick: Option<u32>,
+    evacuation_tick: Option<u32>,
+    evacuating: BTreeMap<Handle,u32>,
     incoming: BTreeMap<Handle,u32>,
     door_next: BTreeMap<Handle,u32>,
     exit_slots: BTreeMap<Handle,BTreeSet<(u32,Handle)>>,
     nearby: BTreeMap<usize,Vec<usize>>,
+    entry_turns: BTreeMap<Handle,Option<usize>>,
 }
 const ENTRY_GAP:u32=5;
 const EXIT_GAP:u32=9;
@@ -154,8 +157,17 @@ impl World {
         self.enter(i, b, door, act, ticks);
     }
 
+    fn forget_journey(&mut self,i:usize){
+        if self.indoor_journeys.remove(&self.ph(i)).is_some_and(|j|j.phase==3){
+            let place=self.people[i].place;
+            if let Some(n)=self.admissions.evacuating.get_mut(&place){
+                *n=n.saturating_sub(1);
+                if *n==0{self.admissions.evacuating.remove(&place);}
+            }
+        }
+    }
     fn enter(&mut self, i: usize, b: Handle, door: (f32, f32), act: Act, ticks: u32) {
-        self.indoor_journeys.remove(&self.ph(i));
+        self.forget_journey(i);
         self.part(i);
         if !self.cancel_drive(i) { return; }
         self.release_lane(i);
@@ -188,7 +200,7 @@ impl World {
     /// Takes a person out of the building they are in; does nothing outdoors.
     pub fn leave(&mut self, i: usize) {
         self.release_exit_slot(i);
-        self.indoor_journeys.remove(&self.ph(i));
+        self.forget_journey(i);
         let (place, act, inside) = {
             let c = &self.people[i];
             (c.place, c.act, c.state == State::Inside)
@@ -368,8 +380,12 @@ impl World {
     }
     /// A healthy resident may need assistance just as much as a sick one
     /// when the declared ordinary indoor route is no longer available.
+    pub(crate) fn indoor_rescue_candidate(&self,i:usize,p:&Citizen)->bool {
+        p.alive&&p.state==State::Inside&&p.health>0.0&&(!matches!(p.act,Act::Repair|Act::Build)
+            || self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3))
+    }
     pub(crate) fn needs_indoor_rescue(&self,i:usize)->bool {
-        let Some(p)=self.people.get(i).filter(|p|p.alive&&p.state==State::Inside&&p.health>0.0&&!matches!(p.act,Act::Repair|Act::Build))else{return false;};
+        let Some(p)=self.people.get(i).filter(|p|self.indoor_rescue_candidate(i,p))else{return false;};
         self.b(p.place).is_some_and(|b|b.damage.is_some()&&!self.indoor_exit_open(b,self.assigned_indoor_floor(i,p.place)))
     }
     /// A home floor with no usable declared module cannot support ordinary
@@ -394,6 +410,26 @@ impl World {
     fn indoor_time(&self, h: Handle, floor: u8) -> u32 {
         self.b(h).map_or(30, |b| 22 + (b.w as u32+b.d as u32)*8 + floor as u32*48)
     }
+    /// A building with real ordered evacuees is not a destination, even if
+    /// the flames are already out. Rebuild on load, then only while there
+    /// are active evacuations. No full-population scan per route/footstep.
+    fn refresh_evacuation_index(&mut self) {
+        if self.admissions.evacuation_tick==Some(self.tick){return;}
+        if self.admissions.evacuation_tick.is_none() || !self.admissions.evacuating.is_empty() {
+            let mut counts=BTreeMap::new();
+            for (&id,j) in &self.indoor_journeys {
+                if j.phase!=3{continue;}
+                if let Some(p)=self.p(id).filter(|p|p.alive&&p.state==State::Inside&&p.place!=0){
+                    *counts.entry(p.place).or_default()+=1;
+                }
+            }
+            self.admissions.evacuating=counts;
+        }
+        self.admissions.evacuation_tick=Some(self.tick);
+    }
+    fn unsafe_destination(&self,h:Handle,b:&Building,act:Act)->bool{
+        b.fire>0.0 || (!matches!(act,Act::Build|Act::Repair) && self.admissions.evacuating.contains_key(&h))
+    }
     fn prepare_admissions(&mut self) {
         if self.admissions.tick==Some(self.tick) {return;}
         self.admissions.tick=Some(self.tick);
@@ -402,6 +438,7 @@ impl World {
         // the result after loading a game between two crossings.
         self.admissions.door_next.clear();
         self.admissions.exit_slots.clear();
+        self.admissions.entry_turns.clear();
         // Door scheduling is derived from the saved journeys and recent
         // crossings. Reversing a journey upstairs is not a new entrance.
         for (&id,j) in &self.indoor_journeys {
@@ -607,18 +644,27 @@ impl World {
     /// workplace. Reuse the normal physical exit, preserving occupants until
     /// they cross the door and retaining jobs for when the venue reopens.
     fn leave_closed_venues(&mut self) {
+        let mut burning=BTreeSet::new();
         let mut homes=BTreeSet::new();
         let mut closed=BTreeSet::new();
         for(i,b)in self.buildings.iter().enumerate(){
             if !b.alive||b.occupants==0||b.damage.is_none()&&b.fire<=0.0&&!self.scars.contains_key(&(i as u32)){continue;}
             let h=self.bh(i);
-            if self.private_residence(b){homes.insert(h);}
+            if b.fire>0.0&&b.floors>0{burning.insert(h);}
+            else if self.private_residence(b){homes.insert(h);}
             else if self.civilian_venue_closed(h,b){closed.insert(h);}
         }
-        if homes.is_empty()&&closed.is_empty(){return;}
+        if homes.is_empty()&&closed.is_empty()&&burning.is_empty(){return;}
         for i in 0..self.people.len() {
             let p=&self.people[i];
-            if !p.alive||p.state!=State::Inside||matches!(p.act,Act::Repair|Act::Build){continue;}
+            if !p.alive||p.state!=State::Inside{continue;}
+            if burning.contains(&p.place) {
+                if !self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {
+                    self.start_exit(i,0,Act::Shelter,true,0);
+                }
+                continue;
+            }
+            if matches!(p.act,Act::Repair|Act::Build){continue;}
             let unavailable=homes.contains(&p.place)&&!self.home_floor_available(i,p.place);
             if !unavailable&&!(Self::ordinary_activity(p.act)&&closed.contains(&p.place)){continue;}
             if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|matches!(j.phase,2|3)){continue;}
@@ -631,7 +677,7 @@ impl World {
     }
     fn allowed_destination(&self,i:usize,to:Handle,act:Act)->bool{
         let Some(b)=self.b(to)else{return false;};
-        if self.activity_closed(to,act){return false;}
+        if self.unsafe_destination(to,b,act)||self.activity_closed(to,act){return false;}
         if self.def(b).role==Role::Park && !self.park_available(b){return false;}
         let p=&self.people[i];
         let invited_guest_inside=p.state==State::Inside&&p.place==to&&self.resident_invitation(i,to);
@@ -673,32 +719,34 @@ impl World {
         let Some(b)=self.b(h)else{return;};
         let (dx,dz)=DIRS[b.side as usize];
         let n=(dx as f32,dz as f32);
-        let t=(-n.1,n.0);
         let p=&self.people[i];let from=(p.x,p.z);
-        let lateral=(from.0-point.0)*t.0+(from.1-point.1)*t.1;
-        // Already far enough to the side of the outgoing path.
-        if lateral.abs()>1.20{return;}
-        let preferred=if lateral.abs()>0.10 { lateral.signum() } else if p.seed&1==0{1.0}else{-1.0};
-        let mut best=None;
-        for sign in [preferred,-preferred]{
-            let q=(point.0+t.0*1.55*sign+n.0*0.65,point.1+t.1*1.55*sign+n.1*0.65);
-            if self.pedestrian_surface(i,q,false)&&self.pedestrian_clear(q,q)&&!self.pedestrian_roadway(q){
-                let d=(q.0-from.0).hypot(q.1-from.1);
-                if d<0.03{return;}
-                let f=speed.min(d)/d;
-                let desired=(from.0+(q.0-from.0)*f,from.1+(q.1-from.1)*f);
-                if let Some(next)=self.pedestrian_step(i,desired,false).filter(|&next|next!=from){
-                    let side=(next.0-point.0)*t.0+(next.1-point.1)*t.1;
-                    if side.abs()>lateral.abs()+0.002
-                        || (next.0-point.0).hypot(next.1-point.1)>(from.0-point.0).hypot(from.1-point.1)+0.01{
-                        best=Some(next);break;
-                    }
-                }
-            }
-        }
-        if let Some(next)=best{
+        if let Some(next)=self.porch_clearance_step(i,point,n,speed,false){
             let p=&mut self.people[i];p.x=next.0;p.z=next.1;p.heading=(next.0-from.0).atan2(next.1-from.1);
         }
+    }
+    // The portal admits one body at a time. In a pressing crowd several
+    // arrivals can surround its waypoint without any one of them having
+    // space to finish their last step. Give that step to the closest
+    // actual applicant; the others use normal collision-safe porch space.
+    fn front_applicant(&mut self,goal:Handle,point:(f32,f32))->Option<usize>{
+        self.prepare_admissions();
+        if let Some(turn)=self.admissions.entry_turns.get(&goal){return *turn;}
+        let k=self.map.at(point.0,point.1)?;
+        let (cx,cz)=self.map.xz(k);let mut best=None::<(f32,usize)>;let mut n=0;
+        for z in cz-1..=cz+1{for x in cx-1..=cx+1{
+            let Some(cell)=self.map.idx(x,z)else{continue};
+            for &idx in self.pedestrian_cells.get(&cell).into_iter().flatten(){
+                let i=idx as usize;let p=&self.people[i];
+                if !p.alive || p.ride!=Ride::Foot || p.state!=State::Moving || p.goal!=goal
+                    || (p.leg as usize)<=p.path.len(){continue;}
+                let d=(p.x-point.0).powi(2)+(p.z-point.1).powi(2);
+                if d>=1.15*1.15{continue;}
+                n+=1;if best.is_none_or(|v|d<v.0 || d==v.0&&i<v.1){best=Some((d,i));}
+            }
+        }}
+        let turn=(n>=2).then(||best.unwrap().1);
+        self.admissions.entry_turns.insert(goal,turn);
+        turn
     }
     fn start_entry(&mut self,i:usize,h:Handle) {
         self.prepare_admissions();
@@ -729,6 +777,7 @@ impl World {
         // position/fraction until the slot without crowding the stairway.
         let start=if blocked{end}else{self.tick.max(end.saturating_sub(duration))};
         self.indoor_journeys.insert(me,IndoorJourney{phase:if evac {3}else{2},start,end,from,floor});
+        if evac {*self.admissions.evacuating.entry(h).or_default()+=1;}
         self.people[i].goal=to; self.people[i].leg=act as u16;
         self.schedule(i,end); end
     }
@@ -765,6 +814,7 @@ impl World {
     // ---- update --------------------------------------------------------------------------
 
     pub fn update_people(&mut self) {
+        self.refresh_evacuation_index();
         self.indoor_journeys.retain(|_,j|j.phase!=1 || j.end>self.tick);
         self.prune_talks();
         self.meet();
@@ -795,6 +845,13 @@ impl World {
             let c = &self.people[i as usize];
             if !c.alive || c.state != State::Inside {
                 continue;
+            }
+            // A long meal/sleep or an old delayed departure can become
+            // due between periodic venue scans. Do not credit that task
+            // or send the person on their old shift from a burning room.
+            if c.wake==self.tick && self.b(c.place).is_some_and(|b|b.fire>0.0&&b.floors>0)
+                && !self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|j.phase==3) {
+                self.start_exit(i as usize,0,Act::Shelter,true,0);continue;
             }
             let exiting=c.wake==self.tick&&self.indoor_journeys.get(&self.ph(i as usize)).is_some_and(|j|matches!(j.phase,2|3));
             if exiting&&!self.finish_exit_slot(i as usize){continue;}
@@ -955,9 +1012,40 @@ impl World {
     fn advance(&mut self, i: usize) {
         if self.advance_vehicle(i) { return; }
         if !self.people[i].alive || self.people[i].state != State::Moving { return; }
+        // Don't keep more residents heading into an evacuation, including
+        // an old saved route to eat/shelter at their own apartment. Keep
+        // the current zebra route until the person reaches the pavement.
+        let p=&self.people[i];
+        if p.ride==Ride::Foot&&p.goal!=0&&self.b(p.goal).is_some_and(|b|self.unsafe_destination(p.goal,b,p.act))
+            && !self.pedestrian_roadway((p.x,p.z)) {
+            self.part(i);self.clear_destination(i);self.take_cover(i,None);return;
+        }
         if self.talking(i) { return; }
         let look = self.look(i);
         let goal = self.people[i].goal;
+        // A resident who has just evacuated can have no safe destination
+        // yet. The ordinary idle wanderer only picks cells outside lots,
+        // so at the doorstep that resident may never take a first step.
+        // Free the launch and continue along the actual exterior apron to
+        // the sidewalk rather than parking in a ring around the threshold.
+        if goal==0 && self.people[i].act==Act::Shelter && self.people[i].ride==Ride::Foot {
+            let pos=(self.people[i].x,self.people[i].z);
+            if let Some(k)=self.map.at(pos.0,pos.1).and_then(|c| self.map.building[c].checked_sub(1)){
+                let h=self.bh(k as usize);
+                if self.exit_approaching(h) {
+                    if let Some(b)=self.b(h).filter(|b|b.floors>0) {
+                        let point=self.door_approach(b);let (dx,dz)=DIRS[b.side as usize];let normal=(dx as f32,dz as f32);
+                        let outward=(pos.0-point.0)*normal.0+(pos.1-point.1)*normal.1;
+                        if outward>=-0.4 && !self.pedestrian_roadway(pos) {
+                            if let Some(next)=self.porch_clearance_step(i,point,normal,look.speed,true){
+                                let p=&mut self.people[i];(p.x,p.z)=next;p.heading=(next.0-pos.0).atan2(next.1-pos.1);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let door = self.b(goal).map(|b| b.door);
         // Removing a civilian destination does not remove the street.
         // A walker already crossing it still has a usable route anchor.
@@ -1030,6 +1118,23 @@ impl World {
         if self.people[i].place == goal {
             return self.stroll(i, goal);
         }
+        // Through pedestrians may have a different destination but still
+        // occupy this lot's actual exit. Clear it with a swept foot step;
+        // a controlled, incapacitated or stationary body is never moved.
+        let p=&self.people[i];
+        if p.ride==Ride::Foot && !self.pedestrian_roadway((p.x,p.z)){
+            let pos=(p.x,p.z);
+            if let Some(j)=self.map.at(pos.0,pos.1).and_then(|c|self.map.building[c].checked_sub(1)){
+                let h=self.bh(j as usize);
+                if h!=goal && self.b(h).is_some_and(|b|b.floors>0 && (pos.0-b.door.0).hypot(pos.1-b.door.1)<5.0) {
+                    let point=self.door_approach(self.b(h).unwrap());
+                    if (pos.0-point.0).hypot(pos.1-point.1)<0.75
+                        && (self.exit_approaching(h)||self.front_applicant(h,point).is_some()){
+                        self.yield_door(i,h,point,look.speed);return;
+                    }
+                }
+            }
+        }
         let mut left = look.speed;
         for _ in 0..5 {
             let leg = self.people[i].leg as usize;
@@ -1062,6 +1167,23 @@ impl World {
                     continue;
                 }
             }
+            // A local retry can start with just the destination's access
+            // cell even though the walker is already on its exterior apron.
+            // Do not route them back through the incoming crowd to the street
+            // and the lot gate, then back to this same front porch.
+            let p=&self.people[i];
+            if leg<=p.path.len() && p.ride==Ride::Foot && p.path.len()==1
+                && self.map.at(p.x,p.z).is_some_and(|cell|self.map.building[cell] as usize==slot(goal)+1)
+                && self.b(goal).is_some_and(|b|b.floors>0&&b.access==p.path[0]&&{
+                    let target=self.door_approach(b);
+                    let (nx,nz)=DIRS[b.side as usize];
+                    let dx=p.x-target.0;let dz=p.z-target.1;
+                    let depth=dx*nx as f32+dz*nz as f32;
+                    depth>=-0.38 && dx.hypot(dz)<2.5 && !self.pedestrian_roadway((p.x,p.z))
+                }) {
+                self.people[i].leg=2;
+                continue;
+            }
             let on_road = leg < self.people[i].path.len();
             let last = leg > self.people[i].path.len();
             let (mut tx, mut tz) = if on_road {
@@ -1087,8 +1209,27 @@ impl World {
                 && (!self.pedestrian_roadway((x,z))||self.pedestrian_roadway((tx,tz))) {
                 self.people[i].leg+=1;self.people[i].waited=0;continue;
             }
+            // The street-side gate and the actual leaf are different anchors.
+            // An arrival still walking to the gate can already stand on the
+            // outgoing launch point: it must yield there too, not just after
+            // its route changes to the last porch leg.
+            if !last && self.people[i].ride==Ride::Foot && (door.0-x).hypot(door.1-z)<6.0
+                && !self.pedestrian_roadway((x,z)) && self.exit_approaching(goal) {
+                if let Some(b)=self.b(goal).filter(|b| b.floors>0){
+                    let point=self.door_approach(b);
+                    if (point.0-x).hypot(point.1-z)<3.0 {
+                        self.yield_door(i,goal,point,left);
+                        return;
+                    }
+                }
+            }
             if last && self.b(goal).is_some_and(|b|b.floors>0) && (route_target.0-x).hypot(route_target.1-z)<3.0 {
                 if self.exit_approaching(goal){
+                    self.yield_door(i,goal,route_target,left);
+                    return;
+                }
+                if self.front_applicant(goal,route_target).is_some_and(|front|front!=i)
+                    && !self.pedestrian_roadway((x,z)) {
                     self.yield_door(i,goal,route_target,left);
                     return;
                 }
@@ -1100,6 +1241,13 @@ impl World {
                     // two of them must not wait on each other indefinitely.
                     if !self.door_clear(goal)
                         || (!self.pedestrian_roadway((x,z)) && self.door_body_blocked(i,route_target,true)) {return;}
+                    // The authored handoff is a standing position, not a
+                    // sub-centimetre single-file waypoint. Once the feet
+                    // already occupy it, steering around nearby shoulders
+                    // to chase the last centimetres can circle forever.
+                    if detour.is_none() && dist<=0.04 && self.pedestrian_clear((x,z),route_target) {
+                        return self.arrive(i,goal,door);
+                    }
                 }
             }
             if dist > 1e-3 {
@@ -1457,6 +1605,7 @@ impl World {
 
     /// Select an available destination using normal civilian access rights.
     pub fn take_cover(&mut self, i: usize, threat: Option<(f32, f32)>) {
+        self.refresh_evacuation_index();
         let c=&self.people[i];
         let (me,home,old_goal,seed,was_shelter)=((c.x,c.z),c.home,c.goal,c.seed,c.act==Act::Shelter);
         // Keep an accepted ordinary destination rather than reassigning the
@@ -1603,6 +1752,7 @@ impl World {
 
     /// Sends a person to a building along the streets.
     pub fn go(&mut self, i: usize, to: Handle, act: Act) {
+        self.refresh_evacuation_index();
         if self.indoor_journeys.get(&self.ph(i)).is_some_and(|j|j.phase==3) {return;}
         if !self.allowed_destination(i,to,act) { return; }
         let Some(access) = self.b(to).map(|b| b.access as usize) else { return };

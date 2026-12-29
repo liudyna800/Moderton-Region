@@ -55,6 +55,8 @@ pub mod pose {
 const RUBBLE: u8 = 1;
 const PLANKS: u8 = 2;
 const STRETCHER: u8 = 3;
+/// Medical Work step, scoped to a pair already holding its patient.
+const CROWD_CARRY:u8=4;
 
 const DAY: u32 = 14_400;
 /// Portions of rubble or pallets on one truck.
@@ -63,7 +65,10 @@ pub const CAPACITY: u32 = 10;
 const BAYS: [f32; 13] = [0.0, -14.0, 14.0, -28.0, 28.0, -42.0, 42.0, -56.0, 56.0, -70.0, 70.0, -84.0, 84.0];
 /// Middle of a parked vehicle and of the lane, metres from the centre of the street.
 const KERB: f32 = 4.2;
-const LANE: f32 = 1.8;
+// Keep the complete chassis inside its own half of a straight road *and*
+// outside a parallel kerb vehicle. Widths reach 1.25m on each side:
+// 4.2 - 1.8 was only 2.4m and made two ordinary vans physically collide.
+const LANE: f32 = 1.5;
 /// On the apron a loader is shorter than a truck; keep its rear and bucket
 /// clear of the actual building envelope when pointing toward the road.
 const LOADER_APRON: f32 = 6.45;
@@ -101,12 +106,24 @@ pub struct Waste {
     lot: Vec<u32>,
 }
 
+// Small, optional, transient path hints. Normal road or building crews do
+// not allocate this record; it does not change any serialized Hand fields.
+#[derive(Clone,Default)]
+struct MedicalNavigation {
+    approach:Option<((f32,f32),Option<(f32,f32)>,u32)>,
+    blocked:Option<(Vec<(f32,f32)>,u32)>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Hand {
     pub who: Handle,
     step: u8,
     t: u16,
     carry: u8,
+    // A transient next waypoint for a stalled medical worker. A loaded
+    // crew simply reevaluates the current pavement, never a stale route.
+    #[serde(skip)]
+    medical:Option<Box<MedicalNavigation>>,
     /// Bay the worker is at or going to, the one before, ticks of the way and the job there.
     #[serde(skip)]
     bay: u16,
@@ -786,6 +803,16 @@ impl World {
     pub fn restore_crews(&mut self) {
         let mut fleet = std::mem::take(&mut self.services.fleet);
         for t in &mut fleet {
+            if t.phase==Work && matches!(t.duty,Medic|Morgue|Funeral) && t.step==CROWD_CARRY {
+                // Only a short local carry path belongs in this stage.
+                // Drop a stale cursor/invalid path rather than stranding a
+                // real patient or interpreting these points as a car route.
+                let valid=t.way.len()<=625
+                    && (t.way.is_empty() && t.next==0 || (t.next as usize)<t.way.len())
+                    && t.way.iter().all(|&(x,z)|x.is_finite()&&z.is_finite()&&self.map.at(x,z).is_some());
+                if !valid {t.way.clear();t.next=0;t.timer=29;}
+            }
+
             for w in t.crew.iter_mut().filter(|_| t.phase == Work && !matches!(t.step,EXITING_CAB|ABANDON_CAB)) {
                 if w.step >= CLIMB || t.duty == Repair {
                     (w.step, w.carry) = (0, 0);
@@ -1058,7 +1085,7 @@ impl World {
     /// One temporary result per actual building/floor, shared by all
     /// residents on that floor during a single service scan.
     fn needs_indoor_rescue_cached(&self,i:usize,cache:&mut BTreeMap<(Handle,u8),bool>)->bool {
-        let Some(c)=self.people.get(i).filter(|p|p.alive&&p.state==State::Inside&&p.health>0.0&&!matches!(p.act,Act::Repair|Act::Build)) else {return false;};
+        let Some(c)=self.people.get(i).filter(|p|self.indoor_rescue_candidate(i,p)) else {return false;};
         let Some(b)=self.b(c.place).filter(|b|b.damage.is_some()) else {return false;};
         let floor=self.assigned_indoor_floor(i,c.place);
         *cache.entry((c.place,floor)).or_insert_with(||!self.indoor_exit_open(b,floor))
@@ -1355,9 +1382,9 @@ impl World {
             // clinics, before the actual shift and gate capacity were known.
             // A clinic on that network may have no available pair while a
             // team on another nearby, walkable street is free. Re-evaluate
-            // only an unassigned living patient, using the same eligibility
+            // only an unassigned medical call, using the same eligibility
             // rules after previous calls in this scan have reserved crews.
-            let (base,road) = if base.is_none() && duty==Medic {
+            let (base,road) = if base.is_none() && matches!(duty,Medic|Morgue) {
                 let country=self.countries_of_city(city);
                 let staffed_nets:BTreeSet<_>=hospitals.iter().copied()
                     .filter(|&(_,h,c,_)|Some(c)==country&&eligible(h))
@@ -1793,8 +1820,74 @@ impl World {
         t.yaw=after;true
     }
 
+    /// Older saves can already have a stopped trip with an explicit 1.8m
+    /// lane waypoint. Rebuilding new routes alone won't move that vehicle.
+    /// On a straight it can make a small, checked manoeuvre wholly inside
+    /// its own lane around a *parked*, parallel service body. No changes to
+    /// the destination, crew, kerb reservation, or save on loading.
+    fn recover_kerb_lane(&self,t:&mut Trip)->bool{
+        if t.wait<12 || t.v>0.06 || self.services.bays.is_empty(){return false;}
+        let Some(&goal)=t.way.get(t.next as usize)else{return false;};
+        let from=(t.x,t.z);
+        let Some(cell)=self.map.at(t.x,t.z)else{return false;};
+        let center=self.map.center(cell);
+        let (ss,cc)=t.yaw.sin_cos();
+        let f=if ss.abs()>0.995 {(ss.signum(),0.)}else if cc.abs()>0.995{(0.,cc.signum())}else{return false;};
+        let right=(-f.1,f.0);
+        let a=|p:(f32,f32)|(p.0-t.x)*f.0+(p.1-t.z)*f.1;
+        let side=|p:(f32,f32)|(p.0-center.0)*right.0+(p.1-center.1)*right.1;
+        // Don't reinterpret a parking turn, a cross-street, or a current
+        // route that already gives the kerb its full required width.
+        let old_lane=side(from);
+        if (old_lane-1.8).abs()>0.06 || (side(goal)-old_lane).abs()>0.06{return false;}
+        let mask=if f.0!=0. {0b1010} else {0b0101};
+        let road=|p:(f32,f32)|self.map.at(p.0,p.1).is_some_and(|k|self.map.road[k]&&self.map.road_mask(k)==mask);
+        if !road(from){return false;}
+        let body=Self::service_body(t,from,t.yaw);
+        let mut gap=f32::MAX;let mut past=0.0f32;
+        // Multiple service engines can occupy adjacent bays. Pass the line
+        // of parked bodies before easing back onto the saved continuation.
+        for c in &self.services.cars{
+            if c.id==0||c.id==t.id{continue;}
+            let pos=(c.x,c.z);let along=a(pos);
+            if along<=0.0||along>a(goal){continue;}
+            if !self.services.bays.iter().any(|&q|(q.0-c.x).abs()<0.03&&(q.1-c.z).abs()<0.03){continue;}
+            let parallel=(c.sin*f.0+c.cos*f.1).abs();
+            if parallel<0.995{continue;}
+            let turn=(c.sin*right.0+c.cos*right.1).abs();
+            let width=c.width*parallel+c.body_half*turn;
+            let margin=side(pos)-width-body.width;
+            if margin<=LANE+0.07 || margin>=old_lane+0.06{continue;}
+            let length=c.body_half*parallel+c.width*turn;
+            gap=gap.min(along-length-body.body_half);
+            past=past.max(along+length+body.body_half+1.0);
+        }
+        // A long chassis needs a gentler taper to keep even its rear
+        // corners on its side of the centre line while changing offset.
+        let taper=body.body_half.max(2.5);
+        if gap>2.0 || gap< -0.25 || a(goal)<past+taper{return false;}
+        let point=|d:f32,lane:f32|(from.0+f.0*d+right.0*(lane-old_lane),
+                                      from.1+f.1*d+right.1*(lane-old_lane));
+        // A crew never backs onto a crossing or clips the vehicle/people
+        // behind it. If the rear isn't free the original jam limits stand.
+        for k in 0..=((past+taper+2.0*body.body_half)/4.0).ceil() as usize{
+            if !road(point(-body.body_half-1.2+k as f32*4.0,LANE)){return false;}
+        }
+        if gap<0.85{
+            let held=t.wait;
+            self.shift_to(t,point(-0.16,old_lane),0.16);
+            t.v=0.;t.wait=t.wait.max(held);
+            return true;
+        }
+        if t.way.len()>u16::MAX as usize-3{return false;}
+        t.way.splice(t.next as usize..t.next as usize,[point(taper,LANE),point(past,LANE),point(past+taper,old_lane)]);
+        t.wait=0;
+        false
+    }
+
     /// Drives along the way with inertia: slower into bends, never into anything. True at its end.
     fn steer(&mut self, t: &mut Trip, most: f32) -> bool {
+        if self.recover_kerb_lane(t){return false;}
         let half = Self::half(t.duty);
         let reach = half + t.v * t.v / (2.0 * BRAKE) + 5.0;
         // What lies ahead: bends, the end of the way and other vehicles.
@@ -2653,13 +2746,173 @@ impl World {
 
     /// Exact contact is required for fetching or loading. The ordinary
     /// worker walker can legitimately stop at a replacement waypoint.
+    /// Live foot positions around a stretcher: never use partial endpoint
+    /// checks to decide whether its centre can cross a stationary queue.
+    fn medical_feet(&self,at:(f32,f32),radius:f32,ignore:&[Handle])->Vec<(f32,f32)>{
+        let Some(k)=self.map.at(at.0,at.1)else{return vec![];};
+        let (cx,cz)=self.map.xz(k);
+        let n=((radius+1.5)/crate::map::CELL).ceil() as i32;
+        let mut out=Vec::new();
+        for z in cz-n..=cz+n {for x in cx-n..=cx+n {
+            if let Some(ids)=self.map.idx(x,z).and_then(|k|self.pedestrian_cells.get(&k)) {
+                for &id in ids{let i=id as usize;let c=&self.people[i];
+                    if !ignore.contains(&self.ph(i)) && c.alive && c.ride==Ride::Foot
+                        && matches!(c.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse)
+                        && (c.x-at.0).hypot(c.z-at.1)<radius {out.push((c.x,c.z));}
+                }
+            }
+        }}out
+    }
+
+    fn transfer_segment(&self,i:usize,a:(f32,f32),b:(f32,f32),obstacles:&[(f32,f32)])->bool{
+        let (dx,dz)=(b.0-a.0,b.1-a.1);let len=dx*dx+dz*dz;
+        if obstacles.iter().any(|q|{
+            let (x,z)=(q.0-a.0,q.1-a.1);
+            let k=((x*dx+z*dz)/len.max(1.0e-7)).clamp(0.,1.);
+            // A loaded legacy scene may begin in contact. Do not deepen
+            // it; otherwise require a real half-metre clearance throughout.
+            (x-k*dx).powi(2)+(z-k*dz).powi(2)<0.505f32.powi(2).min(x*x+z*z)-1e-6
+        }){return false;}
+        let n=(len.sqrt()/0.4).ceil().max(1.) as u32;let mut prev=a;
+        for k in 1..=n {let t=k as f32/n as f32;let p=(a.0+dx*t,a.1+dz*t);
+            if !self.pedestrian_surface(i,p,false)||!self.pedestrian_clear(prev,p)||!self.pedestrian_signal_open(prev,p){return false;}
+            prev=p;
+        }true
+    }
+
+    /// A small local grid gives enough corners to go around the *end* of
+    /// a line, not just left and right of the first person in it. Long
+    /// unblocked stretches still use their ordinary direct segment.
+    fn transfer_path(from:(f32,f32),ends:&[(f32,f32)],clear:impl Fn((f32,f32),(f32,f32))->bool)->Option<Vec<(f32,f32)>>{
+        #[cfg(test)] medical_transfer0112_tests::PATHS.with(|n|n.set(n.get()+1));
+        if let Some(&end)=ends.iter().find(|&&end|clear(from,end)){return Some(vec![end]);}
+        const N:usize=25;const HALF:i32=(N/2) as i32;const STEP:f32=0.55;
+        let mut parent=[u16::MAX;N*N];let mut queue=std::collections::VecDeque::new();
+        let k0=N*(N/2)+N/2;parent[k0]=k0 as u16;queue.push_back(k0);
+        let point=|k:usize|(from.0+((k%N) as i32-HALF) as f32*STEP,
+                              from.1+((k/N) as i32-HALF) as f32*STEP);
+        while let Some(k)=queue.pop_front(){
+            let pos=point(k);
+            if let Some(&end)=ends.iter().find(|&&end|k!=k0&&clear(pos,end)){
+                let mut path=vec![end];let mut u=k;
+                while u!=k0{path.push(point(u));u=parent[u] as usize;}
+                path.reverse();
+                // Skip intermediate corners only on a collision-free chord.
+                let mut path2=vec![];let mut a=from;let mut start=0;
+                while start<path.len(){
+                    let j=(start..path.len()).rev().find(|&j|clear(a,path[j])).unwrap_or(start);
+                    a=path[j];path2.push(a);start=j+1;
+                }
+                return Some(path2);
+            }
+            for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]{
+                let (x,z)=((k%N) as i32+dx,(k/N) as i32+dz);
+                if x<0||x>=N as i32||z<0||z>=N as i32{continue;}
+                let j=z as usize*N+x as usize;
+                if parent[j]==u16::MAX && clear(pos,point(j)){parent[j]=k as u16;queue.push_back(j);}
+            }
+        }None
+    }
+
+    fn medic_crowd_waypoint(&self,who:Handle,from:(f32,f32),to:(f32,f32))->Option<(f32,f32)>{
+        let dist=(from.0-to.0).hypot(from.1-to.1);
+        if !(0.45..=18.).contains(&dist){return None;}
+        let feet=self.medical_feet(from,dist+8.,&[who]);
+        if feet.len()<3{return None;}
+        let clear=|a,b|self.transfer_segment(slot(who),a,b,&feet);
+        if clear(from,to){return None;}
+        Self::transfer_path(from,&[to],clear).and_then(|p|p.first().copied())
+    }
+
+    /// Dense-pavement carry: both bearers and the patient keep their actual
+    /// pickup offsets. Routing the two people independently can put them on
+    /// opposite sides of a row and pull the patient straight through it.
+    /// Saved Work step 4 reuses this trip's existing waypoint vector.
+    fn carry_as_pair(&mut self,t:&mut Trip,crew:&mut [Hand],rear:(f32,f32))->bool{
+        if t.way.is_empty() && t.timer%30!=0 {return false;}
+        let Some(patient)=self.p(t.target)else{return false;};
+        let a=(patient.x,patient.z);let mut offs=[(0.,0.);3];
+        let mut ids=[slot(t.target);3];
+        for (k,w) in crew.iter().take(2).enumerate(){let p=&self.people[slot(w.who)];offs[k+1]=(p.x-a.0,p.z-a.1);ids[k+1]=slot(w.who);}
+        let dist=(a.0-rear.0).hypot(a.1-rear.1);
+        let radius=if t.way.is_empty(){(dist+10.).min(25.)}else{4.};
+        let near=self.medical_feet(a,radius,&[t.target,crew[0].who,crew[1].who]);
+        let clear=|from:(f32,f32),to:(f32,f32)|offs.iter().zip(ids).all(|(off,i)|{
+            self.transfer_segment(i,(from.0+off.0,from.1+off.1),(to.0+off.0,to.1+off.1),&near)
+        });
+        if t.way.is_empty() {
+            let (sin,cos)=t.yaw.sin_cos();
+            let mut ends=Vec::with_capacity(5);
+            if dist>12. {
+                ends.push((a.0+(rear.0-a.0)*8./dist,a.1+(rear.1-a.1)*8./dist));
+            }else{
+                for (across,back) in [(0.,0.),(0.,0.6),(0.7,0.85),(-0.7,0.85),(0.,1.1)]{
+                    ends.push((rear.0+cos*across-sin*back,rear.1-sin*across-cos*back));
+                }
+            }
+            let memo=crew[0].medical.get_or_insert_with(Default::default);
+            let direct=ends.iter().copied().find(|&end|clear(a,end));
+            if let Some(end)=direct {t.way=vec![end];t.next=0;memo.blocked=None;}
+            else {
+                // Unmoving people may seal the whole lane. Avoid an expensive
+                // identical search each retry. A changed crowd or newly clear
+                // straight corridor is noticed at the next 30-tick retry; a
+                // changed wall or car arrangement can force a fresh detour
+                // after at most another 120 ticks.
+                if memo.blocked.as_ref().is_some_and(|(feet,until)|*until>self.tick && *feet==near){return false;}
+                if let Some(path)=Self::transfer_path(a,&ends,clear){t.way=path;t.next=0;memo.blocked=None;}
+                else {memo.blocked=Some((near.clone(),self.tick.saturating_add(120)));}
+            }
+        }
+        let Some(&b)=t.way.get(t.next as usize)else{return false;};
+        let d=(b.0-a.0).hypot(b.1-a.1);let f=(WALK/d.max(1e-7)).min(1.);
+        let q=(a.0+(b.0-a.0)*f,a.1+(b.1-a.1)*f);
+        if !clear(a,q){t.way.clear();t.next=0;t.timer=0;return false;}
+        let now=self.tick;
+        for (j,&idx) in ids.iter().enumerate(){
+            let c=&mut self.people[idx];
+            if j!=0 {c.heading=(q.0-a.0).atan2(q.1-a.1);c.waited=0;}else{c.wake=now+4000;}
+            (c.x,c.z)=(q.0+offs[j].0,q.1+offs[j].1);
+        }
+        if let Some(body)=self.services.bodies.get_mut(&t.target){body.at=q;}
+        if d<=WALK {t.next+=1;}
+        if t.next as usize==t.way.len(){
+            t.way.clear();t.next=0;t.timer=29;
+            return (q.0-rear.0).hypot(q.1-rear.1)<=1.12;
+        }
+        false
+    }
+
     fn walk_bearer(&mut self, who: Handle, to: (f32, f32)) -> bool {
+        self.walk_bearer_impl(who,to,None)
+    }
+
+    fn walk_to_patient(&mut self,hand:&mut Hand,to:(f32,f32))->bool {
+        let Some(p)=self.p(hand.who)else{return false;};
+        let at=(p.x,p.z);
+        let mut hint=None;
+        if p.waited>=8 {
+            let memo=hand.medical.get_or_insert_with(Default::default);
+            let cached=memo.approach.and_then(|(end,via,until)|{
+                (until>self.tick && (end.0-to.0).hypot(end.1-to.1)<0.14
+                    && via.is_none_or(|q|(q.0-at.0).hypot(q.1-at.1)>0.18)).then_some(via)
+            });
+            hint=cached.unwrap_or_else(||{
+                let via=self.medic_crowd_waypoint(hand.who,at,to);
+                memo.approach=Some((to,via,self.tick.saturating_add(if via.is_some(){24}else{36})));
+                via
+            });
+        }
+        self.walk_bearer_impl(hand.who,to,hint)
+    }
+
+    fn walk_bearer_impl(&mut self, who: Handle, to:(f32,f32), hint:Option<(f32,f32)>) -> bool {
         let Some(p) = self.p(who) else { return false; };
         let i = slot(who);
         let from = (p.x, p.z);
         let remaining = (to.0 - from.0).hypot(to.1 - from.1);
         if remaining < 0.16 { self.people[i].waited=0; return true; }
-        let detour=self.service_walk_detour(i,to,false);
+        let detour=self.service_walk_detour(i,to,false).or(hint);
         let aim=detour.unwrap_or(to);
         let (dx, dz) = (aim.0 - from.0, aim.1 - from.1);
         let d = dx.hypot(dz);
@@ -2812,7 +3065,7 @@ impl World {
             };
             let mut there = true;
             for (w, q) in crew.iter_mut().zip(points) {
-                let arrived = self.walk_bearer(w.who, q);
+                let arrived = self.walk_to_patient(w,q);
                 if !arrived { w.step = 0; }
                 there &= arrived;
             }
@@ -2845,6 +3098,32 @@ impl World {
             }
             for w in crew.iter_mut() { (w.step, w.carry, w.t) = (6, STRETCHER, 0); }
             t.step = 1;
+            let crowd=if !indoor && self.p(h).is_some(){
+                let (dx,dz)=(rear.0-to.0,rear.1-to.1);let len2=dx*dx+dz*dz;
+                self.medical_feet(to,12.,&[h,crew[0].who,crew[1].who]).into_iter().filter(|q|{
+                    let k=(((q.0-to.0)*dx+(q.1-to.1)*dz)/len2.max(0.001)).clamp(0.,1.);
+                    (q.0-to.0-k*dx).hypot(q.1-to.1-k*dz)<2.4
+                }).take(3).count()==3
+            }else{false};
+            if crowd {
+                t.step=CROWD_CARRY;t.way.clear();t.next=0;t.timer=29;
+            }
+            return false;
+        }
+
+        if t.step==CROWD_CARRY {
+            if self.carry_as_pair(t,crew,rear){
+                t.way.clear();t.next=0;t.load=1;
+                for w in crew.iter_mut(){(w.step,w.carry)=(0,0);}
+                if medic{if let Some(c)=self.p_mut(h){c.state=State::Transit;}t.step=2;}
+                else{self.collected_body(h);}
+                return true;
+            }
+            // Keep the same patient and claim if all clear paths vanished
+            // during transfer. Retry the shared physical path after the
+            // queue moves, without reapplying treatment or moving the body.
+            let wake=self.tick.saturating_add(4000);
+            if let Some(c)=self.p_mut(t.target){c.wake=wake;}
             return false;
         }
 
@@ -2873,7 +3152,7 @@ impl World {
             return false;
         };
         let mut there = true;
-        for (w, q) in crew.iter_mut().zip(points) { there &= self.walk_bearer(w.who, q); }
+        for (w, q) in crew.iter_mut().zip(points) { there &= self.walk_bearer(w.who,q); }
         let n = crew.len().max(1) as f32;
         let mid = crew.iter().filter_map(|w| self.p(w.who)).fold((0.0, 0.0), |a, c| (a.0 + c.x / n, a.1 + c.z / n));
         let now = self.tick;
@@ -3362,6 +3641,146 @@ pub fn open_window(glass: u8, scar: u8) -> bool {
 #[cfg(test)]
 mod sidewalk_tests {
     use super::*;
+    fn parked_scene(duty:Duty,id:u32,road:u32,base:Handle,target:Handle,at:(f32,f32),yaw:f32)->Trip {
+        Trip{id,duty,phase:Work,base,target,crew:vec![],road,aim:at,way:vec![],next:0,x:at.0,z:at.1,yaw,
+            bay:0,load:0,timer:0,step:0,rounds:0,v:0.,wait:0}
+    }
+
+    #[test]
+    fn returning_ambulance_drives_past_parked_engine_and_delivers_its_patient(){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        w.cfg.auto_war=false;w.cfg.auto_growth=false;
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let clinic=w.place(HOSPITAL,52,21,1,1.).unwrap();
+        let home=w.place(crate::catalog::kind::HOUSE,31,21,1,1.).unwrap();
+        let road=w.map.idx(15,20).unwrap() as u32;
+        let (sx,sz)=w.map.center(road as usize);
+        let mut van=parked_scene(Medic,17,road,clinic,0,(sx,sz+KERB),std::f32::consts::FRAC_PI_2);
+        for k in 0..2{let i=w.spawn(1,25.,true,k+100).unwrap();w.people[i].state=State::Transit;
+            w.people[i].job=clinic;van.crew.push(Hand{who:w.ph(i),..Default::default()});}
+        let i=w.spawn(1,30.,true,88).unwrap();w.people[i].health=0.41;w.people[i].state=State::Transit;
+        van.target=w.ph(i);van.load=1;w.drive_back(&mut van);
+        assert_eq!(van.phase,Back);
+        let mid=w.b(home).unwrap().access;
+        let a=w.site(mid,w.b(home).unwrap().door).at(KERB,0.);
+        let fire=parked_scene(Fire,29,mid,clinic,home,a,std::f32::consts::FRAC_PI_2);
+        let mut min_gap=f32::MAX;let mut moved=0.;let mut arrived=false;
+        for _ in 0..1300 {
+            w.tick+=1;w.survey(std::slice::from_ref(&fire));
+            w.services.bays=vec![a];
+            let old=(van.x,van.z);let keep=w.advance_trip(&mut van);
+            let step=(van.x-old.0).hypot(van.z-old.1);
+            assert!(step<=World::speed(Medic)+0.001,"no teleport: {step}");
+            moved+=step;
+            let car=World::service_body(&van,(van.x,van.z),van.yaw);
+            let gap=rectangle_gap(&car,&w.services.cars[0]);min_gap=min_gap.min(gap);
+            assert!(gap>=-0.0002,"vehicle bodies overlap at {gap}");
+            if !keep {arrived=true;break;}
+        }
+        eprintln!("ambulance stops at {:?} vs engine {a:?}, phase {:?}, waited {}, ticks {}, moved {moved}, minimum gap {min_gap}",(van.x,van.z),van.phase,van.wait,van.timer);
+        assert!(arrived&&w.services.treated==1&&w.people[i].place==clinic&&w.people[i].act==Act::Heal,
+            "one parked parallel engine must not obstruct an entire usable driving lane");
+        assert!(moved>300.);
+    }
+
+
+    #[test]
+    fn loaded_legacy_lane_unblocks_two_parked_bays_with_checked_reverse(){
+        for duty in [Medic,Supply,Fire,Crane]{
+        for (vertical,dir) in [(false,1.),(false,-1.),(true,1.),(true,-1.)]{
+            let mut w=World::new(128,42);
+            w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+            w.cfg.auto_war=false;w.cfg.auto_growth=false;
+            let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+            let (cx,cz)=(32,32);
+            if vertical{w.draw_road(cx,10,cx,55);}else{w.draw_road(10,cz,55,cz);}
+            w.roads.rebuild(&w.map);
+            let clinic=if vertical{w.place(HOSPITAL,cx+1,48,1,1.).unwrap()}else{w.place(HOSPITAL,48,cz+1,1,1.).unwrap()};
+            let r=w.map.idx(cx,cz).unwrap();let ctr=w.map.center(r);
+            let f=if vertical{(0.,dir)}else{(dir,0.)};
+            let right=(-f.1,f.0);let yaw=angle(f);
+            let at=|a:f32,n:f32|(ctr.0+a*f.0+n*right.0,ctr.1+a*f.1+n*right.1);
+            let mut van=parked_scene(duty,11,r as u32,clinic,0,ctr,yaw);
+            let length=World::service_body(&van,ctr,yaw).body_half;
+            let start=-3.85-length-0.01; // bumpers separated by 1cm
+            let p=at(start,1.8);(van.x,van.z)=p;
+            van.phase=Back;van.wait=123;van.timer=900;
+            van.way=vec![at(-29.0,1.8),at(55.,1.8)];van.next=1;
+            let driver=w.spawn(1,27.,true,8).unwrap();w.people[driver].state=State::Transit;
+            van.crew.push(Hand{who:w.ph(driver),..Default::default()});
+            let patient=w.spawn(1,30.,true,51).unwrap();w.people[patient].state=State::Transit;
+            van.target=w.ph(patient);van.load=1;
+            let guard_at=at(start-length-3.49-1.1,-0.6);
+            let parked=[parked_scene(Fire,12,r as u32,clinic,0,at(0.,4.2),angle((-f.0,-f.1))),
+                        parked_scene(Fire,13,r as u32,clinic,0,at(14.,4.2),angle((-f.0,-f.1))),
+                        parked_scene(Supply,14,r as u32,clinic,0,guard_at,yaw),
+                        parked_scene(Morgue,15,r as u32,clinic,0,at(3.,-1.5),angle((-f.0,-f.1)))];
+            w.services.fleet.push(van);
+            let stored_way=w.services.fleet[0].way.clone();
+            let save=w.save();w=World::load(&save).unwrap();
+            assert_eq!(w.services.fleet[0].way,stored_way,"do not edit saved routes on load");
+            let mut van=w.services.fleet.pop().unwrap();
+            assert_eq!(van.wait,123);
+            w.survey(&parked);
+            // A moving unit in the next lane isn't a kerb-gap recovery signal.
+            w.services.bays=vec![at(40.,4.2)];
+            assert!(!w.recover_kerb_lane(&mut van));assert_eq!(van.way,stored_way);
+            assert_eq!((van.x,van.z),p);
+            // No backing onto a junction/crossing even with a parked engine.
+            let junction=w.map.idx(cx+right.0 as i32,cz+right.1 as i32).unwrap();
+            w.map.road[junction]=true;
+            w.services.bays=vec![at(0.,4.2),at(14.,4.2)];
+            assert!(!w.recover_kerb_lane(&mut van));assert_eq!(van.way,stored_way);
+            assert_eq!((van.x,van.z),p);w.map.road[junction]=false;
+            // The old ambulance's rear bumper must wait for a real pedestrian
+            // in the reverse clearance. The sharp old jam is not an override.
+            let walker=w.spawn(1,24.,true,61).unwrap();
+            w.people[walker].state=State::Possessed;w.people[walker].ride=Ride::Foot;
+            (w.people[walker].x,w.people[walker].z)=at(start-World::half(duty)-0.35,1.8);
+            if !w.movers.contains(&(walker as u32)){w.movers.push(walker as u32);}
+            w.index_pedestrians();w.survey(&parked);
+            for _ in 0..40{
+                assert!(!w.steer(&mut van,World::speed(duty)));
+                assert_eq!((van.x,van.z),p,"no backing through pedestrian");
+                assert_eq!(van.way,stored_way);
+            }
+            assert!(van.wait>123);
+            for _ in 0..32{
+                w.people[walker].x+=right.0*0.15;w.people[walker].z+=right.1*0.15;
+            }
+            w.index_pedestrians();
+            let mut arrived=false;let mut backed_up=false;let mut gap=f32::MAX;
+            let mut total=0.;
+            for _ in 0..1000{
+                w.tick+=1;w.survey(&parked);
+                w.services.bays=vec![at(0.,4.2),at(14.,4.2)];
+                let old=(van.x,van.z);
+                let prev_yaw=van.yaw;
+                let done=w.steer(&mut van,World::speed(duty));
+                let step=(van.x-old.0).hypot(van.z-old.1);total+=step;
+                if (van.x-old.0)*f.0+(van.z-old.1)*f.1 < -0.01{backed_up=true;assert!(step<=0.161);}
+                assert!(step<=1.701);
+                let lateral=(van.x-ctr.0)*right.0+(van.z-ctr.1)*right.1;
+                assert!(lateral>=1.49&&lateral<=1.81,"still inside the original driving half of the street");
+                for a in [0.25,0.5,0.75,1.]{
+                    let pose=World::service_body(&van,(old.0+(van.x-old.0)*a,old.1+(van.z-old.1)*a),prev_yaw+(van.yaw-prev_yaw)*a);
+                    let c=(pose.x-ctr.0)*right.0+(pose.z-ctr.1)*right.1;
+                    let extent=pose.body_half*(pose.sin*right.0+pose.cos*right.1).abs()
+                        +pose.width*(pose.cos*right.0-pose.sin*right.1).abs();
+                    assert!(c-extent>=-0.001,"chassis left its own lane: {}",c-extent);
+                    for obs in &w.services.cars{gap=gap.min(rectangle_gap(&pose,obs));}
+                }
+                assert!(gap>=-0.0002,"saved vehicle must move physically clear: {gap}");
+                if done {arrived=true;break;}
+            }
+            eprintln!("legacy {duty:?} vertical {vertical} dir {dir} arrived {arrived}, pose {:?}, waited {}, length {total:.2}, gap {gap:.4}",(van.x,van.z),van.wait);
+            assert!(arrived&&backed_up);
+            assert_eq!((van.x,van.z),at(55.,1.8));assert_eq!(van.load,1);assert_eq!(van.target,w.ph(patient));
+        }}
+    }
+
     #[test]
     fn working_loader_stops_for_police_and_resumes_when_clear(){
         let mut w=World::new(64,7);
@@ -4984,6 +5403,175 @@ mod civilian_roadworks99_tests {
         assert!(ticks.windows(2).all(|pair|pair[1]-pair[0]>=75));
         for _ in 0..2000{service_tick(&mut w);if w.services.fleet.iter().all(|t|t.duty!=RoadBuild){break;}}
         assert!(w.services.fleet.iter().all(|t|t.duty!=RoadBuild));
+    }
+
+}
+
+#[cfg(test)]
+mod medical_transfer0112_tests {
+    use super::*;
+    thread_local!{pub(super) static PATHS:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
+    // Neutral manually staged pavement. The other hurt resident and the
+    // waiting group may not be shifted or removed to make room.
+    fn medical_scene(offset:f32,count:usize,swapped:bool)->(World,Handle,usize,usize,Vec<usize>){
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let base=w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let home=w.place(HOUSE,30,21,1,1.).unwrap();
+        let at=w.door_approach(w.b(home).unwrap());let road=w.b(home).unwrap().access;let s=w.site(road,at);
+        let(x,z)=s.at(KERB,14.);
+        let mut crew=Vec::new();
+        for j in 0..2{
+            let i=w.spawn(1,25.,true,j+1).unwrap();let who=w.ph(i);
+            let q=s.at(6.5,12.+if swapped {1-j}else{j} as f32);
+            {let p=&mut w.people[i];(p.x,p.z)=q;p.state=State::Duty;p.ride=Ride::Foot;p.job=base;}
+            crew.push(Hand{who,..Hand::default()});
+        }
+        let patient=w.spawn(1,25.,true,4).unwrap();let target=w.ph(patient);
+        // The visually occupied entrance is the actual exit launch point.
+        {let p=&mut w.people[patient];(p.x,p.z)=at;p.state=State::Hurt;p.health=0.15;p.ride=Ride::Foot;p.wake=w.tick+10000;}
+        let mut blockers=vec![];
+        for j in 0..count{
+            let i=w.spawn(1,24.,true,20+j as u32).unwrap();let q=s.at(4.55+j as f32*0.61,offset);
+            assert!((q.0-at.0).hypot(q.1-at.1)>=0.5);
+            let p=&mut w.people[i];(p.x,p.z)=q;p.ride=Ride::Foot;
+            if j==0{p.state=State::Hurt;p.health=0.24;p.wake=w.tick+10000;}
+            else{p.state=State::Duty;}
+            blockers.push(i);
+        }
+        w.services.fleet.push(Trip{id:99,duty:Medic,phase:Work,base,target,crew,road,aim:at,way:vec![],next:0,x,z,yaw:angle(s.d),bay:2,load:0,timer:0,step:0,rounds:0,v:0.,wait:0});
+        (w,base,patient,blockers[0],blockers)
+    }
+
+    #[test]
+    fn real_bearers_extract_threshold_patient_around_occupied_pavement_and_return_to_clinic(){
+        // At 2m the old first-contact approach stalled. At 4 and 6m it
+        // lifted successfully but tried forever to straddle the queue.
+        for (along,count,swap) in [(2.,5,false),(4.,5,false),(6.,5,false),(6.,7,true)] {
+            let (mut w,base,i,second,blockers)=medical_scene(along,count,swap);
+            let target=w.ph(i);let h2=w.ph(second);
+            let original:Vec<_>=blockers.iter().map(|&j|(w.people[j].x,w.people[j].z)).collect();
+            let crew:Vec<_>=w.services.fleet[0].crew.iter().map(|h|slot(h.who)).collect();
+            let mut prev=(w.people[i].x,w.people[i].z);
+            let mut min_gap=f32::INFINITY;
+            let mut reloaded=false;let mut loaded=false;let mut load_tick=0;
+            PATHS.with(|n|n.set(0));
+            for t in 0..1800 {
+                w.tick+=1;w.index_pedestrians();w.update_services();
+                if !loaded{
+                    let trip=w.services.fleet.iter().find(|v|v.id==99).expect("no abandoned pickup");
+                    assert_eq!(trip.target,target);
+                    let p=&w.people[i];let now=(p.x,p.z);
+                    if trip.load==0 {
+                        assert!((now.0-prev.0).hypot(now.1-prev.1)<=WALK+0.003,"no remote lift");
+                    } else {
+                        // Transit residents follow the centre of the cab
+                        // only after the stretcher has reached its bumper.
+                        let (sin,cos)=trip.yaw.sin_cos();let r=World::half(Medic)+1.25;
+                        assert!((prev.0-trip.x+sin*r).hypot(prev.1-trip.z+cos*r)<=1.12+WALK+0.003);
+                        assert_eq!(now,(trip.x,trip.z));
+                    }
+                    prev=now;
+                    for (&j,&q) in blockers.iter().zip(&original) {
+                        let other=&w.people[j];assert_eq!((other.x,other.z),q);
+                        for idx in [i,crew[0],crew[1]] {
+                            let c=&w.people[idx];min_gap=min_gap.min((c.x-q.0).hypot(c.z-q.1));
+                        }
+                    }
+                    assert!(min_gap>=0.498,"patient and each bearer must remain physically clear: {min_gap}");
+                    loaded=trip.load==1;
+                    if loaded {load_tick=t;assert_eq!(p.state,State::Transit);}
+                    if !reloaded && trip.step==CROWD_CARRY && !trip.way.is_empty() {
+                        let way=trip.way.clone();let next=trip.next;
+                        let bytes=w.save();w=World::load(&bytes).unwrap();
+                        let recovered=w.services.fleet.iter().find(|t|t.id==99).unwrap();
+                        assert_eq!((recovered.step,recovered.next),(CROWD_CARRY,next));
+                        assert_eq!(recovered.way,way);
+                        assert_eq!((w.people[i].x,w.people[i].z),now);
+                        reloaded=true;
+                    }
+                }
+                if loaded && w.people[i].state==State::Inside && w.people[i].place==base && w.people[i].act==Act::Heal {break;}
+            }
+            assert!(loaded,"same patient physically loaded, along={along}");
+            assert!(reloaded);
+            assert_eq!(w.people[i].place,base);assert_eq!(w.people[i].act,Act::Heal);
+            assert_eq!(w.services.treated,1,"exactly one delivered patient");
+            assert_eq!(w.p(h2).unwrap().state,State::Hurt,"no substitute patient");
+            let plans=PATHS.with(|n|n.get());
+            eprintln!("row {along}/{count} swap={swap} loaded tick {load_tick}, min clearance {min_gap:.3}m, plans={plans}");
+            assert!(plans<30,"do not solve the bypass every tick");
+        }
+    }
+
+    #[test]
+    fn sealed_transfer_waits_with_one_claim_then_physically_loads_when_lane_reopens(){
+        let (mut w,base,i,_,_)=medical_scene(4.,5,false);
+        let h=w.ph(i);
+        for _ in 0..500{
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            if w.services.fleet.iter().any(|t|t.id==99 && t.step==4){break;}
+        }
+        assert!(w.services.fleet.iter().any(|t|t.id==99&&t.step==4));
+        // A stationary line crosses the entire local route to the bumper.
+        // No actor may move through it or abandon an already lifted patient.
+        let mut cordon=vec![];
+        for n in 0..61{
+            let j=w.spawn(1,25.,true,2000+n).unwrap();
+            let p=&mut w.people[j];p.state=State::Duty;p.ride=Ride::Foot;
+            (p.x,p.z)=(372.5,234.+n as f32*0.6);
+            cordon.push(j);
+        }
+        let health=w.people[i].health;
+        PATHS.with(|n|n.set(0));
+        for k in 0..3100 {
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            let t=w.services.fleet.iter().find(|t|t.id==99).expect("keep the occupied stretcher");
+            assert_eq!((t.target,t.phase,t.step,t.load),(h,Work,4,0));
+            assert_eq!(w.people[i].health,health);
+            assert_eq!(w.services.treated,0);
+            for &j in &cordon{
+                let person=&w.people[j];let c=&w.people[i];
+                assert!((person.x-c.x).hypot(person.z-c.z)>=0.499);
+            }
+            if k==1500{w=World::load(&w.save()).unwrap();}
+        }
+        let searches=PATHS.with(|n|n.get());
+        assert!(searches<=30,"stable sealed lane repeated too many searches: {searches}");
+        // Clear the walking lane. Opening it must release the same held
+        // stretcher, not require a new call or put the crew in the van.
+        for j in cordon {w.put_inside(j,base,Act::Work,10000);}
+        let mut loaded=false;
+        for _ in 0..1800{
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            loaded|=w.services.fleet.iter().any(|t|t.id==99&&t.target==h&&t.load==1);
+            if loaded&&w.people[i].state==State::Inside && w.people[i].act==Act::Heal{break;}
+        }
+        assert!(loaded);assert_eq!(w.people[i].place,base);
+        assert_eq!(w.services.treated,1);
+        eprintln!("3100 blocked ticks: {searches} planning attempts, recovered and delivered");
+    }
+
+    #[test]
+    fn stale_carry_cursor_on_reload_replans_from_actual_bearers(){
+        let (mut w,_,i,_,_)=medical_scene(2.,5,false);
+        let h=w.ph(i);
+        for _ in 0..500 {w.tick+=1;w.index_pedestrians();w.update_services();
+            if w.services.fleet.iter().any(|t|t.id==99&&t.step==CROWD_CARRY&&!t.way.is_empty()){break;}
+        }
+        let t=w.services.fleet.iter_mut().find(|t|t.id==99).unwrap();
+        assert_eq!(t.step,CROWD_CARRY);t.next=t.way.len() as u16;
+        let from=(w.people[i].x,w.people[i].z);
+        let mut w=World::load(&w.save()).unwrap();
+        let t=w.services.fleet.iter().find(|t|t.id==99).unwrap();
+        assert_eq!(t.step,CROWD_CARRY);assert_eq!(t.next,0);assert!(t.way.is_empty());
+        assert_eq!(from,(w.people[i].x,w.people[i].z));
+        for _ in 0..600{w.tick+=1;w.index_pedestrians();w.update_services();
+            if w.services.fleet.iter().any(|t|t.id==99&&t.target==h&&t.load==1){return;}
+        }
+        panic!("same real pickup must continue after a stale waypoint cursor");
     }
 
 }

@@ -5,9 +5,9 @@ import { digest, fixtures, damagedBuilding } from './wreck-perf.fixture.mjs';
 import {createHash} from 'node:crypto';
 import {withoutFarParapets} from './parapet-snapshot.fixture.mjs';
 
-const bundle=await rolldown({input:new URL('../web/src/bake.ts',import.meta.url).pathname});
+const bundle=await rolldown({input:'virtual:door-snapshots',plugins:[{name:'fixture',resolveId:id=>id==='virtual:door-snapshots'?id:null,load:id=>id==='virtual:door-snapshots'?['bake','interior'].map(f=>'export * from '+JSON.stringify(new URL('../web/src/'+f+'.ts',import.meta.url).pathname)).join(';'):null}]});
 const {output}=await bundle.generate({format:'esm'});
-const {bake}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
+const {bake,Interior}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
 
 // Only the flat opaque distant backing triangles are excluded. The digest
 // below protects every other old near, far and interior triangle byte-for-byte.
@@ -20,13 +20,29 @@ function withoutFarBackings(bytes){
   return Buffer.concat(parts);
 }
 
-test('visual mesh snapshots are deterministic after local facade trim and closed far-parapet changes',()=>{
+test('visual mesh snapshots are deterministic after local facade trim and closed far-parapet changes',t=>{
   // Concave floor outlines now use the same even/odd fill as local collision.
   // These snapshots include the intentionally changed surface triangles and omit
   // a decorative canopy only when its authored mounting face is absent.
   // 0.1.5: eliminate 62 phantom backing bays at originally open room/landing
   // boundaries. Coarse patch merging removes 28 triangles in total; independently
   // checked that the near/interior and all other far triangles remain identical.
+  // 0.1.12: when an existing interior doorway is blocked, keep its wood
+  // and jamb visible instead of filling it with a plain rectangular grid.
+  // Check the actual new pictures first; then suppress just that visual
+  // classification and verify every previous snapshot/digest below.
+  const actual=[
+    {sha:'d9a2fb25035d7fb728d41983427ad11f3b74616cf2cc14ef1a8260f658cd3816',bytes:2876928},
+    {sha:'3e3c8188925bfae00c866434d6901277b6b590a081b9a3db8c649589baf1c632',bytes:12844800},
+    {sha:'35cf5bd505ff86104094331a134bb004ded392a8f3224dd7c2aaa64ac87ca62a',bytes:7795776},
+    {sha:'1a1e2d30ddefefd22841cb40937d60794588e78ee1c6befe25c2f32371b3c75a',bytes:11458176},
+    {sha:'76913d09d2be789a19364baa773165448c86b943cb6b0c990bdb2ac86e21c3ad',bytes:2866944},
+    {sha:'f1dfc50057f522c921f0eff073b01fefadacee47a9239975bffc243f81a0a9f7',bytes:4540224},
+  ];
+  for(let i=0;i<fixtures.length;i++)assert.deepEqual(digest(bake,[fixtures[i]]),actual[i]);
+  const original=Interior.prototype.jammedLeaf;
+  t.after(()=>{Interior.prototype.jammedLeaf=original;});
+  Interior.prototype.jammedLeaf=()=>null;
   const expected=[
     {sha:'f82372605134472bf71e8f28fbac7f173d5ce2f926f556354d632b9c69b456bc',bytes:2861952},
     {sha:'efd95478cd133b1d554118f9a8dd6d53e767d9cafbcc4a9781f9ffe1226e15fa',bytes:12631296},

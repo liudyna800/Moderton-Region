@@ -1820,7 +1820,11 @@ impl World {
                                 .is_some_and(|&other| other != h)
                     })
             });
-            waiting_signal=on_street&&!self.vehicle_signal_open(at,next,(dx,dz));
+            // Reserve the junction at successful bumper entry. A car admitted
+            // on green must finish clearing even if amber begins before its
+            // centre reaches the junction. New arrivals still need green.
+            let committed = approach.is_some_and(|k| Some(k)==held && self.map.at(at.0,at.1)!=Some(k) && crate::signals::signalized(&self.map,k));
+            waiting_signal=on_street&&!committed&&!self.vehicle_signal_open(at,next,(dx,dz));
             blocked = waiting_signal || no_exit
                 || approach.is_some_and(|k| {
                     self.traffic
@@ -1837,9 +1841,9 @@ impl World {
                 if entering_lot {
                     self.traffic.rules.parking.insert(t.bay.lot, id);
                 }
-                if crossing != self.traffic.crossing.get(&h).copied() {
+                if approach != self.traffic.crossing.get(&h).copied() {
                     self.release_crossing(h);
-                    if let Some(k) = crossing {
+                    if let Some(k) = approach {
                         self.traffic.intersections.insert(k, h);
                         self.traffic.crossing.insert(h, k);
                     }

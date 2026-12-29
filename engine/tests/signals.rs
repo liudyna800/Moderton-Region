@@ -157,3 +157,43 @@ fn commuter_waits_before_zebra_when_exit_lane_is_blocked() {
     for _ in 0..75 {w.update_people();w.tick+=1;}
     assert!(w.traffic.vehicles[id].x>cx+8.42,"clear junction when space is available");
 }
+
+#[test]
+fn commuter_committed_on_green_clears_after_amber() {
+    use moderton_engine::{catalog::kind,map::terrain,traffic::{Owner,PARKING},types::Act};
+    let mut w=World::new(128,42);
+    w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+    let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+    w.cfg.auto_growth=false;w.cfg.auto_war=false;
+    w.draw_road(10,20,60,20);w.draw_road(30,10,30,30);w.roads.rebuild(&w.map);
+    let k=w.map.idx(30,20).unwrap();let (cx,_)=w.map.center(k);
+    let home=w.place(kind::HOUSE,21,21,1,1.).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.).unwrap();
+    let lot=w.place(PARKING,21,18,1,1.).unwrap();
+    w.place(PARKING,39,18,1,1.).unwrap();
+    let i=w.spawn(1,30.,true,1).unwrap();w.people[i].has_car=false;w.people[i].home=home;
+    w.put_inside(i,home,Act::Home,5000);
+    let h=w.ph(i);let id=w.add_vehicle(Owner::Citizen(h),lot).unwrap();
+    w.go(i,work,Act::Work);
+    for _ in 0..1000{
+        if w.is_road_trip(h)&&w.traffic.vehicles[id].x>cx-30.0{break;}
+        w.update_people();w.tick+=1;
+    }
+    assert!(w.is_road_trip(h));
+    let (x,z)=w.map.xz(k);let off=signal_phase(w.tick,x,z);
+    w.tick+=(SIGNAL_CYCLE+105-off)%SIGNAL_CYCLE;
+    for _ in 0..65{
+        if w.traffic.vehicles[id].x>cx-8.35{break;}
+        w.update_people();w.tick+=1;
+    }
+    let before=w.traffic.vehicles[id].x;
+    assert!(before>cx-8.42&&before<cx-6.0,"front committed, centre still outside: {}",before-cx);
+    let saved=w.save();
+    let mut loaded=World::load(&saved).unwrap();
+    assert_eq!(loaded.save(),saved,"bumper reservation must survive save and reload");
+    for world in [&mut w,&mut loaded] {
+        let off=signal_phase(world.tick,x,z);world.tick+=(SIGNAL_CYCLE+185-off)%SIGNAL_CYCLE;
+        for _ in 0..40 {world.update_people();world.tick+=1;}
+        assert!(world.traffic.vehicles[id].x>cx+6.0,"committed front must clear zebra, stopped at {}",world.traffic.vehicles[id].x-cx);
+    }
+}

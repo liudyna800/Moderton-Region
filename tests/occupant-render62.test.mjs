@@ -43,3 +43,29 @@ test('four indoor render batches preserve every submitted actor bit, and skip id
  lists[3].push(source(900,1));submit();assert.ok(batches[3].changed);verify(batches[3],lists[3]);
  console.log({groups:groups.length,residents:total,oldDrawsPerFrame:groups.length,newDrawsPerFrame:4,oldUploadsPerFrame:groups.length*2,newPausedUploadsPerFrame:uploads/60});
 });
+test('indoor motion change detection compares signed zero and NaN payloads bit-exactly',()=>{
+ const groups=[source(1,5,8),source(2,40,45),source(3,1)],b=new OccupantBatch();
+ const bits=new Uint32Array(groups[1].motion.buffer);
+ bits[3]=0x7fc00001;bits[159]=0x80000000;
+ pack(b,groups);assert.equal(b.changed,true);
+ pack(b,groups);assert.equal(b.changed,false);
+ // Float-valued Object.is equates distinct stored NaN payloads.
+ bits[3]=0x7fc00002;
+ pack(b,groups);assert.equal(b.changed,true);
+ const out=new Uint32Array(b.motion.buffer);
+ assert.equal(out[5*4+3],bits[3]);assert.equal(out[5*4+159],bits[159]);
+ pack(b,groups);assert.equal(b.changed,false);
+ bits[159]=0;
+ pack(b,groups);assert.equal(b.changed,true);
+ assert.equal(out[5*4+159],0);
+ // Validate final comparison words for every group size around boundary.
+ for(let count=1;count<=40;count++){
+  const g=source(5,count,count+2);pack(b,[g]);pack(b,[g]);assert.equal(b.changed,false);
+  g.words[count*7-1]^=1;pack(b,[g]);assert.equal(b.changed,true);
+  pack(b,[g]);assert.equal(b.changed,false);
+  g.motion[count*4-1]+=.125;pack(b,[g]);assert.equal(b.changed,true);
+  const raw=new Uint32Array(g.motion.buffer);raw[0]=0x7fc00001;pack(b,[g]);assert.equal(b.changed,true);
+  pack(b,[g]);assert.equal(b.changed,false);raw[0]^=1;pack(b,[g]);assert.equal(b.changed,true);
+  assert.equal(new Uint32Array(b.motion.buffer)[0],raw[0]);
+ }
+});

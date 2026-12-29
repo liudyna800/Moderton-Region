@@ -281,3 +281,16 @@ test('camera uses a coalesced final pan or pinch movement at pointer release',()
  fire('pointerup',1,100,100);
  assert.deepEqual(taps,[]);
 });
+
+test('small tap jitter does not pan or turn the camera and first deliberate drag is complete',()=>{
+ const {fire,camera,controls,taps}=fixture();controls.brush=null;
+ fire('pointerdown',1,100,100);fire('pointermove',1,102,101);fire('pointerup',1,103,101);
+ assert.deepEqual([camera.x,camera.z],[200,200],'a tap must not shift the map underneath the selection');
+ assert.equal(taps.length,1);
+ fire('pointerdown',2,100,100);fire('pointermove',2,102,100);fire('pointermove',2,106,100);fire('pointerup',2,110,100);
+ assert.equal(camera.x,195,'crossing the drag threshold retains the first motion and final release');
+ assert.equal(taps.length,1);
+ const c=new Camera();c.mode='free';c.lookYaw=.2;c.lookPitch=.1;controls.engine.camera=c;
+ fire('pointerdown',3,100,100);fire('pointermove',3,102,101);fire('pointerup',3,103,101);
+ assert.deepEqual([c.lookYaw,c.lookPitch],[.2,.1],'small stationary touch must not rotate free camera');
+});

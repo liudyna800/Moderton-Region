@@ -311,3 +311,31 @@ fn available_shop_job_is_not_missed_by_random_sampling() {
         w.b_mut(vacancy).unwrap().workers=cap;
     }
 }
+
+#[test]
+fn public_health_and_school_vacancies_are_not_missed() {
+    let mut w=World::new(128,58);
+    w.map.kind.fill(terrain::GRASS);
+    w.map.height.fill(4.0);
+    let country=w.add_country().unwrap();
+    w.found_city(country,64,64,0).unwrap();
+    w.draw_road(5,20,120,20);
+    let p=w.spawn(1,35.,true,3).unwrap();
+    let jobs:Vec<_>=(0..12).map(|j|w.place(if j%2==0 {kind::HOSPITAL}else{kind::SCHOOL},8+j*8,21,0,1.0).unwrap()).collect();
+    for &h in &jobs {
+        w.b_mut(h).unwrap().city=1;
+        let cap=w.def(w.b(h).unwrap()).jobs;
+        assert!(cap>0 && w.def(w.b(h).unwrap()).public);
+        w.b_mut(h).unwrap().workers=cap;
+    }
+    w.cities[0].stats.open_jobs=jobs.clone();
+    for &vacancy in &jobs {
+        let cap=w.b(vacancy).unwrap().workers;
+        w.b_mut(vacancy).unwrap().workers-=1;
+        w.find_job(p);
+        assert_eq!(w.people[p].job,vacancy,"a real public health or school vacancy must not be missed");
+        assert_eq!(w.b(vacancy).unwrap().workers,cap);
+        w.quit_job(p);
+        w.b_mut(vacancy).unwrap().workers=cap;
+    }
+}

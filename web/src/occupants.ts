@@ -273,6 +273,10 @@ export class Occupants {
           }else{p.path=[];p.local=undefined;p.cursor=undefined;}
           p.route=[];
           if(p.act!==act||newFlatDestination){const next=this.choose(id,act,0,info,j.floor);if(next&&next!==p.spot)this.send(p,next,id);}
+        } else if(was>1) {
+          // A cancelled ordinary departure must return from the actual
+          // hallway or stair position, even when its activity is unchanged.
+          this.recover(p,id,act,info,j);
         } else if(p.act!==act||newFlatDestination) {
           const next=this.choose(id,act,0,info,j.floor);
           if(next && next!==p.spot)this.send(p,next,id);

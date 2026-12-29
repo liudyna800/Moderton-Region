@@ -2268,12 +2268,13 @@ impl World {
             if self.try_hire_at(i,h) {return;}
         }
         // The cache is shared by admissions: previous workers may have
-        // filled most of the listed shops, cafés and consumer businesses.
+        // filled most of the listed civilian employers, including schools
+        // and hospitals.
         // If sampling missed a vacancy, check the remaining civilian jobs.
         let vacancy=self.cities[city.wrapping_sub(1) as usize].stats.open_jobs.iter().copied().find(|&h|{
             self.b(h).is_some_and(|b|{
                 let d=self.def(b);
-                b.city==city && (matches!(d.role,Role::Shop|Role::Meal)
+                b.city==city && (matches!(d.role,Role::Shop|Role::Meal|Role::School|Role::Hospital)
                     || d.role==Role::Producer && matches!(b.kind,kind::FARM|kind::FACTORY|kind::OFFICE)
                         && matches!(d.output as usize,FOOD|GOODS|SERVICE))
                     && self.job_vacant(h,b)

@@ -9,7 +9,7 @@ export class Controls {
   /** Release the HUD's captured contacts whenever camera input is reset. */
   onReset: () => void = () => {};
   private readonly keys = new Set<string>();
-  private readonly pointers = new Map<number, { x: number; y: number; button: number }>();
+  private readonly pointers = new Map<number, { x: number; y: number; startX: number; startY: number; button: number }>();
   /** While set, one finger or the left button paints instead of moving the view. */
   brush: ((u: number, v: number) => void) | null = null;
   /** Rise and descend buttons of the free camera, -1..1. */
@@ -34,7 +34,7 @@ export class Controls {
       engine.sound.unlock();
       c.setPointerCapture(e.pointerId);
       this.lockMove = 0;
-      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
+      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, button: e.button });
       if (this.pointers.size > 1) this.multiGesture = true;
       this.moved = this.multiGesture ? 99 : 0;
       this.beginPair();
@@ -174,7 +174,8 @@ export class Controls {
     // A resize can collapse the canvas while a contact is captured. End
     // that gesture instead of dividing by zero or painting outside the map.
     if (!(r.width > 0 && r.height > 0 && canvas.clientHeight > 0)) { this.reset(); return; }
-    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    let dx = e.clientX - p.x, dy = e.clientY - p.y;
+    const previousMoved = this.moved;
     p.x = e.clientX; p.y = e.clientY;
     this.moved += Math.abs(dx) + Math.abs(dy);
     if (this.pointers.size === 2) {
@@ -200,6 +201,13 @@ export class Controls {
       const u = (e.clientX - r.left) / r.width, v = (e.clientY - r.top) / r.height;
       if (u >= 0 && u <= 1 && v >= 0 && v <= 1) this.brush(u, v);
       return;
+    }
+    // A left-button tap must leave the map under the user's finger fixed.
+    // Once the gesture crosses the tap threshold, include the buffered
+    // displacement from its initial point (even if release coalesced it).
+    if (!this.multiGesture && p.button === 0 && previousMoved < 6) {
+      if (this.moved < 6) return;
+      dx = e.clientX - p.startX; dy = e.clientY - p.startY;
     }
     if (c.mode === 'person' || c.mode === 'free') return e.pointerType === 'touch' ? look(dx * 1.6, dy * 1.6) : look(dx, dy);
     if (p.button === 2 && c.mode === 'iso') {

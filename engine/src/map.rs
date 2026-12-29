@@ -161,7 +161,17 @@ impl Map {
         !self.is_water(i) && !self.road[i] && self.building[i] == 0 && !matches!(self.kind[i], ROCK | SNOW | RUBBLE)
     }
     pub fn road_mask(&self, i: usize) -> u8 {
-        (0..4).filter(|&d| self.step(i, d).is_some_and(|j| self.road[j])).fold(0, |m, d| m | 1 << d)
+        // Valid grid cells have four fixed neighbouring offsets. Compute
+        // row and column once instead of converting coordinates for each arm.
+        if i>=self.road.len() {
+            return (0..4).filter(|&d| self.step(i,d).is_some_and(|j|self.road[j])).fold(0,|m,d|m|1<<d);
+        }
+        let n=self.n;let x=i%n;
+        let north=i>=n&&self.road[i-n];
+        let east=x+1<n&&self.road[i+1];
+        let south=i+n<self.road.len()&&self.road[i+n];
+        let west=x>0&&self.road[i-1];
+        (north as u8)|((east as u8)<<1)|((south as u8)<<2)|((west as u8)<<3)
     }
     /// Marks the chunk of a cell (and of its neighbours sharing border data) for upload.
     pub fn touch(&mut self, i: usize) {
@@ -243,5 +253,27 @@ impl Map {
             }
         }
         None
+    }
+}
+
+
+#[cfg(test)]
+mod civilian_road_masks014_tests {
+    use super::*;
+    #[test]
+    fn exact_road_arm_masks_at_boundaries_and_edits(){
+        let mut map=Map::generate(256,7);
+        for i in 0..map.road.len(){map.road[i]=crate::rng::hash(i as u32)%3==0;}
+        let old=|i| (0..4).filter(|&d|map.step(i,d).is_some_and(|j|map.road[j])).fold(0u8,|mask,d|mask|1<<d);
+        let cells=map.road.len();
+        for i in 0..cells {assert_eq!(old(i),map.road_mask(i));}
+        assert_eq!(old(cells),map.road_mask(cells));
+        let mut baseline=Vec::new();let mut next=Vec::new();
+        for round in 0..6 {
+            let bench=|old_mode| {let t=std::time::Instant::now();let mut total=0u64;for k in 0..2_000_000 {let i=std::hint::black_box((k*7919)%cells);total+=if old_mode{old(i)}else{map.road_mask(i)} as u64;} (t.elapsed(),total)};
+            let (a,b)=if round%2==0{(bench(true),bench(false))}else{let b=bench(false);(bench(true),b)};
+            assert_eq!(a.1,b.1);baseline.push(a.0);next.push(b.0);
+        }
+        eprintln!("old {:?} new {:?}",baseline,next);
     }
 }

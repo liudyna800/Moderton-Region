@@ -654,7 +654,12 @@ impl World {
             },
             None => {
                 let at = self.map.at(self.people[i].x, self.people[i].z);
-                let path = at.and_then(|a| self.map.detour(a, road, 1, 2)).unwrap_or_default();
+                // No foot route means the car is not reachable. An empty
+                // route here would reserve a car and send its driver straight
+                // towards the parking entrance across the obstruction.
+                let Some(path) = at.and_then(|a| self.map.detour(a, road, 1, 2)) else {
+                    return false;
+                };
                 (0..path.len()).map(|i| self.corner(&path, i, 4.3)).collect()
             }
         };

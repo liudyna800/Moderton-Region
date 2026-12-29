@@ -135,3 +135,42 @@ test('an indoor camera waits for room placement instead of dropping to ground ze
   e.personCamera(0.016);
   assert.deepEqual(e.camera.eye, [51, 19.6, 81]);
 });
+
+test('a successful control acquisition remains usable when the following key lookup fails', async () => {
+  const e=engine();
+  e.command=async (...args)=>{assert.deepEqual(args,[12,8]);return 1;};
+  // The resident lookup succeeds and the command acquires the body, but
+  // the independent description of the house keys times out.
+  let calls=0;
+  e.describe=async()=>{if(++calls===1)return {state:'Moving'};throw new Error('temporary key lookup failure');};
+  assert.equal(await e.live(8,true),true);
+  assert.equal(e.camera.mode,'person');
+  assert.equal(e.controlling,true);
+  assert.deepEqual(e.keys,{home:0,job:0,flat:0},'unverified permissions stay closed');
+  assert.equal(e.pendingControl,false);
+  // The on-screen control toggle releases and reacquires the same body,
+  // making a fresh permission lookup instead of caching the failure.
+  const commands=[];
+  e.command=async(...args)=>{commands.push(args);return 1;};
+  e.describe=async()=>({home:22,job:23,flat:4});
+  await e.control(false);
+  assert.equal(e.controlling,false);
+  await e.control(true);
+  assert.equal(e.controlling,true);
+  assert.deepEqual(e.keys,{home:22,job:23,flat:4});
+  assert.deepEqual(commands,[[13,8],[12,8]]);
+});
+test('a delayed failed key lookup for prior control cannot reject the new view',async()=>{
+  const e=engine(); await e.live(8,false);
+  const pending=Promise.withResolvers();
+  e.command=async()=>1;e.describe=()=>pending.promise;
+  const old=e.control(true);
+  await Promise.resolve();
+  assert.equal(e.controlling,true);
+  e.setMode('pixel');
+  pending.reject(new Error('world changed'));
+  await old;
+  assert.equal(e.camera.mode,'pixel');
+  assert.equal(e.controlling,false);
+  assert.deepEqual(e.keys,{home:0,job:0,flat:0});
+});

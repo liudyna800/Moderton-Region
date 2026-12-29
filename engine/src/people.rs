@@ -966,6 +966,15 @@ impl World {
             }
             return;
         };
+        // A host can go to sleep or leave after an invitation was accepted.
+        // Cancel the now pointless visit before the guest walks across town,
+        // but let a guest already crossing a road reach the pavement first.
+        let p=&self.people[i];
+        if p.act==Act::Visit && !self.valid_visit(i,goal) && !self.pedestrian_roadway((p.x,p.z)) {
+            self.hosts.remove(&self.ph(i));
+            self.clear_destination(i);
+            return;
+        }
         // Park walks use an outdoor path instead of indoor arrive(), so
         // revalidate their destination here before starting or finishing
         // the stroll. A cancelled walk does not grant recreation credit.
@@ -2830,6 +2839,30 @@ mod route51_tests {
         assert_eq!((w.people[i].x,w.people[i].z),at);
         assert_eq!(w.admissions.incoming.get(&job).copied().unwrap_or(0),0,
             "player-controlled resident must no longer reserve the abandoned errand during this tick");
+    }
+
+    #[test]
+    fn visitor_cancels_unavailable_host_before_reaching_the_door() {
+        let(mut w,i)=fixture();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let home=w.place(kind::HOUSE,15,21,1,1.0).unwrap();
+        let destination=w.place(kind::HOUSE,39,21,1,1.0).unwrap();
+        let host=w.spawn(1,30.,true,11).unwrap();
+        w.people[host].home=destination;
+        w.put_inside(host,destination,Act::Home,5000);
+        w.people[i].home=home;w.people[i].has_car=false;
+        let start=w.door_approach(w.b(home).unwrap());
+        w.people[i].x=start.0;w.people[i].z=start.1;
+        w.hosts.insert(w.ph(i),w.ph(host));
+        w.go(i,destination,Act::Visit);
+        assert_eq!(w.people[i].goal,destination);
+        assert!(!w.pedestrian_roadway(start));
+        assert!((start.0-w.b(destination).unwrap().door.0).abs()>100.);
+        w.people[host].act=Act::Sleep;
+        w.advance(i);
+        assert_eq!(w.people[i].goal,0,"a guest must not walk the length of town to a sleeping host");
+        assert!(!w.hosts.contains_key(&w.ph(i)));
+        assert_eq!((w.people[i].x,w.people[i].z),start);
     }
 
     #[test]

@@ -504,3 +504,30 @@ fn spouse_can_use_nearby_family_car_when_own_car_is_far_away() {
     assert_eq!((w.traffic.vehicles[own_id].x,w.traffic.vehicles[own_id].z),before);
     assert_eq!(w.traffic.vehicles[shared_id].owner,Owner::Citizen(bh));
 }
+
+#[test]
+fn offstreet_resident_on_disconnected_land_must_not_reserve_car() {
+    let mut w=test_city();
+    let lot=w.place(PARKING,21,18,1,1.0).unwrap();
+    w.place(PARKING,39,18,1,1.0).unwrap();
+    let work=w.place(kind::OFFICE,39,21,1,1.0).unwrap();
+    let i=w.spawn(1,30.0,true,1).unwrap();
+    let h=w.ph(i);
+    let id=w.add_vehicle(Owner::Citizen(h),lot).unwrap();
+    // A person on a tiny ordinary island cannot reach the adjacent street.
+    let at=w.map.idx(21,25).unwrap();
+    for z in 24..=26 {for x in 20..=22 {
+        let j=w.map.idx(x,z).unwrap();
+        if j!=at {w.map.kind[j]=terrain::DEEP;}
+    }}
+    let (x,z)=w.map.center(at);
+    w.people[i].x=x;w.people[i].z=z;
+    assert!(w.map.detour(at,w.b(lot).unwrap().access as usize,1,2).is_none());
+    assert!(!w.start_drive(i,0,work,40),"must not reserve a vehicle that cannot be reached on foot");
+    assert_eq!(w.active_car(h),None);
+    assert!(w.traffic.vehicles[id].trip.is_none());
+    // Once an actual grassy foot route exists, the same trip is eligible.
+    let j=w.map.idx(21,24).unwrap();w.map.kind[j]=terrain::GRASS;
+    assert!(w.start_drive(i,0,work,40));
+    assert!(w.traffic.vehicles[id].trip.is_some());
+}

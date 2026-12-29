@@ -339,3 +339,25 @@ fn public_health_and_school_vacancies_are_not_missed() {
         w.b_mut(vacancy).unwrap().workers=cap;
     }
 }
+
+#[test]
+fn reassigned_public_worker_cannot_collect_an_old_shift_twice() {
+    let (mut w,_,_,_,p)=city();
+    let school=w.place(kind::SCHOOL,34,21,1,1.).unwrap();
+    let hospital=w.place(kind::HOSPITAL,44,21,1,1.).unwrap();
+    assert!(w.def(w.b(school).unwrap()).public);
+    w.people[p].job=hospital;
+    let wallet=w.people[p].money;
+    let treasury=w.cities[0].cash;
+    let money=w.total_money();
+    let skill=w.people[p].skill;
+    w.pay_shift(p,school);
+    assert_eq!(w.people[p].money,wallet,"old public shift must not pay reassigned employee");
+    assert_eq!(w.cities[0].cash,treasury);
+    assert_eq!(w.people[p].skill,skill);
+    assert_eq!(w.people[p].job,hospital);
+    assert_eq!(w.total_money(),money);
+    w.pay_shift(p,hospital);
+    assert!(w.people[p].money>wallet);
+    assert_eq!(w.people[p].job,hospital);
+}

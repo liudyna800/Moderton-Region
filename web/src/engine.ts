@@ -200,7 +200,10 @@ export class ModertonEngine {
     if (request !== this.controlRequest || worker !== this.worker || id !== this.followId) return;
     this.possessed = on && ok === 1;
     if (this.possessed) {
-      const keys = await this.describe(Subject.Citizen, id);
+      // The worker has already confirmed possession. A failed secondary
+      // lookup must not reject the camera action and leave the HUD in its
+      // previous mode. Without verified keys, keep private access closed.
+      const keys = await this.describe(Subject.Citizen, id).catch(() => null);
       if (request !== this.controlRequest || worker !== this.worker || id !== this.followId) return;
       this.keys = keys ?? { home: 0, job: 0, flat: 0 };
     }

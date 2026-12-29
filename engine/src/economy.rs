@@ -58,9 +58,11 @@ impl World {
     pub fn pay_shift(&mut self, i: usize, place: Handle) {
         let Some(b) = self.b(place) else { return };
         let (def, company, city, powered) = (self.def(b).clone(), b.company, b.city, b.powered);
-        // An old civilian shift can finish after its business went bankrupt.
+        // An old civilian shift can finish after employment changes.
         // It must not pay a former employee or revoke their new job.
-        if civilian_employer(&def) && self.people[i].job != place { return; }
+        let public_civic = def.public && matches!(def.role,
+            Role::Hospital | Role::School | Role::CityHall | Role::Depot | Role::Park);
+        if (civilian_employer(&def) || public_civic) && self.people[i].job != place { return; }
         let health = b.integrity();
         let skill = self.people[i].skill;
         let gross = WAGE * (0.6 + 0.4 * skill as f64);

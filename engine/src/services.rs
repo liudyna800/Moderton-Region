@@ -4882,6 +4882,42 @@ mod civilian_roadworks99_tests {
     }
 
     #[test]
+    fn road_crew_ignores_nearby_branch_across_unbridged_water(){
+        let (mut w,cells,_)=fixture(true);
+        assert!(w.cancel_roadwork(cells[0]));
+        // An ordinary river separates a nearby northern street from the
+        // staffed southern network. Both branches are valid city projects,
+        // but the parked southern crew cannot walk to the northern one.
+        for x in 0..w.map.n as i32 {
+            let k=w.map.idx(x,18).unwrap();
+            w.map.kind[k]=crate::map::terrain::DEEP;
+        }
+        w.draw_road(34,16,38,16);
+        w.roads.rebuild(&w.map);
+        let island=w.map.idx(39,16).unwrap();
+        w.map.city[island]=1;
+        let pending=std::iter::once(island).chain(cells.iter().copied()).map(|i|i as u32).collect();
+        assert!(w.queue_roadworks(1,pending));
+        assert_eq!(w.roadwork_call(1).unwrap().1,island as u32+1);
+        w.dispatch();
+        let first=w.services.fleet.iter().find(|t|t.duty==RoadBuild).unwrap();
+        let id=first.id;
+        assert_eq!(first.target,cells[0] as u32+1);
+        let mut done=0;
+        for _ in 0..5000 {
+            service_tick(&mut w);
+            let Some(t)=w.services.fleet.iter().find(|t|t.id==id) else {break;};
+            assert_ne!(t.target,island as u32+1,"parked crew is sent across the unbridged river");
+            done=cells.iter().filter(|&&c|w.map.road[c]).count();
+            if done==cells.len(){break;}
+        }
+        assert_eq!(done,cells.len(),"reachable cells must be built on the first outing");
+        assert!(w.roadworks_reserved(island)&&!w.map.road[island]);
+        let saved=w.save();
+        assert!(World::load(&saved).unwrap().save()==saved);
+    }
+
+    #[test]
     fn a_single_road_crew_builds_a_long_bent_segment_without_repeated_return_trips(){
         let (mut w,old,workers)=fixture(true);
         assert!(w.cancel_roadwork(old[0]));

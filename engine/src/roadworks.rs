@@ -118,10 +118,17 @@ impl World {
     pub fn nearby_roadwork_call(&self, city: u16, at: (f32, f32), range: f32) -> Option<Call> {
         if !self.roadwork_city_ok(city) { return None; }
         let project = self.roadworks.projects.get(&city)?;
+        let from = self.map.at(at.0, at.1)?;
         project.pending.iter().find_map(|&cell| {
             let aim = self.map.center(cell as usize);
             if (aim.0 - at.0).hypot(aim.1 - at.1) > range { return None; }
-            self.roadwork_access(city, cell as usize).map(|r| (city, cell + 1, r as u32, aim))
+            let road = self.roadwork_access(city, cell as usize)?;
+            // The van's radius is only a shortlist. A river or solid
+            // building may separate two nearby plots. Use the current
+            // physical map, not a road graph that can still be dirty from
+            // the cell the crew has just completed.
+            self.map.detour(from, cell as usize, 1, 2)?;
+            Some((city, cell + 1, road as u32, aim))
         })
     }
 

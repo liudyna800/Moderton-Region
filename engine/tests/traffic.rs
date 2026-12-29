@@ -531,3 +531,34 @@ fn offstreet_resident_on_disconnected_land_must_not_reserve_car() {
     assert!(w.start_drive(i,0,work,40));
     assert!(w.traffic.vehicles[id].trip.is_some());
 }
+
+#[test]
+fn resident_does_not_acquire_a_car_at_an_unreachable_parking_lot() {
+    let mut w=test_city();
+    // A normal river separates the home on the south bank from a lot
+    // within nominal walking distance on the north bank.
+    for x in 0..w.map.n as i32{
+        let k=w.map.idx(x,18).unwrap();
+        w.map.kind[k]=terrain::DEEP;
+    }
+    w.draw_road(10,17,60,17);
+    w.roads.rebuild(&w.map);
+    let home=w.place(kind::HOUSE,21,21,1,1.).unwrap();
+    let lot=w.place(PARKING,21,15,1,1.).unwrap();
+    let i=resident(&mut w,home);
+    let h=w.ph(i);
+    let (a,b)=(w.b(home).unwrap().access as usize,w.b(lot).unwrap().access as usize);
+    assert!(w.map.detour(a,b,1,2).is_none());
+    assert!(!w.settle_car(i),"resident must not be assigned a car across an unbridged river");
+    assert!(!w.people[i].has_car);
+    assert!(!w.traffic.owned.contains_key(&h));
+    assert!(w.traffic.vehicles.is_empty());
+    // The same ordinary lot becomes eligible after a real public bridge.
+    w.draw_road(25,17,25,20);
+    w.roads.rebuild(&w.map);
+    assert!(w.map.detour(a,b,1,2).is_some());
+    assert!(w.settle_car(i));
+    let id=w.traffic.owned[&h];
+    assert_eq!(w.traffic.vehicles[id].owner,Owner::Citizen(h));
+    assert_eq!(w.parking_count(lot),1);
+}

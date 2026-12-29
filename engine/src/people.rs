@@ -1003,6 +1003,26 @@ impl World {
         let mut left = look.speed;
         for _ in 0..5 {
             let leg = self.people[i].leg as usize;
+            // A one-cell route has no incoming or outgoing direction. Its
+            // generic waypoint is on the east side even for a north-facing
+            // entrance. If already on the entrance-side sidewalk, take the
+            // actual gate next rather than cross traffic and turn around.
+            // Keep the ordinary waypoint for people approaching from other
+            // cells or the opposite side; their crossing still needs steering.
+            let p=&self.people[i];
+            if leg==0&&p.ride==Ride::Foot&&p.path.len()==1 {
+                let cell=p.path[0] as usize;
+                if self.map.road[cell]&&self.map.at(p.x,p.z)==Some(cell)
+                    &&self.b(goal).is_some_and(|b|b.access as usize==cell&&{
+                        let (cx,cz)=self.map.center(cell);
+                        let (dx,dz)=DIRS[b.side as usize];
+                        (cx-p.x)*dx as f32+(cz-p.z)*dz as f32>=3.6
+                            &&!self.pedestrian_roadway((p.x,p.z))
+                    }){
+                    self.people[i].leg=1;
+                    continue;
+                }
+            }
             let on_road = leg < self.people[i].path.len();
             let last = leg > self.people[i].path.len();
             let (mut tx, mut tz) = if on_road {
@@ -1985,12 +2005,15 @@ impl World {
         let p=&self.people[i];
         let city=self.cities.get(p.city.checked_sub(1)? as usize)?;
         if city.stock[FOOD]<1.0 {return None;}
-        let price=city.price[FOOD] as f64;
+        let price=city.price[FOOD];
+        if !price.is_finite()||price<=0.0 {return None;}
         let money=p.money;
         let needs_groceries=p.meals<self.grocery_target(i);
         // A resident in a hurry or without a kitchen prefers a meal if
         // affordable. Save-minded households usually buy groceries instead.
-        let meal_first=money>60.0 && (p.home==0||p.hunger>=0.95||self.aim(i)!="money");
+        // Frontier residents keep their wealth-based venue preference, but
+        // reject the same empty or unaffordable baskets as established towns.
+        let meal_first=money>60.0 && (self.frontier||p.home==0||p.hunger>=0.95||self.aim(i)!="money");
         let order=if meal_first {[Role::Meal,Role::Shop]}else{[Role::Shop,Role::Meal]};
         for role in order {
             // The shopping task buys only up to the household's desired
@@ -1998,7 +2021,7 @@ impl World {
             // strands hungry residents in repeated empty grocery trips.
             if role==Role::Shop && !needs_groceries {continue;}
             let markup=if role==Role::Meal {2.2}else{1.25};
-            if money<price*markup*1.05 {continue;}
+            if money<(price*markup) as f64*1.05 {continue;}
             let to=self.pick(i,role);
             if to!=0 {return Some((to,if role==Role::Meal{Act::Eat}else{Act::Shop}));}
         }
@@ -2077,10 +2100,7 @@ impl World {
                 return self.go(i, home, act);
             }
             if age>=12.0 {
-                if self.frontier {
-                    let to=self.pick(i,if money>60.0 {Role::Meal}else{Role::Shop});
-                    if to!=0&&money>5.0 {return self.go(i,to,if money>60.0 {Act::Eat}else{Act::Shop});}
-                } else if let Some((to,act))=self.food_outing(i) {
+                if let Some((to,act))=self.food_outing(i) {
                     return self.go(i,to,act);
                 }
             }
@@ -2128,7 +2148,9 @@ impl World {
         // hunger is never delayed by the convenience schedule.
         let shop_time=8.0+self.schedule_fraction(i,0x6b1b_d17e,true)*11.0;
         let shop_ready=self.frontier||home==0||meals<=2||(!commute_soon&&hour>=shop_time);
-        let stocked=self.frontier||self.cities.get(city.wrapping_sub(1) as usize).is_some_and(|c|c.stock[FOOD]>=1.0&&money>=c.price[FOOD] as f64*1.25*1.05);
+        let stocked=self.cities.get(city.wrapping_sub(1) as usize).is_some_and(|c|
+            c.stock[FOOD]>=1.0 && c.price[FOOD].is_finite() && c.price[FOOD]>0.0
+            && money>=(c.price[FOOD]*1.25) as f64*1.05);
         if shop_ready && stocked && (meals as u32) < 4 + 3 * self.dependants(i) && age >= 14.0 && money > 5.0 && (7.0..22.0).contains(&hour) {
             let to = self.pick(i, Role::Shop);
             if to != 0 {
@@ -3038,5 +3060,91 @@ mod civilian_hospital_meal013_tests {
         assert_eq!(w.cities[0].stock[FOOD],20.);
         assert_eq!(w.cities[1].stock[FOOD],0.);
         assert_eq!(w.people[i].hunger,1.5);
+    }
+}
+
+#[cfg(test)]
+mod civilian_frontier_food015_tests {
+    use super::*;
+    use crate::map::terrain;
+
+    fn town() -> (World, usize, Handle, Handle, Handle) {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();
+        w.frontier=true;w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        w.found_city(country,84,84,0).unwrap();
+        // Only the three test venues below are relevant; do not start an
+        // unrelated builders' shift while evaluating civilian errands.
+        for b in &mut w.buildings {b.progress=1.0;}
+        w.cities[0].stats.open_jobs.clear();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        w.tick=12*w.hour_ticks();
+        let home=w.place(kind::HOUSE,20,21,1,1.).unwrap();
+        let shop=w.place(kind::SHOP,25,21,1,1.).unwrap();
+        let cafe=w.place(kind::RESTAURANT,32,21,1,1.).unwrap();
+        let i=w.spawn(1,35.,true,1).unwrap();
+        w.b_mut(home).unwrap().residents=1;
+        let start=w.map.center(w.b(shop).unwrap().access as usize);
+        let p=&mut w.people[i];
+        p.home=home;(p.x,p.z)=start;p.energy=0.85;p.joy=0.95;
+        p.money=50.;p.meals=14;p.hunger=1.2;
+        w.cities[0].stock[FOOD]=100.;w.cities[0].price[FOOD]=2.;
+        (w,i,home,shop,cafe)
+    }
+
+    #[test]
+    fn hungry_frontier_resident_returns_to_real_pantry_if_grocery_trip_is_impossible() {
+        for (meals,stock,price,wallet) in [(14,100.,2.,50.),(4,0.,2.,50.),(4,100.,8.,9.)] {
+            let (mut w,i,home,_,cafe)=town();
+            w.b_mut(cafe).unwrap().progress=0.5;
+            w.people[i].meals=meals;w.people[i].money=wallet;
+            w.cities[0].stock[FOOD]=stock;w.cities[0].price[FOOD]=price;
+            let mut w=World::load(&w.save()).unwrap();
+            let start=(w.people[i].x,w.people[i].z);
+            w.decide(i);
+            assert_eq!((w.people[i].goal,w.people[i].act),(home,Act::Eat),"a useless grocery trip delays a real meal: meals={meals} stock={stock} price={price} wallet={wallet}");
+            assert_eq!((w.people[i].x,w.people[i].z),start);
+            let mut ate=false;
+            for _ in 0..1600 {
+                w.tick+=1;w.update_people();
+                if w.people[i].meals<meals {
+                    assert_eq!(w.people[i].place,home);ate=true;break;
+                }
+            }
+            assert!(ate,"the resident actually completes a meal after walking home");
+            assert_eq!(w.cities[0].stock[FOOD],stock);
+            assert_eq!(w.people[i].money,wallet);
+            assert!(w.people[i].hunger<0.8);
+        }
+    }
+
+    #[test]
+    fn frontier_stock_up_only_when_food_is_for_sale_and_can_still_use_preferred_shops() {
+        for (stock,price,wallet) in [(0.,2.,50.),(100.,8.,9.)] {
+            let (mut w,i,_,shop,_)=town();
+            w.people[i].hunger=0.;w.people[i].meals=1;w.people[i].money=wallet;
+            w.cities[0].stock[FOOD]=stock;w.cities[0].price[FOOD]=price;
+            w.decide(i);
+            assert_ne!(w.people[i].goal,shop,"unavailable groceries must not trigger a stock-up trip");
+        }
+        let (mut w,i,_,shop,_)=town();
+        w.people[i].meals=1;w.people[i].hunger=0.;
+        w.decide(i);
+        assert_eq!((w.people[i].goal,w.people[i].act),(shop,Act::Shop));
+        let mut bought=false;
+        for _ in 0..900 {
+            w.tick+=1;w.update_people();
+            if w.people[i].meals>1 {bought=true;break;}
+        }
+        assert!(bought,"affordable groceries are actually purchased after arrival");
+        assert!(w.cities[0].stock[FOOD]<100.);
+        assert!(w.people[i].money<50.);
+        // The frontier's existing wealth preference still sends an adult
+        // who can afford a restaurant to an open cafe rather than a shop.
+        let (mut w,i,_,_,cafe)=town();
+        w.people[i].meals=1;w.people[i].money=100.;
+        w.decide(i);
+        assert_eq!((w.people[i].goal,w.people[i].act),(cafe,Act::Eat));
     }
 }

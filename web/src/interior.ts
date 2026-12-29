@@ -589,6 +589,12 @@ export class Interior {
     return f.doors[c] >> side & 1 ? 2 : 1;
   }
 
+  /** Whether the original room plan puts any partition or exterior wall here.
+   * Shared open-plan spans must not acquire a wall at a different visual LOD. */
+  plannedWall(c: number, y: number, side: number): boolean {
+    return this.planned(c, y) && this.edge(this.outline(y), c, y, side) !== 0;
+  }
+
   windowType(y: number, side: number): number {
     const s = this.b.style;
     return s === 5 ? 1 : (s === 3 || s === 4) && y === 0 && side === this.b.side ? 2 : 0;

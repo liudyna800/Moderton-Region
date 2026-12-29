@@ -337,8 +337,22 @@ impl World {
     /// Only inspect physical occupancy until the first clear candidate;
     /// city population seeding must not rescan every free stall.
     fn free_spawn_bay(&self,near:Handle)->Option<Bay>{
-        let clear=|bay:Bay|self.bay_layout(bay)
-            .is_some_and(|(point,yaw,_)|self.parked_position_clear(usize::MAX,point,yaw));
+        let from=self.b(near)?.access as usize;
+        // Distance alone is insufficient: the closest parking lot might
+        // be on another bank of an unbridged river. The usual connected
+        // road network is a cheap proof; for isolated streets and pending
+        // road edits, check the actual walkable terrain once per entrance.
+        let mut reachable=BTreeMap::new();
+        let mut clear=|bay:Bay|{
+            let Some(end)=self.bay_road(bay)else{return false;};
+            let connected=from==end || !self.roads.dirty
+                && self.roads.net.get(from).is_some_and(|&net|net!=0 && self.roads.net.get(end)==Some(&net));
+            if !connected && !*reachable.entry(end).or_insert_with(||self.map.detour(from,end,1,2).is_some()){
+                return false;
+            }
+            self.bay_layout(bay)
+                .is_some_and(|(point,yaw,_)|self.parked_position_clear(usize::MAX,point,yaw))
+        };
         for reach in [NEAR,REACH]{
             let candidates=self.bays_within(near,None,reach);
             if let Some((_,bay))=candidates.iter().find(|(_,b)|b.lot==near&&clear(*b))

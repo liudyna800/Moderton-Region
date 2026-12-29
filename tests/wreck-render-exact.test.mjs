@@ -9,28 +9,47 @@ const bundle=await rolldown({input:new URL('../web/src/bake.ts',import.meta.url)
 const {output}=await bundle.generate({format:'esm'});
 const {bake}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
 
+// Only the flat opaque distant backing triangles are excluded. The digest
+// below protects every other old near, far and interior triangle byte-for-byte.
+function withoutFarBackings(bytes){
+  const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),parts=[];
+  for(let o=0;o<bytes.length;o+=96){
+    if((d.getUint8(o+19)&31)!==4||(d.getUint32(o+16,true)&0xffffff)!==0x575d62||d.getInt8(o+13)!==0)
+      parts.push(bytes.subarray(o,o+96));
+  }
+  return Buffer.concat(parts);
+}
+
 test('visual mesh snapshots are deterministic after local facade trim and closed far-parapet changes',()=>{
   // Concave floor outlines now use the same even/odd fill as local collision.
   // These snapshots include the intentionally changed surface triangles and omit
   // a decorative canopy only when its authored mounting face is absent.
+  // 0.1.5: eliminate 62 phantom backing bays at originally open room/landing
+  // boundaries. Coarse patch merging removes 28 triangles in total; independently
+  // checked that the near/interior and all other far triangles remain identical.
   const expected=[
-    {sha:'d99064de062517799a0b5ff9033ccf281335e33df3f1f92430e1244ce75bf9c1',bytes:2862528},
-    {sha:'d52df0742515d70bd28eef7880c1fb388d91c95d543348659591c3fbc8dae148',bytes:12631680},
-    {sha:'c474389675cff7184296b8ee64f41437f08ab4d104c8bbd08e6d89b844e2a617',bytes:7696128},
-    {sha:'02359b4f5ff203b83e1e73301bc954a9841a9e5391c5c30ffd6e16b909aaa9e1',bytes:11398464},
-    {sha:'890a6242605ac9c976be9922fe54390d3527b00a91a383f1d61dee8068d86612',bytes:2781120},
-    {sha:'fb6c994780b034bded9db4e3d26e862718d2d6eeb9948b85b729217e3fc4d310',bytes:4382400},
+    {sha:'f82372605134472bf71e8f28fbac7f173d5ce2f926f556354d632b9c69b456bc',bytes:2861952},
+    {sha:'efd95478cd133b1d554118f9a8dd6d53e767d9cafbcc4a9781f9ffe1226e15fa',bytes:12631296},
+    {sha:'2e7d556ca4718e3888724d89729efe47d4122e11ecea79c6b49c05e40d45d7aa',bytes:7695744},
+    {sha:'dea23c483dcf6590e1cea1594e71d46f4c801d46a96e1b91f60d04613e96090b',bytes:11398272},
+    {sha:'58c64212eaa419e01118fa21a458a9a5b2612d9fdbe7c83cdd4e388c982ca78d',bytes:2780544},
+    {sha:'a269351ca5eec6c8b42ce24b069886b4cbb2b1e258671cc181259a3784a648b7',bytes:4381824},
   ];
   for(let i=0;i<fixtures.length;i++)assert.deepEqual(digest(bake,[fixtures[i]]),expected[i]);
-  const combined={sha:'2c135193cb37a3e1b1fbf66a099e7a7549e2a70f56dabc75fed33cf8a3c252ca',bytes:41752320};
+  const combined={sha:'47df90ace1f2bd1490bbe76f81e0f91d546829e4e2fbf03a5a078896af80048c',bytes:41749632};
   assert.deepEqual(digest(bake,fixtures),combined,'the caches must not change later builds');
-  // Keep the original 0.0.71 byte digest of all near and interior geometry
-  // and far geometry excluding only the old parapet triangles.
-  const stable=createHash('sha256');let bytes=0;
+  // Protect the new backing layout (excluding old parapet differences) and,
+  // independently, all original geometry other than those two LOD features.
+  const stable=createHash('sha256'),preserved=createHash('sha256');let bytes=0,preservedBytes=0;
   for(const fixture of fixtures){
     const b=damagedBuilding(...fixture),r=bake({id:1,b,shell:true,rooms:true});
-    for(const data of [r.near,withoutFarParapets(r.far,b),r.wreck]){stable.update(data);bytes+=data.length;}
+    const far=withoutFarParapets(r.far,b);
+    for(const data of [r.near,far,r.wreck]){stable.update(data);bytes+=data.length;}
+    for(const data of [r.near,withoutFarBackings(far),r.wreck]){preserved.update(data);preservedBytes+=data.length;}
   }
-  assert.equal(stable.digest('hex'),'3bb7efd5dce7dc17af62fa7d6edd5b19abd0f6604b11a1877c097d89f25a652e');
-  assert.equal(bytes,41736960);
+  assert.equal(stable.digest('hex'),'654fb81393dd2af9c1dc4d9bdea56f09ba5e785d239401e4456ed1b85e98d682');
+  assert.equal(bytes,41734272);
+  // This digest was produced independently on the untouched 0.1.4 checkout.
+  assert.equal(preserved.digest('hex'),'48ba20264eb86ec6d1d371c22930ef0b45ca5e712d377944a505e644a6efd420');
+  assert.equal(preservedBytes,41703744);
 });

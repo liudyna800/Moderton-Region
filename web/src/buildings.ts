@@ -129,6 +129,9 @@ export function writeBuilding(m: MeshWriter, b: Building, far: boolean): void {
     // A missing neighbour in the plan is the only place a facade can exist.
     const beside = at(x + dx, y, z + dz) & 129;
     if (!(v & 1) || beside && !(far && beside === 128)) return -1;
+    // Distant backing is an approximation of an existing wall only, never a
+    // new opaque partition splitting an originally open room or stair landing.
+    if (far && beside === 128 && inside && !inside.plannedWall(z * nx + x, y, side)) return -1;
     // Rooms are not drawn from afar: an empty dark opening instead.
     if (far && (beside || inside?.breached(z * nx + x, y, side))) return OPENING;
     if ((b.scars[y * layer + z * nx + x] & (4 << side)) && (v >> 3 & 15) === 15) return far ? OPENING : 256 + j * 512 + 128;

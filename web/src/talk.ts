@@ -1,7 +1,7 @@
 import { hash } from './math';
 
 /** What is known about a speaker; the same words the core uses. */
-export interface Speaker { name: string; age: number; aim: string; act: string; joy: number; hunger: number; health: number; job: number; spouse: number; children: number; vehicle: number; flat: number; friends: number[]; shift: number; night?: boolean }
+export interface Speaker { name: string; age: number; aim: string; act: string; joy: number; hunger: number; health: number; job: number; spouse: number; children: number; vehicle: number; home: number; flat: number; friends: number[]; shift: number; night?: boolean }
 
 /*
  * Prepared speech. `{a|b}` gives several phrases, every one of them is complete on its own.
@@ -163,7 +163,7 @@ export function answer(topic: Topic, p: Speaker, facts: { job: string; family: s
     case 'greet': return p.health < 0.5 ? 'Плохо мне, нужен врач.' : p.hunger > 1 ? 'Очень есть хочется, иду искать еду.' : p.joy < 0.35 ? pick(['Грустно мне в последнее время.', 'Бывало и лучше.', 'Честно? Невесело.'], seed) : pick(['Всё хорошо, спасибо!', 'Отлично, а у тебя?', 'Нормально, живу потихоньку.', 'Не жалуюсь.'], seed);
     case 'work': return p.age < 18 ? 'Мне ещё рано, я учусь.' : p.age >= 65 ? 'Я уже на пенсии, отдыхаю.' : p.job ? `Моё место работы: ${facts.job.toLowerCase()}. Смена с ${at(p.shift)} до ${at(p.shift + 8)}.` : 'Пока без работы, ищу место.';
     case 'family': return facts.family ? `Моя семья: ${facts.family}.${p.children ? ` Детей: ${p.children}.` : ''}` : 'Живу без семьи, но надеюсь это изменить.';
-    case 'home': return p.flat ? `Моя квартира №${p.flat}. ${tail}` : 'С жильём пока трудно.';
+    case 'home': return p.flat ? `Моя квартира №${p.flat}. ${tail}` : p.home ? 'У меня есть жильё.' : 'С жильём пока трудно.';
     case 'plans': return `Моя цель: ${facts.aim}.`;
     case 'friends': return facts.friends ? `Мои друзья: ${facts.friends}. Ходим друг к другу в гости.` : 'Друзей пока нет.';
     default: return tail;

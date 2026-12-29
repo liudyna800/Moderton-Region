@@ -216,7 +216,16 @@ export class Occupants {
           else if(!j.phase){const next=this.choose(id,act,0,info,j.floor);if(next)this.send(p,next,id);}
         }
         if(j.phase) {
-          if(was&&was!==j.phase&&p.cursor){p.cursor.yield=undefined;p.cursor.blocked=undefined;}
+          if(was&&was!==j.phase&&p.cursor){
+            const c=p.cursor;c.yield=undefined;c.blocked=undefined;
+            if((was===1)!==(j.phase===1)){
+              // A detour and its lane were planned for the old direction.
+              // Reverse the local coordinate convention, but keep the
+              // actual position and route fraction unchanged.
+              c.offset=-c.offset;c.detour=undefined;c.detourFraction=undefined;c.detourOffset=undefined;
+              c.laneChoice=undefined;c.laneUntil=undefined;c.waiting=0;c.retry=undefined;
+            }
+          }
           if(!was || !p.route.length || changed) {
             const route=!was && j.phase!==1 && p.path.length ? this.doorRouteAt(p) : this.doorRoute(p.spot);
             if(route.length&&route!==p.route){p.route=route;p.cursor={route,fraction:j.phase===1?j.from:1,tick,offset:0};}

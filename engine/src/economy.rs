@@ -221,6 +221,14 @@ impl World {
         if k >= self.cities.len() || self.defs[kind as usize].public {
             return;
         }
+        // Reserve a registry slot before issuing capital. At capacity,
+        // repeated attempts to open a business must not debit the treasury
+        // for a company which cannot be registered.
+        let id = match self.companies.iter().position(|c| !c.alive) {
+            Some(id) => id,
+            None if self.companies.len() < 60_000 => self.companies.len(),
+            None => return,
+        };
         // Start capital: a city loan counted as part of the money supply.
         let country = self.cities[k].country;
         let jobs = self.defs[kind as usize].jobs as f64;
@@ -238,17 +246,11 @@ impl World {
             kind,
             buildings: vec![h],
         };
-        let id = match self.companies.iter().position(|c| !c.alive) {
-            Some(id) => {
-                self.companies[id] = firm;
-                id
-            }
-            None if self.companies.len() < 60_000 => {
-                self.companies.push(firm);
-                self.companies.len() - 1
-            }
-            None => return,
-        };
+        if id == self.companies.len() {
+            self.companies.push(firm);
+        } else {
+            self.companies[id] = firm;
+        }
         self.buildings[building].company = id as u16 + 1;
         let (x, z) = self.center_of(building);
         self.emit(Event::CompanyFounded, x, 0.0, z, id as f32, 0.0, 0.0);

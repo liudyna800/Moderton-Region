@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {rolldown} from 'rolldown';
 const base=new URL('../web/src/',import.meta.url);
-const b=await rolldown({input:'virtual:indoor-traffic',plugins:[{name:'indoor-test',resolveId(id){if(id==='virtual:indoor-traffic')return id;},load(id){if(id==='virtual:indoor-traffic')return ['occupants','interior','indoor-traffic'].map(f=>'export * from '+JSON.stringify(new URL(f+'.ts',base).pathname)).join(';');}}]});
+const b=await rolldown({input:'virtual:indoor-traffic',plugins:[{name:'indoor-test',resolveId(id){if(id==='virtual:indoor-traffic')return id;},load(id){if(id==='virtual:indoor-traffic')return ['occupants','interior','indoor-traffic','indoor-motion'].map(f=>'export * from '+JSON.stringify(new URL(f+'.ts',base).pathname)).join(';');}}]});
 const {output}=await b.generate({format:'esm'});
-const {Occupants,Interior,IndoorTraffic}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
+const {Occupants,Interior,IndoorTraffic,sampleRoute}=await import('data:text/javascript;base64,'+Buffer.from(output[0].code).toString('base64'));
 function building(style,w,d,floors){const n=w*d*4*floors;return {slot:12,handle:12,kind:style,style,x:4,z:6,w,d,floors,side:0,seed:384,y:2,progress:1,integrity:1,modules:new Uint8Array(n).fill(1),glass:new Uint8Array(n),scars:new Uint8Array(n)};}
 
 test('spatial sweep blocks walking through resting bodies, without blocking different floors',()=>{
@@ -352,4 +352,46 @@ test('a queued arrival whose ordinary visit ends outside never walks back to the
   assert.ok(maxStep<.4);
   assert.ok(Math.hypot(p.x-entrance[0],p.z-entrance[2])<.05);
  }
+});
+
+test('a visitor turning back abandons the forward detour instead of walking farther into the building',()=>{
+ const b=building(1,2,2,3),i=Interior.of(b),g=new Occupants();
+ const arrival=Uint32Array.of(100,11,0,b.slot+1,1,0,300,0,2,101,8,0,b.slot+1,0,0,0,0,0);
+ g.sync(b,arrival,0);
+ const p=g.people.get(100),other=g.people.get(101);
+ Object.assign(other,{x:0,y:0,z:0});
+ let candidate;
+ for(let f=.03;f<.9;f+=.005){
+  const at=sampleRoute(p.route,f),[x,y,z]=at.point,cell=i.cellAt(x,z);
+  if(at.leaf||cell<0||cell===i.stairs||Math.abs(y-b.y-Math.round((y-b.y)/3)*3)>.08)continue;
+  for(const off of [.4,-.4]){
+   const nx=x+Math.cos(at.heading)*off,nz=z-Math.sin(at.heading)*off;
+   if(i.cellAt(nx,nz)!==cell||!i.clearStanding(nx,nz,y))continue;
+   Object.assign(p,{x:nx,y,z:nz,cursor:{route:p.route,fraction:f,tick:100,offset:off}});
+   g.traffic.reset(g.people);
+   const d=g.routeDetour(100,p,p.route,1,false);
+   if(d&&d.fraction>f+.001){candidate=d;break;}
+  }
+  if(candidate)break;
+ }
+ assert.ok(candidate,'actual safe detour in an ordinary apartment corridor');
+ const c=p.cursor,oldOffset=c.offset,from=[p.x,p.y,p.z];
+ Object.assign(c,{detour:candidate.path,detourFraction:candidate.fraction,detourOffset:candidate.offset,laneChoice:oldOffset,laneUntil:150});
+ const exit=arrival.slice();exit[4]=2;exit[5]=100;exit[6]=400;
+ new Float32Array(exit.buffer)[7]=c.fraction;
+ g.sync(b,exit,100,false);
+ assert.deepEqual([p.x,p.y,p.z],from,'changing direction never changes the position');
+ assert.equal(c.detour,undefined,'old forward detour must be discarded');
+ assert.equal(c.detourFraction,undefined);
+ assert.equal(c.detourOffset,undefined);
+ assert.equal(c.laneChoice,undefined);
+ assert.equal(c.offset,-oldOffset,'lateral offset changes sign with the reversed heading');
+ let max=0;
+ for(let t=101;t<=500;t++){
+  const before=[p.x,p.y,p.z];g.update(.1,t);
+  max=Math.max(max,Math.hypot(p.x-before[0],p.y-before[1],p.z-before[2]));
+ }
+ assert.ok(max<.4,'reversal proceeds at walking speed');
+ const entrance=g.entrance()[0];
+ assert.ok(Math.hypot(p.x-entrance[0],p.y-entrance[1],p.z-entrance[2])<.05,'visitor reaches exterior');
 });

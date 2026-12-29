@@ -132,3 +132,19 @@ test('free-camera keyboard flight follows a look turn delivered before the next 
  const expected=[before[0]-step,before[1]+Math.sin(.2)*step,before[2]+Math.cos(.2)*step];
  for(let i=0;i<3;i++)assert.ok(Math.abs(camera.eye[i]-expected[i])<1e-8,'flight axis '+i);
 });
+
+test('a drag ending before a pointermove event is delivered cannot become a map tap',()=>{
+ const {fire,taps}=fixture();
+ fire('pointerdown',1,100,100);
+ // A busy browser can deliver the release at a new coordinate while
+ // omitting the intervening pointermove. Do not select/build at release.
+ fire('pointerup',1,200,100);
+ assert.equal(taps.length,0);
+ fire('pointerdown',2,100,100);
+ fire('pointermove',2,102,100);
+ fire('pointerup',2,106,100);
+ assert.equal(taps.length,0,'total path includes the final segment');
+ fire('pointerdown',3,100,100);
+ fire('pointerup',3,102,101);
+ assert.deepEqual(taps,[[102/400,101/400]],'small tap jitter still selects');
+});

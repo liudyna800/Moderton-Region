@@ -42,3 +42,15 @@ test('speech has one synchronized speaker, stops at the real end, and does not r
  assert.equal(conversationLine(end,s,end),-1);
  assert.equal(conversationLine(s+999,s,s+1000),-1,'no stale or looping script after the last line');
 });
+
+test('residents with an assigned house but no numbered apartment do not claim to be homeless',async()=>{
+ const out=await build({configFile:false,logLevel:'silent',build:{write:false,lib:{entry:'web/src/talk.ts',formats:['es']}}});
+ const code=(Array.isArray(out)?out[0]:out).output[0].code;
+ const {answer}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+ const p={name:'Анна',age:30,aim:'home',act:'Home',joy:.8,hunger:.1,health:1,job:0,spouse:0,children:0,vehicle:0,home:1048599,flat:0,friends:[],shift:8};
+ const facts={job:'',family:'',friends:'',aim:'жить спокойно'};
+ assert.match(answer('home',p,facts,42),/дом|жильё/);
+ assert.doesNotMatch(answer('home',p,facts,42),/трудно|квартира №0/i);
+ assert.match(answer('home',{...p,home:0},facts,42),/трудно/);
+ assert.match(answer('home',{...p,flat:3},facts,42),/№3/);
+});

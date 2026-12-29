@@ -45,6 +45,10 @@ export class Controls {
       const p = this.pointers.get(e.pointerId);
       // A late lostpointercapture for a released finger is not a new gesture.
       if (!p) return;
+      // A release can carry the final movement without a preceding
+      // pointermove (e.g. a coalesced drag on a busy browser).
+      if (e.type === 'pointerup' && document.pointerLockElement !== c)
+        this.moved += Math.abs(e.clientX - p.x) + Math.abs(e.clientY - p.y);
       this.pointers.delete(e.pointerId);
       if (this.pointers.size === 0) this.multiGesture = false;
       this.beginPair();

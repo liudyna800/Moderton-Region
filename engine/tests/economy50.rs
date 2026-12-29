@@ -144,3 +144,38 @@ fn civilian_shops_and_cafes_pay_for_available_electricity_only() {
     }
     assert!((loaded.total_money()-w.total_money()).abs()<1e-7);
 }
+
+#[test]
+fn full_company_registry_does_not_withdraw_unallocated_startup_capital() {
+    let (mut w,shop,cafe,_,p)=city();
+    w.found_company(moderton_engine::types::slot(shop),w.ph(p));
+    let mut placeholder=w.companies[0].clone();
+    placeholder.cash=0.;
+    placeholder.buildings.clear();
+    // A city region at the company registry limit. Existing companies have
+    // no assets to transfer: an unallocated launch must not issue a loan.
+    w.companies.resize(60_000,placeholder);
+    let country=w.cities[0].country as usize;
+    for treasury in [5000.,0.] {
+        w.countries[country].cash=treasury;
+        let money=w.total_money();
+        let minted=w.minted;
+        for _ in 0..2 {
+            w.found_company(moderton_engine::types::slot(cafe),w.ph(p));
+            assert_eq!(w.b(cafe).unwrap().company,0);
+            assert_eq!(w.total_money(),money);
+            assert_eq!(w.minted,minted,"registry rejection must not create unfunded money");
+            assert_eq!(w.countries[country].cash,treasury);
+        }
+    }
+    let money=w.total_money();
+    let minted=w.minted;
+    // Reusing a legitimately released slot should still fund the new shop.
+    w.companies[30_001].alive=false;
+    w.found_company(moderton_engine::types::slot(cafe),w.ph(p));
+    assert_eq!(w.b(cafe).unwrap().company,30_002);
+    assert!(w.companies[30_001].alive);
+    let issued=w.minted-minted;
+    assert!(issued>0.);
+    assert!((w.total_money()-money-issued).abs()<1e-7);
+}

@@ -4,17 +4,19 @@ export interface IndoorBody { x:number; y:number; z:number; }
 const BIN=.72, HEIGHT=1.35, BASE=32768;
 const bin=(x:number)=>Math.floor(x/BIN);
 const level=(y:number)=>Math.floor(y/HEIGHT);
-const key=(x:number,z:number,y:number)=>((y*BASE+z)*BASE+x);
-const bucket=(p:IndoorBody)=>key(bin(p.x),bin(p.z),level(p.y));
+const key=(x:number,z:number)=>z*BASE+x;
+type PositionKey={h:number,k:number};
 
 /** Building-local broad phase. Only neighbouring bins are checked during each
  * step; seated and talking residents occupy the same space as walkers. */
 export class IndoorTraffic {
-  private bins=new Map<number,Set<number>>();
+  // A separate height index skips unoccupied levels before any planar
+  // probes and avoids large three-dimensional numeric keys.
+  private floors=new Map<number,Map<number,Set<number>>>();
   private bodies=new Map<number,IndoorBody>();
-  private keys=new Map<number,number>();
+  private keys=new Map<number,PositionKey>();
   private spare:Set<number>[]=[];
-  clear():void{this.bins.clear();this.bodies.clear();this.keys.clear();this.spare.length=0;}
+  clear():void{this.floors.clear();this.bodies.clear();this.keys.clear();this.spare.length=0;}
   /** Sync actual positions and roster incrementally. Stationary residents
    * never allocate a new bucket each frame, and a moving body only changes
    * bins when crossing a cell boundary. */
@@ -26,15 +28,16 @@ export class IndoorTraffic {
   }
   private remove(id:number):void{
     const k=this.keys.get(id);if(k===undefined)return;
-    const ids=this.bins.get(k);if(!ids)return;
-    ids.delete(id);if(!ids.size){this.bins.delete(k);if(this.spare.length<128)this.spare.push(ids);}
+    const floor=this.floors.get(k.h),ids=floor?.get(k.k);if(!ids)return;
+    ids.delete(id);if(!ids.size){floor!.delete(k.k);if(!floor!.size)this.floors.delete(k.h);if(this.spare.length<128)this.spare.push(ids);}
   }
   private put(id:number,p:IndoorBody):void{
-    const k=bucket(p),old=this.keys.get(id);this.bodies.set(id,p);
-    if(old===k)return;
+    const h=level(p.y),k=key(bin(p.x),bin(p.z)),old=this.keys.get(id);this.bodies.set(id,p);
+    if(old?.h===h&&old.k===k)return;
     if(old!==undefined)this.remove(id);
-    let ids=this.bins.get(k);if(!ids)this.bins.set(k,ids=this.spare.pop()??new Set());
-    ids.add(id);this.keys.set(id,k);
+    let floor=this.floors.get(h);if(!floor)this.floors.set(h,floor=new Map());
+    let ids=floor.get(k);if(!ids)floor.set(k,ids=this.spare.pop()??new Set());
+    ids.add(id);this.keys.set(id,{h,k});
   }
   /** Register a newly streamed body only after its initial point is valid. */
   register(id:number,p:IndoorBody):void{this.put(id,p);}
@@ -48,33 +51,37 @@ export class IndoorTraffic {
     const [x,y,z]=from,[tx,ty,tz]=to,dx=tx-x,dz=tz-z,l=dx*dx+dz*dz,r2=gap*gap;
     const minx=bin(Math.min(x,tx)-gap),maxx=bin(Math.max(x,tx)+gap);
     const minz=bin(Math.min(z,tz)-gap),maxz=bin(Math.max(z,tz)+gap);
-    for(let h=level(Math.min(y,ty)-1.2);h<=level(Math.max(y,ty)+1.2);h++)for(let a=minx;a<=maxx;a++)for(let b=minz;b<=maxz;b++){
-      const ids=this.bins.get(key(a,b,h));if(!ids)continue;
-      for(const other of ids){
-        if(other===id)continue;const p=this.bodies.get(other)!;
-        const ox=x-p.x,oz=z-p.z,ex=tx-p.x,ez=tz-p.z;
-        // Limit the planar sweep to the part where human heights overlap.
-        // A vertical/diagonal stair step can enter that range after t=0.
-        const dy=ty-y;let first=0,last=1;
-        if(Math.abs(dy)<1e-9){if(Math.abs(p.y-y)>=1.2)continue;}
-        else{
-          const t0=(p.y-1.2-y)/dy,t1=(p.y+1.2-y)/dy;
-          first=Math.max(0,Math.min(t0,t1));last=Math.min(1,Math.max(t0,t1));
-          if(first>=last)continue;
+    const minH=level(Math.min(y,ty)-1.2),maxH=level(Math.max(y,ty)+1.2);
+    for(let h=minH;h<=maxH;h++){
+      const floor=this.floors.get(h);if(!floor)continue;
+      for(let a=minx;a<=maxx;a++)for(let b=minz;b<=maxz;b++){
+        const ids=floor.get(key(a,b));if(!ids)continue;
+        for(const other of ids){
+          if(other===id)continue;const p=this.bodies.get(other)!;
+          const ox=x-p.x,oz=z-p.z,ex=tx-p.x,ez=tz-p.z;
+          // Limit the planar sweep to the part where human heights overlap.
+          // A vertical/diagonal stair step can enter that range after t=0.
+          const dy=ty-y;let first=0,last=1;
+          if(Math.abs(dy)<1e-9){if(Math.abs(p.y-y)>=1.2)continue;}
+          else{
+            const t0=(p.y-1.2-y)/dy,t1=(p.y+1.2-y)/dy;
+            first=Math.max(0,Math.min(t0,t1));last=Math.min(1,Math.max(t0,t1));
+            if(first>=last)continue;
+          }
+          const t=l>1e-9?Math.max(first,Math.min(last,-(ox*dx+oz*dz)/l)):first;
+          const dist=(ox+dx*t)**2+(oz+dz*t)**2,initial=ox*ox+oz*oz,end=ex*ex+ez*ez;
+          // Only a genuine overlap at the beginning may use the escape
+          // exception. At the height boundary a descending/ascending body
+          // otherwise creates a NEW overlap while moving slightly sideways.
+          const existing=initial<r2&&Math.abs(y-p.y)<1.2;
+          const horizontalEscape=end>initial+1e-7&&t<.03;
+          // A stalled pair on stairs may share the same horizontal point.
+          // Permit separating their heights without allowing either body
+          // to move towards the other or reduce planar separation.
+          const verticalEscape=(y-p.y)*dy>=0&&Math.abs(ty-p.y)>Math.abs(y-p.y)+1e-7
+            &&ox*dx+oz*dz>=0;
+          if(dist<r2-1e-6&&!(existing&&(horizontalEscape||verticalEscape)))return other;
         }
-        const t=l>1e-9?Math.max(first,Math.min(last,-(ox*dx+oz*dz)/l)):first;
-        const dist=(ox+dx*t)**2+(oz+dz*t)**2,initial=ox*ox+oz*oz,end=ex*ex+ez*ez;
-        // Only a genuine overlap at the beginning may use the escape
-        // exception. At the height boundary a descending/ascending body
-        // otherwise creates a NEW overlap while moving slightly sideways.
-        const existing=initial<r2&&Math.abs(y-p.y)<1.2;
-        const horizontalEscape=end>initial+1e-7&&t<.03;
-        // A stalled pair on stairs may share the same horizontal point.
-        // Permit separating their heights without allowing either body
-        // to move towards the other or reduce planar separation.
-        const verticalEscape=(y-p.y)*dy>=0&&Math.abs(ty-p.y)>Math.abs(y-p.y)+1e-7
-          &&ox*dx+oz*dz>=0;
-        if(dist<r2-1e-6&&!(existing&&(horizontalEscape||verticalEscape)))return other;
       }
     }
     return undefined;

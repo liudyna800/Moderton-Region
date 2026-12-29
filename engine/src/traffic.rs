@@ -1358,9 +1358,10 @@ impl World {
         let driver=self.traffic.drivers.get(&self.ph(i))==Some(&id);
         let along=if driver{0.8}else{-0.8};
         let sides=[(car.x+c*1.27+s*along,car.z-s*1.27+c*along),(car.x-c*1.27+s*along,car.z+s*1.27+c*along)];
-        // Stable nearest side; the driver uses a front door and riders use
-        // rear doors. A boarding person changes to Transit and frees its spot.
-        sides.into_iter().filter(|&p|self.pedestrian_surface(i,p,true)&&self.pedestrian_clear(p,p)).min_by(|&a,&b|distance(a,from).total_cmp(&distance(b,from)))
+        // Prefer the nearest physically free door, not just free terrain:
+        // a civilian can be standing at the nearest otherwise valid point.
+        // If both doors are occupied, wait rather than board through them.
+        sides.into_iter().filter(|&p|self.foot_exit_clear(i,p)).min_by(|&a,&b|distance(a,from).total_cmp(&distance(b,from)))
     }
 
     /// A newly visible resident was not in the foot index at tick start.
@@ -2405,6 +2406,49 @@ mod pedestrian_tests {
         let car=&w.traffic.vehicles[id];
         assert!(World::car_clearance(target,(car.x,car.z),car.heading)>=0.,"recovery parked on a pedestrian");
         assert!(car.trip.is_none());assert!(car.bay!=Some(bay));
+    }
+
+    #[test]
+    fn boarding_chooses_a_free_door_instead_of_one_occupied_by_a_pedestrian(){
+        let mut w=World::new(128,7);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.0);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        let a=w.spawn(1,25.,true,1).unwrap();
+        let blocker=w.spawn(1,25.,true,2).unwrap();
+        let other=w.spawn(1,25.,true,3).unwrap();
+        let center=(100.,100.);
+        w.traffic.vehicles.push(Vehicle{owner:Owner::City(1),x:center.0,z:center.1,
+            heading:0.,bay:None,trip:None,shown:Default::default()});
+        w.traffic.drivers.insert(w.ph(a),0);
+        let near=(101.27,100.8);
+        let far=(98.73,100.8);
+        (w.people[a].x,w.people[a].z)=(102.5,100.8);
+        (w.people[blocker].x,w.people[blocker].z)=near;
+        w.people[blocker].state=State::Possessed;w.people[blocker].ride=Ride::Foot;
+        (w.people[other].x,w.people[other].z)=(90.,90.);
+        w.people[other].state=State::Possessed;w.people[other].ride=Ride::Foot;
+        w.index_pedestrians();
+        let from=(w.people[a].x,w.people[a].z);
+        assert_eq!(w.boarding_door(a,0,from),Some(far),"choose free car door");
+        (w.people[other].x,w.people[other].z)=far;
+        w.index_pedestrians();
+        assert_eq!(w.boarding_door(a,0,from),None,"both doors blocked: wait without overlapping");
+        (w.people[blocker].x,w.people[blocker].z)=(110.,110.);
+        w.index_pedestrians();
+        assert_eq!(w.boarding_door(a,0,from),Some(near),"released door becomes available");
+        (w.people[blocker].x,w.people[blocker].z)=near;
+        (w.people[other].x,w.people[other].z)=(90.,90.);
+        let mut arrived=false;
+        for _ in 0..195 {
+            w.index_pedestrians();
+            if w.walk_to_car(a,&[near],0){arrived=true;break;}
+            let p=(w.people[a].x,w.people[a].z);
+            assert!(World::car_clearance(p,center,0.)>=-0.001);
+            assert!(distance(p,near)>=PERSON_GAP-0.001);
+            w.tick+=1;
+        }
+        assert!(arrived,"walker must reach opposite free door, at {:?}",
+            (w.people[a].x,w.people[a].z));
     }
 
     #[test]

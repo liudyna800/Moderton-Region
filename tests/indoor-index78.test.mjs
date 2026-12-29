@@ -117,3 +117,20 @@ test('level index preserves the ordered first blocker across moves, old overlaps
  }
  b.clear();assert.equal(b.floors.size,0);assert.equal(b.keys.size,0);
 });
+
+test('unchanged body registration and same-bin moves do not rewrite the body index',()=>{
+ const t=new IndoorTraffic(),a={x:2.2,y:3,z:2.2},b={x:2.6,y:3,z:2.6},bodies=new Map([[1,a],[2,b]]);
+ t.reset(bodies);
+ const set=t.bodies.set.bind(t.bodies);let writes=0;t.bodies.set=(...args)=>{writes++;return set(...args)};
+ for(let i=0;i<200;i++){
+  t.reset(bodies);t.move(1,2.21+(i%2)*.01,3,2.22);
+ }
+ assert.equal(writes,0);
+ const replacement={...a,x:2.23};bodies.set(1,replacement);t.reset(bodies);
+ assert.equal(writes,1);
+ assert.equal(t.bodies.get(1),replacement);
+ t.move(1,8,3,8);
+ assert.equal(t.bodies.get(1).x,8);
+ assert.equal(t.blocker(3,[8,3,8],[8,3,8]),1);
+ assert.equal(t.blocker(3,[2.21,3,2.22],[2.21,3,2.22],.1),undefined);
+});

@@ -105,3 +105,33 @@ test('late possession key lookup cannot overwrite a newer view of the same resid
   assert.deepEqual(e.keys, { home: 0, job: 0, flat: 0 });
   assert.deepEqual(commands, [[12, 8], [13, 8]]);
 });
+
+test('a superseded live request cannot report success after the same resident is reselected', async () => {
+  const e = engine();
+  const pending = Promise.withResolvers();
+  e.command = (...args) => args[0] === 12 ? pending.promise : Promise.resolve(1);
+  const old = e.live(8, true);
+  await Promise.resolve();
+  assert.equal(e.pendingControl, true);
+  e.setMode('iso');
+  assert.equal(await e.live(8, false), true);
+  pending.resolve(1);
+  assert.equal(await old, false, 'stale UI action must not announce control or close a new card');
+  assert.equal(e.controlling, false);
+});
+
+test('an indoor camera waits for room placement instead of dropping to ground zero', async () => {
+  const e = engine();
+  await e.live(8, false);
+  e.heading = 0;
+  e.renderer.occupants = { people: new Map() };
+  e.current = { words: new Uint32Array(64), follow: 8 };
+  const u = e.current.words, f = new Float32Array(u.buffer);
+  u[15] = 1; u[21] = 1; f[16] = 50; f[17] = 80;
+  const before = [...e.camera.eye];
+  e.personCamera(0.016);
+  assert.deepEqual(e.camera.eye, before, 'do not point the camera below the map before the room has streamed');
+  e.renderer.occupants.people.set(8, { x: 51, y: 18, z: 81, heading: 0, pose: 0 });
+  e.personCamera(0.016);
+  assert.deepEqual(e.camera.eye, [51, 19.6, 81]);
+});

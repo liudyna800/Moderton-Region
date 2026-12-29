@@ -221,10 +221,10 @@ export class Occupants {
         // destination is not valid for the new unit, even with no act change.
         const oldRoom=assignedFlat&&!j.phase?inside.room(p.spot.cell,p.spot.floor):null;
         const newFlatDestination=!!assignedFlat&&!j.phase&&((p.info&4095)!==flat||p.spot.floor!==assignedFlat[0]||!!oldRoom&&oldRoom.unit>0&&oldRoom.unit!==assignedFlat[1]);
-        // An incoming household may be reassigned before reaching its room.
+        // An incoming resident may change activity or assigned apartment before reaching its room.
         // Rebuild from the actual walking position instead of walking to the
         // former flat until the authoritative arrival timer expires.
-        const arrivalReassigned=was===1&&j.phase===1&&!!assignedFlat&&((p.info&4095)!==flat||p.journey.floor!==j.floor);
+        const arrivalReassigned=was===1&&j.phase===1&&(p.act!==act||!!assignedFlat&&((p.info&4095)!==flat||p.journey.floor!==j.floor));
         if(affected||p.recovery||p.routeBlocked||paused||pausedExit(p.journey)||scheduled||missingAssignedFlat||arrivalReassigned){
           const changedDirection=(was===1)!==(j.phase===1)||!was!==!j.phase;
           const changedPause=paused!==pausedExit(p.journey);

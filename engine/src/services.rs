@@ -1951,7 +1951,8 @@ impl World {
         for along in [1.4f32,0.7,0.0,-0.7,-1.4]{
             for side in [-1.73f32,1.73] {
                 let q=(t.x+s*along+c*side,t.z+c*along-s*side);
-                if if exit{!self.foot_exit_clear(i,q)}else{!self.pedestrian_surface(i,q,true)||!self.pedestrian_clear(q,q)}{continue;}
+                // Boarding needs a free physical point just as leaving the cab does.
+                if !self.foot_exit_clear(i,q){continue;}
                 let score=if exit{(q.0-t.aim.0).hypot(q.1-t.aim.1)+along.abs()*0.15}else{(q.0-p.x).hypot(q.1-p.z)};
                 if best.is_none_or(|old|score<old.0){best=Some((score,q));}
             }
@@ -3172,6 +3173,38 @@ mod sidewalk_tests {
         assert!((p.x-x).hypot(p.z-z)>1.65&&(q.x-x).hypot(q.z-z)>1.65);
         assert_eq!(w.population,2);
     }
+    #[test]
+    fn returning_medic_boards_at_a_free_door_when_bystander_blocks_nearest() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.roads.rebuild(&w.map);
+        let base=w.place(HOSPITAL,39,21,1,1.).unwrap();
+        let cell=w.map.idx(30,20).unwrap();let (x,z)=w.map.center(cell);
+        let i=w.spawn(1,27.,true,77).unwrap();let who=w.ph(i);
+        let (vx,vz)=(x,z+4.0);
+        {let p=&mut w.people[i];(p.x,p.z)=(x+2.0,z+6.5);p.state=State::Duty;p.ride=Ride::Foot;}
+        let t=Trip{id:99,duty:Medic,phase:Board,base,target:0,
+            crew:vec![Hand{who,..Default::default()}],road:cell as u32,aim:(x,z+7.),way:vec![],next:0,
+            x:vx,z:vz,yaw:std::f32::consts::FRAC_PI_2,bay:2,load:0,timer:0,step:0,rounds:0,v:0.,wait:0};
+        w.services.fleet.push(t);
+        w.index_pedestrians();
+        let block=w.cab_door(&w.services.fleet[0],who,false).unwrap();
+        let j=w.spawn(1,30.,true,88).unwrap();
+        {let p=&mut w.people[j];(p.x,p.z)=block;p.state=State::Possessed;p.ride=Ride::Foot;}
+        w.tick+=1;w.index_pedestrians();
+        let choice=w.cab_door(&w.services.fleet[0],who,false).unwrap();
+        assert!((choice.0-block.0).hypot(choice.1-block.1)>=0.499,"the closest boarding point is occupied by a civilian");
+        for _ in 0..400 {
+            w.tick+=1;w.index_pedestrians();w.update_services();
+            if w.people[i].state==State::Transit{
+                assert_eq!((w.people[j].x,w.people[j].z),block);
+                return;
+            }
+        }
+        panic!("returning worker never boarded an alternate door");
+    }
+
     #[test]
     fn medics_pick_up_weak_resident_at_door_and_load_behind_real_van(){
         let mut w=World::new(128,42);

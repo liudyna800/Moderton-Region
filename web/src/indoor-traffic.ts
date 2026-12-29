@@ -32,7 +32,11 @@ export class IndoorTraffic {
     ids.delete(id);if(!ids.size){floor!.delete(k.k);if(!floor!.size)this.floors.delete(k.h);if(this.spare.length<128)this.spare.push(ids);}
   }
   private put(id:number,p:IndoorBody):void{
-    const h=level(p.y),k=key(bin(p.x),bin(p.z)),old=this.keys.get(id);this.bodies.set(id,p);
+    const h=level(p.y),k=key(bin(p.x),bin(p.z)),old=this.keys.get(id);
+    if(this.bodies.get(id)!==p)this.bodies.set(id,p);
+    this.index(id,h,k,old);
+  }
+  private index(id:number,h:number,k:number,old:PositionKey|undefined):void{
     if(old?.h===h&&old.k===k)return;
     if(old!==undefined)this.remove(id);
     let floor=this.floors.get(h);if(!floor)this.floors.set(h,floor=new Map());
@@ -43,7 +47,9 @@ export class IndoorTraffic {
   register(id:number,p:IndoorBody):void{this.put(id,p);}
   move(id:number,x:number,y:number,z:number):void{
     const p=this.bodies.get(id);if(!p)return;
-    p.x=x;p.y=y;p.z=z;this.put(id,p);
+    p.x=x;p.y=y;p.z=z;
+    const h=level(y),k=key(bin(x),bin(z)),old=this.keys.get(id);
+    this.index(id,h,k,old);
   }
   /** Bounded count on one actual floor area, using the same updated body
    * index as motion. No scan of the building's entire resident roster. */

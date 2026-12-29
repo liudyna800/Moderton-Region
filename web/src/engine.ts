@@ -183,9 +183,12 @@ export class ModertonEngine {
     const worker = this.worker, person = await this.describe(Subject.Citizen, id);
     if (request !== this.cameraRequest || worker !== this.worker || !person || person.state === 'Corpse') return false;
     this.follow(id);
+    const activeRequest = this.cameraRequest;
     this.camera.switchTo('person', this.renderer.ground);
     if (control) await this.control(true);
-    return worker === this.worker && id === this.followId;
+    // A later selection can follow the same ID; identity alone cannot
+    // distinguish the new view from this now-obsolete UI action.
+    return activeRequest === this.cameraRequest && worker === this.worker && id === this.followId;
   }
   async control(on: boolean): Promise<void> {
     if (!this.followId) return;
@@ -344,14 +347,17 @@ export class ModertonEngine {
     this.followed = { id: this.followId, state: u[15], x: f[16], z: f[17], heading: f[18], health: f[20], inside, driving: u[19] > 0 };
     if (this.possessed && u[15] === POSSESSED) return this.walk(this.speedValue ? dt : 0);
     if (this.possessed && this.body) { this.possessed = false; this.body = null; this.onReleased(); }
+    // Indoor coordinates in the header are a building reference, not a
+    // floor position. Keep the previous camera until the room is streamed.
+    const occupant = inside ? this.renderer.occupants.people.get(this.followId) : undefined;
+    if (inside && !occupant) return;
     // The header holds the newest position, so it is smoothed instead of interpolated.
     const t = 1 - Math.exp(-dt * 9);
     let turn = f[18] - this.heading;
     turn = Math.atan2(Math.sin(turn), Math.cos(turn));
     if (!prev || !inside && Math.hypot(f[16] - c.eye[0], f[17] - c.eye[2]) > 40) { c.eye = [f[16], 0, f[17]]; c.lookYaw = this.heading = f[18]; turn = 0; }
     if (inside) {
-      const p = this.renderer.occupants.people.get(this.followId);
-      if (!p) return;
+      const p = occupant!;
       const fresh = this.lastSeen?.id !== this.followId;
       turn = Math.atan2(Math.sin(p.heading - this.heading), Math.cos(p.heading - this.heading));
       const t = fresh ? 1 : 1 - Math.exp(-dt * 4), q = fresh ? 1 : 1 - Math.exp(-dt * 10);

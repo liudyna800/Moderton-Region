@@ -1075,10 +1075,16 @@ impl World {
         // Follow only those existing road legs until reaching pavement;
         // never invent a new doorway for the removed destination.
         let p=&self.people[i];
-        let finish_crossing=door.is_none()&&goal!=0&&p.ride==Ride::Foot&&p.place!=goal
-            && self.pedestrian_roadway((p.x,p.z))
-            && p.path.get(p.leg as usize).is_some_and(|&cell|self.map.road[cell as usize]);
-        let door=if let Some(door)=door {door}
+        let missing_in_road=door.is_none()&&goal!=0&&p.ride==Ride::Foot&&p.place!=goal
+            && self.pedestrian_roadway((p.x,p.z));
+        // The final street-to-gate crossing has already consumed its last
+        // path node. Its remaining destination is pavement, not a doorway.
+        let final_curb=if missing_in_road && p.leg as usize==p.path.len() {
+            self.missing_destination_curb(i)
+        }else{None};
+        let finish_crossing=missing_in_road && (final_curb.is_some() ||
+            p.path.get(p.leg as usize).is_some_and(|&cell|self.map.road[cell as usize]));
+        let door=if let Some(door)=door.or(final_curb) {door}
         else if finish_crossing {self.footstep(i,p.leg as usize)}
         else {
             // Destination is gone (or was never chosen): think again right on the street.
@@ -1175,7 +1181,8 @@ impl World {
             if finish_crossing {
                 let p=&self.people[i];
                 if !self.pedestrian_roadway((p.x,p.z))
-                    || !p.path.get(leg).is_some_and(|&cell|self.map.road[cell as usize]) {
+                    || !(final_curb.is_some() && leg==p.path.len()
+                        || p.path.get(leg).is_some_and(|&cell|self.map.road[cell as usize])) {
                     // Replan on the next tick, without consuming leftover
                     // movement or advancing toward a nonexistent entrance.
                     return;
@@ -1404,6 +1411,39 @@ impl World {
             }
             (c.path,c.leg)=(path,0);
         } else { self.clear_destination(i); }
+    }
+
+    /// Pick a pavement on the same access road, never a point inside the
+    /// deleted lot. The retired handle can preserve its original frontage.
+    /// If its slot has since been reused, use only the street geometry and
+    /// the last known sidewalk, not the new occupant of the slot.
+    fn missing_destination_curb(&self,i:usize)->Option<(f32,f32)> {
+        let p=&self.people[i];
+        let cell=*p.path.last()? as usize;
+        if self.map.at(p.x,p.z)!=Some(cell)||!self.map.road[cell]{return None;}
+        let (cx,cz)=self.map.center(cell);
+        let curb=|d:usize| {
+            let (dx,dz)=DIRS[d];
+            let inset=CELL*0.5-0.5;
+            let q=(cx+dx as f32*inset,cz+dz as f32*inset);
+            (!self.pedestrian_roadway(q)).then_some(q)
+        };
+        if let Some(b)=self.buildings.get(slot(p.goal)).filter(|b| !b.alive
+            && b.gen as u32==p.goal>>SLOT_BITS && b.access as usize==cell) {
+            if let Some(q)=curb((b.side as usize+2)%4){return Some(q);}
+        }
+        let a=self.footstep(i,p.path.len()-1);
+        // Choose a surviving curb across from the starting sidewalk,
+        // breaking ties in fixed order even if crowd avoidance turns us.
+        let score=|v:(f32,f32)|(cx-a.0)*(v.0-cx)+(cz-a.1)*(v.1-cz);
+        let best=|q:&(f32,f32),r:&(f32,f32)|score(*q).total_cmp(&score(*r));
+        (0..4).filter_map(curb).max_by(best).or_else(|| {
+            // If roadworks filled the former lot with a fourth road arm,
+            // only the four corner pavements remain.
+            let s=CELL*0.5-0.5;
+            [(cx-s,cz-s),(cx+s,cz-s),(cx-s,cz+s),(cx+s,cz+s)]
+                .into_iter().filter(|&q|!self.pedestrian_roadway(q)).max_by(best)
+        })
     }
 
     /// Roads compress long straight segments for cars. A pedestrian has

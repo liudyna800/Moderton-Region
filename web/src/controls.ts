@@ -3,6 +3,9 @@ import { clamp } from './math';
 import { pixelZoomLimit } from './camera';
 import { CELL } from './protocol';
 
+// Keep a drag local to the view in which its surface was picked.
+type MapGrab = { x:number; y:number; z:number; cx:number; cz:number; zoom:number; yaw:number; pitch:number; w:number; h:number };
+
 /** Mouse, keyboard and touch for all four cameras. */
 export class Controls {
   /** Called for a click or tap that was not a drag, with canvas coordinates 0..1. */
@@ -10,7 +13,7 @@ export class Controls {
   /** Release the HUD's captured contacts whenever camera input is reset. */
   onReset: () => void = () => {};
   private readonly keys = new Set<string>();
-  private readonly pointers = new Map<number, { x: number; y: number; startX: number; startY: number; button: number }>();
+  private readonly pointers = new Map<number, { x: number; y: number; startX: number; startY: number; button: number; grab?: MapGrab | null }>();
   /** While set, one finger or the left button paints instead of moving the view. */
   brush: ((u: number, v: number) => void) | null = null;
   /** Rise and descend buttons of the free camera, -1..1. */
@@ -86,6 +89,7 @@ export class Controls {
       // and some external mice report line deltas; treating three lines
       // as three pixels makes zoom almost unresponsive. Normalize before
       // the existing cap, without changing pixel-mode / pinch behavior.
+      for (const p of this.pointers.values()) p.grab = undefined;
       const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? r.height : 1);
       this.zoom(Math.exp(clamp(delta, -120, 120) * 0.0016), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
     }, { passive: false });
@@ -115,6 +119,7 @@ export class Controls {
   // not at their first movement (the browser may coalesce that movement).
   private beginPair(): void {
     this.pinch = 0; this.twist = null;
+    for (const p of this.pointers.values()) p.grab = undefined;
     if (this.pointers.size !== 2) return;
     const [a, b] = [...this.pointers.values()];
     this.pinch = Math.hypot(a.x - b.x, a.y - b.y);
@@ -180,6 +185,7 @@ export class Controls {
     // A resize can collapse the canvas while a contact is captured. End
     // that gesture instead of dividing by zero or painting outside the map.
     if (!(r.width > 0 && r.height > 0 && canvas.clientHeight > 0)) { this.reset(); return; }
+    if (c.mode !== 'iso') p.grab = undefined;
     let dx = e.clientX - p.x, dy = e.clientY - p.y;
     const previousMoved = this.moved;
     p.x = e.clientX; p.y = e.clientY;
@@ -237,6 +243,53 @@ export class Controls {
       c.yaw -= dx * 0.005;
       c.pitch = clamp(c.pitch + dy * 0.004, 0.35, 1.45);
       return;
+    }
+    // A perspective map has no constant metres-per-pixel: the same street
+    // at the far edge moves quite differently from one beside the camera.
+    // Pick once per deliberate drag, not once per frame or for tap jitter.
+    if (c.mode === 'iso' && p.button === 0) {
+      const u = (p.x-r.left)/r.width, v = (p.y-r.top)/r.height;
+      c.update(this.engine.renderer.ground);
+      const previous=p.grab;
+      if (previous && (c.x!==previous.cx || c.z!==previous.cz || c.zoom!==previous.zoom ||
+          c.yaw!==previous.yaw || c.pitch!==previous.pitch || r.width!==previous.w || r.height!==previous.h)) p.grab=undefined;
+      if (p.grab === undefined) {
+        const a=u-dx/r.width, b=v-dy/r.height, hit=this.engine.pick(a,b);
+        p.grab=null;
+        if (hit) {
+          // pick() reports terrain height even when it hits an elevated
+          // surface. Recover the actual hit height from its point on the ray.
+          const d=c.ray(a,b), h=d[0]*d[0]+d[2]*d[2];
+          const y=h>1e-8 ? c.eye[1]+d[1]*((hit.x-c.eye[0])*d[0]+(hit.z-c.eye[2])*d[2])/h : hit.y;
+          if (Number.isFinite(y)) p.grab={x:hit.x,y,z:hit.z,cx:c.x,cz:c.z,zoom:c.zoom,yaw:c.yaw,pitch:c.pitch,w:r.width,h:r.height};
+        }
+      }
+      if (p.grab && u>=0 && u<=1 && v>=0 && v<=1) {
+        const d=c.ray(u,v), {x:ax,y:ay,z:az}=p.grab;
+        if (d[1]<-.05 && ay<c.eye[1]) {
+          // The orbit target follows local terrain height. Re-evaluate it
+          // a bounded number of times; retain the best candidate on cliffs.
+          const ground=this.engine.renderer.ground, limit=this.engine.renderer.size*CELL;
+          let y=c.eye[1], best=Infinity;
+          for(let i=0;i<4;i++) {
+            const t=(ay-y)/d[1];
+            const x=clamp(ax-d[0]*t+c.dir[0]*c.zoom,0,limit);
+            const z=clamp(az-d[2]*t+c.dir[2]*c.zoom,0,limit);
+            const next=Math.max(0,ground(x,z))-c.dir[1]*c.zoom, error=Math.abs(next-y);
+            if(error<best) { c.x=x; c.z=z; best=error; }
+            if(error<.001 || next<=ay) break;
+            y=next;
+          }
+          p.grab.cx=c.x; p.grab.cz=c.z;
+          // At a hard map edge the old point may be physically unreachable;
+          // a reverse drag should respond immediately, not undo a dead zone.
+          if(c.x===0 || c.z===0 || c.x===limit || c.z===limit) p.grab=undefined;
+          return;
+        }
+      }
+      // Outside the playable map, retain the old bounded pan rather than
+      // trying to anchor to sky; rebase when the pointer comes back inside.
+      if (u<0 || u>1 || v<0 || v>1) p.grab=undefined;
     }
     this.pan(dx, dy);
   }

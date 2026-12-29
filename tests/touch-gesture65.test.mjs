@@ -324,3 +324,56 @@ test('touch pinch and translation keep the ground point under the moving midpoin
   assert.ok(Math.hypot(next.x-old.x,next.z-old.z)<1e-6,mode+' midpoint should carry the same geographic point');
  }
 });
+
+test('2.5D solo drag carries the actual grabbed street or elevated point to the finger, including coalesced release',()=>{
+ for(const [pitch,yaw,top,roof,steps] of [[.44,.58,86,0,7],[.44,-1.22,305,18,1],[.85,.8,182,5,4]]){
+  const {controls,fire,taps}=fixture(), camera=new Camera();
+  const ground=(x,z)=>3+.035*(x-500)-.05*(z-500);
+  camera.mode='iso';camera.x=camera.z=500;camera.zoom=200;camera.pitch=pitch;camera.yaw=yaw;
+  camera.width=camera.height=400;camera.update(ground);
+  Object.assign(controls.engine,{camera,renderer:{size:128,ground}});
+  let anchor, picks=0;
+  controls.engine.pick=(u,v)=>{
+   picks++;const d=camera.ray(u,v),o=camera.eye, t=(ground(o[0],o[2])+roof-o[1])/(d[1]-.035*d[0]+.05*d[2]);
+   anchor=o.map((a,i)=>a+t*d[i]);return {x:anchor[0],y:ground(anchor[0],anchor[2]),z:anchor[2]};
+  };
+  controls.brush=null;
+  fire('pointerdown',1,115,top);fire('pointermove',1,116,top+1);
+  assert.equal(picks,0,'minor tap jitter does not query terrain');
+  for(let i=1;i<steps;i++)fire('pointermove',1,115+108*i/steps,top+50*i/steps);
+  fire('pointerup',1,223,top+50);
+  assert.equal(picks,1,'all move events share one real surface pick');assert.deepEqual(taps,[]);
+  camera.update(ground);
+  const d=camera.ray(223/400,(top+50)/400),t=(anchor[1]-camera.eye[1])/d[1];
+  assert.ok(Math.hypot(camera.eye[0]+t*d[0]-anchor[0],camera.eye[2]+t*d[2]-anchor[2])<.012,'same grabbed point stays at the release pixel');
+ }
+});
+
+test('2.5D drag on sky still pans, and a fresh drag never reuses a released surface',()=>{
+ const {controls,fire}=fixture(),camera=new Camera(),ground=()=>0;
+ camera.mode='iso';camera.x=camera.z=500;camera.zoom=200;camera.width=camera.height=400;camera.update(ground);
+ Object.assign(controls.engine,{camera,renderer:{size:128,ground}});
+ let picks=0;controls.engine.pick=()=>{picks++;return null;};controls.brush=null;
+ for(let i=1;i<=2;i++){const before=camera.x;fire('pointerdown',i,110,150);fire('pointermove',i,136,153);fire('pointerup',i,154,170);assert.notEqual(camera.x,before);}
+ assert.equal(picks,2,'no expensive repeat pick on a missed drag; new gesture starts fresh');
+});
+
+test('isometric drag rebases after pinch, wheel, camera relocation and edge clamping',()=>{
+ const {fire,handlers,controls}=fixture(),c=new Camera(),ground=()=>0;
+ c.mode='iso';c.x=c.z=500;c.width=c.height=400;c.zoom=200;c.update(ground);
+ Object.assign(controls.engine,{camera:c,renderer:{size:128,ground}});
+ const hit=(u,v)=>{c.update(ground);const d=c.ray(u,v),t=-c.eye[1]/d[1];return {x:c.eye[0]+d[0]*t,y:0,z:c.eye[2]+d[2]*t};};
+ controls.engine.pick=hit;controls.brush=null;
+ const advance=(x,y,nx,ny)=>{const a=hit(x/400,y/400);fire('pointermove',1,nx,ny);const b=hit(nx/400,ny/400);assert.ok(Math.hypot(a.x-b.x,a.z-b.z)<1e-5,'previous pixel, not stale grab');};
+ fire('pointerdown',1,100,160);advance(100,160,112,165);
+ fire('pointerdown',2,230,220);fire('pointermove',2,255,231);fire('pointerup',2,255,231);
+ advance(112,165,132,176);
+ handlers.get('wheel')({deltaY:-40,deltaMode:0,clientX:250,clientY:280,preventDefault(){}});
+ advance(132,176,138,182);
+ c.switchTo('pixel',ground);fire('pointermove',1,149,195);c.switchTo('iso',ground);
+ c.x+=40;c.z-=25;advance(149,195,155,199);
+ c.yaw=0;c.x=1;
+ fire('pointermove',1,290,199);assert.equal(c.x,0);
+ fire('pointermove',1,287,199);assert.ok(c.x>0,'reversing from hard edge pans immediately');
+ fire('pointerup',1,287,199);
+});

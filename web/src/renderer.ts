@@ -109,6 +109,7 @@ export class Renderer {
   private readonly shadowTex: WebGLTexture; private readonly shadowFbo: WebGLFramebuffer;
   private readonly agentVbo: WebGLBuffer; private readonly propVbo: WebGLBuffer;
   private readonly motionVbo:WebGLBuffer;
+  private fullActorsUploaded=false;
   private readonly citizenMotion=new CitizenMotion();
   private actorMotion: Float32Array = new Float32Array(0);
   private readonly actorPasses: { batch: ActorBatch; words: WebGLBuffer; motion: WebGLBuffer; uploaded: boolean }[];
@@ -302,11 +303,11 @@ export class Renderer {
       padded.set(f.flags);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, Math.min(rows, 64), gl.RED_INTEGER, gl.UNSIGNED_BYTE, padded);
     }
-    const agents = this.words[4] + this.words[5] + this.words[6] + this.words[7];
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.agentVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.words, gl.STREAM_DRAW, HEADER, agents * AGENT_WORDS);
+    // Advance motion even if no pass ultimately needs the full instance set.
+    // The latest frame remains owned until the next apply. Most street views
+    // use the much smaller packed batches for both the eye and the shadow.
     this.actorMotion=this.citizenMotion.update(this.words,this.alpha);
-    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);gl.bufferData(gl.ARRAY_BUFFER,this.actorMotion,gl.STREAM_DRAW);
+    this.fullActorsUploaded=false;
     for (const pass of this.actorPasses) { pass.batch.invalidate(); pass.uploaded = false; }
   }
 
@@ -1078,7 +1079,7 @@ export class Renderer {
         }
         gl.bindVertexArray(vao);
         if (packed && k < 3) this.agentPointers(batch.starts[k], pass.words, pass.motion);
-        else this.agentPointers(offset);
+        else { this.uploadFullActors(); this.agentPointers(offset); }
         p.i('u_class', k);
         if (model.ibo) gl.drawElementsInstanced(gl.TRIANGLES, model.count, gl.UNSIGNED_SHORT, 0, count);
         else gl.drawArraysInstanced(gl.TRIANGLES, 0, model.count, count);
@@ -1086,6 +1087,18 @@ export class Renderer {
       }
       offset += this.words[4 + k];
     }
+  }
+  /** Upload at the first draw using source offsets, once per snapshot across
+   * both passes. A camera change can switch from a packed to a full draw
+   * without a new simulation frame. */
+  private uploadFullActors():void {
+    if(this.fullActorsUploaded)return;
+    const gl=this.gl, agents=this.words[4]+this.words[5]+this.words[6]+this.words[7];
+    gl.bindBuffer(gl.ARRAY_BUFFER,this.agentVbo);
+    gl.bufferData(gl.ARRAY_BUFFER,this.words,gl.STREAM_DRAW,HEADER,agents*AGENT_WORDS);
+    gl.bindBuffer(gl.ARRAY_BUFFER,this.motionVbo);
+    gl.bufferData(gl.ARRAY_BUFFER,this.actorMotion,gl.STREAM_DRAW);
+    this.fullActorsUploaded=true;
   }
   private agentPointers(first: number, words = this.agentVbo, motion = this.motionVbo): void {
     const gl = this.gl, s = AGENT_WORDS * 4;

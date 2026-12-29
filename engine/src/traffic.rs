@@ -695,7 +695,7 @@ impl World {
         } else {
             pickup.push(start);
         }
-        let chosen = self.choose_drive_bay(road, goal, old_bay);
+        let chosen = self.choose_drive_bay(road, goal, old_bay, delivery);
         let Some((bay, path)) = chosen else {
             return false;
         };
@@ -745,12 +745,8 @@ impl World {
     /// Adjacent spaces share the same entrance and road route, so searching
     /// their routes again wastes work and can hide a reachable second lot.
     /// Search the wider walking radius only when the close lots are unusable.
-    fn choose_drive_bay(&mut self, road: usize, goal: Handle, exclude: Option<Bay>) -> Option<(Bay, Vec<u32>)> {
-        self.choose_drive_bay_with_access(road,goal,exclude,None)
-    }
-
-    fn choose_drive_bay_with_access(&mut self,road:usize,goal:Handle,exclude:Option<Bay>,
-        last_leg:Option<(usize,bool)>)->Option<(Bay,Vec<u32>)>{
+    fn choose_drive_bay(&mut self,road:usize,goal:Handle,exclude:Option<Bay>,delivery:bool)->Option<(Bay,Vec<u32>)>{
+        let to=self.b(goal)?.access as usize;
         // The off-street pickup path may have used terrain rather than a
         // road-route query. Refresh before prefiltering parking by component.
         self.roads.ensure_current(&self.map);
@@ -766,14 +762,12 @@ impl World {
                 if end == road || self.roads.net.get(road) != self.roads.net.get(end) || tried.contains(&end) {
                     continue;
                 }
-                // When rerouting a trip after a road/lot edit, verify the
-                // rest of the journey for each entrance before choosing one.
-                // A closer but unreachable bank must not hide the next lot.
-                if let Some((to,delivery))=last_leg {
-                    let connected=self.roads.net.get(end).is_some_and(|&n|n!=0 && self.roads.net.get(to)==Some(&n));
-                    if !connected && (delivery || self.map.detour(end,to,1,2).is_none()) {
-                        tried.insert(end);continue;
-                    }
+                // A lot must serve the destination as well as the car. A
+                // commuter may finish on foot around an inlet; dealer stock
+                // must stay reachable by road, or it cannot be handed over.
+                let connected=self.roads.net.get(end).is_some_and(|&n|n!=0 && self.roads.net.get(to)==Some(&n));
+                if !connected && (delivery || self.map.detour(end,to,1,2).is_none()) {
+                    tried.insert(end);continue;
                 }
                 let (a,b) = (self.map.xz(road), self.map.xz(end));
                 let lower = walk + ((a.0-b.0).abs()+(a.1-b.1).abs()) as f32*CELL*0.35;
@@ -1873,9 +1867,8 @@ impl World {
             // reachable stall serves the same destination. Do not invent
             // routes out of an unfinished or already occupied parking turn.
             let replacement=if t.stage==Stage::Road {
-                let goal_access=self.b(t.goal).unwrap().access as usize;
                 self.map.at(at.0,at.1).filter(|&k|self.map.road[k])
-                    .and_then(|k|self.choose_drive_bay_with_access(k,t.goal,None,Some((goal_access,t.delivery))))
+                    .and_then(|k|self.choose_drive_bay(k,t.goal,None,t.delivery))
             }else{None};
             let Some((bay,path))=replacement else{return self.abort_trip(id,t);};
             // If the lane anchor in the current cell is already behind
@@ -2934,7 +2927,7 @@ mod pedestrian_tests {
         let(mut w,lot)=civilian_parking_fixture();
         let goal=w.place(crate::catalog::kind::OFFICE,30,21,1,1.0).unwrap();
         let start=w.map.idx(15,20).unwrap();
-        let (occupied,_)=w.choose_drive_bay(start,goal,None).unwrap();
+        let (occupied,_)=w.choose_drive_bay(start,goal,None,false).unwrap();
         assert_eq!(occupied.lot,lot);
         let id=w.add_vehicle(Owner::City(1),lot).unwrap();
         let old=w.traffic.vehicles[id].bay.take().unwrap();
@@ -2944,7 +2937,7 @@ mod pedestrian_tests {
         w.track_vehicle(id,previous,point);
         let car=&mut w.traffic.vehicles[id];
         (car.x,car.z,car.heading)=(point.0,point.1,heading);
-        let (chosen,path)=w.choose_drive_bay(start,goal,None).expect("another physically free stall");
+        let (chosen,path)=w.choose_drive_bay(start,goal,None,false).expect("another physically free stall");
         assert_eq!(chosen.lot,lot,"the same entrance still has usable stalls");
         assert_ne!(chosen,occupied,"an unreserved physical car is not a vacant destination");
         let (next,_,_)=w.bay_layout(chosen).unwrap();
@@ -3131,10 +3124,10 @@ mod arrival_parking50_tests {
         assert_ne!(w.roads.net[a],w.roads.net[end]);
         assert!(w.map.detour(a,end,1,2).is_none());
         assert!(w.map.detour(b,end,1,2).is_some());
-        assert_eq!(w.choose_drive_bay(start,goal,None).unwrap().0.lot,near);
-        let (bay,path)=w.choose_drive_bay_with_access(start,goal,None,Some((end,false))).unwrap();
+        assert_eq!(w.bays_within(goal,None,NEAR).first().unwrap().1.lot,near);
+        let (bay,path)=w.choose_drive_bay(start,goal,None,false).unwrap();
         assert_eq!(bay.lot,far);assert_eq!(path.first(),Some(&(start as u32)));assert_eq!(path.last(),Some(&(b as u32)));
-        assert!(w.choose_drive_bay_with_access(start,goal,None,Some((end,true))).is_none());
+        assert!(w.choose_drive_bay(start,goal,None,true).is_none());
     }
 
     #[test]
@@ -3157,12 +3150,12 @@ mod arrival_parking50_tests {
         assert!(!close.is_empty());
         assert!(close.iter().all(|(_,b)| b.lot==disconnected));
         assert_ne!(w.roads.net[w.b(disconnected).unwrap().access as usize],w.roads.net[start]);
-        let (chosen,path)=w.choose_drive_bay(start,goal,None).expect("farther reachable parking");
+        let (chosen,path)=w.choose_drive_bay(start,goal,None,false).expect("farther reachable parking");
         assert_eq!(chosen.lot,reachable);
         assert_eq!(path.first().copied(),Some(start as u32));
         assert_eq!(path.last().copied(),Some(w.b(reachable).unwrap().access));
         let near=w.place(PARKING,43,18,1,1.0).unwrap();
-        let (chosen,_)=w.choose_drive_bay(start,goal,None).unwrap();
+        let (chosen,_)=w.choose_drive_bay(start,goal,None,false).unwrap();
         assert_eq!(chosen.lot,near,"near reachable entrance should beat disconnected bay");
     }
 }

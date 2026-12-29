@@ -158,10 +158,20 @@ impl World {
             // Coal burnt per second at full load; the city buys it from the market.
             let need = 200.0 * load / self.cfg.day_ticks as f32 * 10.0;
             let Some(c) = self.cities.get_mut(k) else { return def.supply * staff * whole };
-            let got = need.min(c.stock[FUEL]);
+            let mut got = need.min(c.stock[FUEL]);
+            let unit = c.price[FUEL];
+            let budget = c.cash.max(0.0);
+            let mut paid = (got * unit) as f64;
+            if paid > budget {
+                // The market only releases the coal the city can actually pay for.
+                // Round the constrained quantity down if the f32 cast went over budget.
+                got = got.min((budget / unit as f64) as f32);
+                if got as f64 * unit as f64 > budget {
+                    got = f32::from_bits(got.to_bits().saturating_sub(1));
+                }
+                paid = got as f64 * unit as f64;
+            }
             c.stock[FUEL] -= got;
-            let price = (got * c.price[FUEL]) as f64;
-            let paid = price.min(c.cash.max(0.0));
             c.cash -= paid;
             c.market += paid;
             // An emergency reserve keeps a fifth of the output without fuel.

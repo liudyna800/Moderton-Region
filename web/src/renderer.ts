@@ -653,7 +653,7 @@ export class Renderer {
     for (const { b, from } of this.rooms.values()) {
       const i = Interior.of(b);
       if (!i) continue;
-      const leaves = i.leaves(from, from + 2);
+      const leaves = i.visibleLeaves(from, from + 2);
       (this.occupantGroups.get(b.slot)??this.noOccupants).swing(leaves, this.lapse, cam.mode === 'person' ? cam.eye : null, this.shut, b.y);
       sources.push({interior:i,leaves});
       this.occupantGroups.get(b.slot)?.writeTaskProps(m,from,from+2,cam.eye,this.clock);

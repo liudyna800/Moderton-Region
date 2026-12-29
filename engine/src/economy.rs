@@ -15,16 +15,19 @@ fn civilian_quote(old: f32, base: f32, gap: f32) -> f32 {
     (old + (target - old) * 0.16).clamp(base * 0.5, base * 2.5)
 }
 
-/// Ordinary private employers whose closed premises release their workers.
-fn civilian_employer(def: &Def) -> bool {
-    !def.public && (matches!(def.role, Role::Shop | Role::Meal)
+/// Ordinary businesses whose production and retail premises pay the daily
+/// electricity fee only while they actually have grid service.
+fn civilian_business(def: &Def) -> bool {
+    matches!(def.role, Role::Shop | Role::Meal)
         || (def.role == Role::Producer
             && (matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
                 && matches!(def.output as usize, FOOD | GOODS | SERVICE)
-                // Construction yards are ordinary private employers too.
-                // Bankruptcy must free their crew's jobs, and a stale old
-                // shift must not remove a newly accepted job.
-                || def.style == kind::BUILDERS && def.output as usize == MATERIALS)))
+                || !def.public && def.style == kind::BUILDERS && def.output as usize == MATERIALS))
+}
+
+/// Ordinary private employers whose closed premises release their workers.
+fn civilian_employer(def: &Def) -> bool {
+    !def.public && civilian_business(def)
 }
 
 impl World {
@@ -310,14 +313,9 @@ impl World {
         let rate = self.tax(city);
         let energy: f64 = self.companies[id].buildings.iter().filter_map(|&h| self.b(h)).map(|b| {
             let def = self.def(b);
-            // Retail, cafes and ordinary civilian producers use the current
-            // grid-service snapshot for their existing daily power fee.
-            // No electric service means no charge, even if manual work continues.
-            let civilian = matches!(def.role, Role::Shop | Role::Meal)
-                || (def.role == Role::Producer
-                    && matches!(def.style, kind::FARM | kind::FACTORY | kind::OFFICE)
-                    && matches!(def.output as usize, FOOD | GOODS | SERVICE));
-            if civilian && (!b.powered || b.progress < 1.0) {
+            // The same private builder yard that releases jobs on real
+            // bankruptcy must not go bankrupt on electricity it never got.
+            if civilian_business(def) && (!b.powered || b.progress < 1.0) {
                 0.0
             } else {
                 def.demand as f64 * 0.1

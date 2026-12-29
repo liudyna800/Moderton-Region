@@ -746,6 +746,11 @@ impl World {
     /// their routes again wastes work and can hide a reachable second lot.
     /// Search the wider walking radius only when the close lots are unusable.
     fn choose_drive_bay(&mut self, road: usize, goal: Handle, exclude: Option<Bay>) -> Option<(Bay, Vec<u32>)> {
+        self.choose_drive_bay_with_access(road,goal,exclude,None)
+    }
+
+    fn choose_drive_bay_with_access(&mut self,road:usize,goal:Handle,exclude:Option<Bay>,
+        last_leg:Option<(usize,bool)>)->Option<(Bay,Vec<u32>)>{
         // The off-street pickup path may have used terrain rather than a
         // road-route query. Refresh before prefiltering parking by component.
         self.roads.ensure_current(&self.map);
@@ -760,6 +765,15 @@ impl World {
                 let Some(end) = self.bay_road(bay) else { continue };
                 if end == road || self.roads.net.get(road) != self.roads.net.get(end) || tried.contains(&end) {
                     continue;
+                }
+                // When rerouting a trip after a road/lot edit, verify the
+                // rest of the journey for each entrance before choosing one.
+                // A closer but unreachable bank must not hide the next lot.
+                if let Some((to,delivery))=last_leg {
+                    let connected=self.roads.net.get(end).is_some_and(|&n|n!=0 && self.roads.net.get(to)==Some(&n));
+                    if !connected && (delivery || self.map.detour(end,to,1,2).is_none()) {
+                        tried.insert(end);continue;
+                    }
                 }
                 let (a,b) = (self.map.xz(road), self.map.xz(end));
                 let lower = walk + ((a.0-b.0).abs()+(a.1-b.1).abs()) as f32*CELL*0.35;
@@ -1814,8 +1828,35 @@ impl World {
         let at = (car.x, car.z);
         let heading = car.heading;
         if t.stage==Stage::Abort{return self.unload_stopped(id,t,false);}
-        let valid = self.b(t.goal).is_some() && self.bay_road(t.bay).is_some();
-        if !valid {return self.abort_trip(id,t);}
+        if self.b(t.goal).is_none() {return self.abort_trip(id,t);}
+        if self.bay_road(t.bay).is_none() {
+            // The destination is still open, but its planned parking has
+            // disappeared. Keep occupants in the moving car if another
+            // reachable stall serves the same destination. Do not invent
+            // routes out of an unfinished or already occupied parking turn.
+            let replacement=if t.stage==Stage::Road {
+                let goal_access=self.b(t.goal).unwrap().access as usize;
+                self.map.at(at.0,at.1).filter(|&k|self.map.road[k])
+                    .and_then(|k|self.choose_drive_bay_with_access(k,t.goal,None,Some((goal_access,t.delivery))))
+            }else{None};
+            let Some((bay,path))=replacement else{return self.abort_trip(id,t);};
+            // If the lane anchor in the current cell is already behind
+            // us on this straight, don't reverse to the cell centre first.
+            let first=self.corner(&path,0,1.8);
+            let leg=path.get(1).is_some_and(|&b|{
+                let (a,b)=(self.map.xz(path[0] as usize),self.map.xz(b as usize));
+                let dir=((b.0-a.0).signum() as f32,(b.1-a.1).signum() as f32);
+                dir.0*heading.sin()+dir.1*heading.cos()>0.9
+                    && (at.0-first.0)*dir.0+(at.1-first.1)*dir.1>=0.
+            }) as u16;
+            if self.traffic.bays.get(&t.bay)==Some(&id){self.traffic.bays.remove(&t.bay);}
+            self.release_parking(id);
+            self.traffic.bays.insert(bay,id);
+            t.bay=bay;t.wait=0;
+            self.people[i].path=path;self.people[i].leg=leg;
+            self.traffic.vehicles[id].trip=Some(t);
+            return true;
+        }
         if t.stage==Stage::Park&&t.next>=t.turns.len(){return self.unload_stopped(id,t,true);}
         if t.stage == Stage::Walk {
             // A road edit may invalidate the departure after this pickup
@@ -3026,6 +3067,36 @@ mod arrival_parking50_tests {
             assert!(speed>=previous && speed<=1.35);
             previous=speed;
         }
+    }
+
+    #[test]
+    fn replacement_parking_skips_unwalkable_entrance_before_choosing_farther_lot() {
+        let mut w=World::new(128,42);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        // Parallel riverside streets without a road crossing. A short
+        // inlet ends east of the nearest lot's local walking-search area.
+        for x in 0..=69 {
+            let k=w.map.idx(x,23).unwrap();
+            w.map.kind[k]=terrain::SHALLOW;
+        }
+        w.draw_road(8,20,78,20);w.draw_road(40,25,78,25);w.roads.rebuild(&w.map);
+        let goal=w.place(kind::OFFICE,55,26,1,1.).unwrap();
+        let near=w.place(PARKING,55,18,1,1.).unwrap();
+        let far=w.place(PARKING,65,18,1,1.).unwrap();
+        let start=w.map.idx(25,20).unwrap();
+        let a=w.b(near).unwrap().access as usize;
+        let b=w.b(far).unwrap().access as usize;
+        let end=w.b(goal).unwrap().access as usize;
+        assert_eq!(w.roads.net[a],w.roads.net[b]);
+        assert_ne!(w.roads.net[a],w.roads.net[end]);
+        assert!(w.map.detour(a,end,1,2).is_none());
+        assert!(w.map.detour(b,end,1,2).is_some());
+        assert_eq!(w.choose_drive_bay(start,goal,None).unwrap().0.lot,near);
+        let (bay,path)=w.choose_drive_bay_with_access(start,goal,None,Some((end,false))).unwrap();
+        assert_eq!(bay.lot,far);assert_eq!(path.first(),Some(&(start as u32)));assert_eq!(path.last(),Some(&(b as u32)));
+        assert!(w.choose_drive_bay_with_access(start,goal,None,Some((end,true))).is_none());
     }
 
     #[test]

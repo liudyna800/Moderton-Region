@@ -408,3 +408,66 @@ fn bankrupt_construction_company_releases_workers_and_cannot_cancel_new_job() {
     assert_eq!(w.people[p].money,money);
     assert_eq!(w.cities[0].stock,stock);
 }
+
+#[test]
+fn unpowered_builder_yard_does_not_go_bankrupt_or_displace_workers_over_phantom_grid_fees() {
+    use moderton_engine::types::{Act, State, slot};
+    let (mut w,_,_,_,worker)=city();
+    let home=w.place(kind::HOUSE,40,21,1,1.).unwrap();
+    let yard=w.place(kind::BUILDERS,48,21,1,1.).unwrap();
+    let plant=w.place(kind::CHP,12,21,1,1.).unwrap();
+    w.found_company(slot(yard),0);
+    let firm=w.b(yard).unwrap().company as usize-1;
+    w.people[worker].home=home;
+    w.b_mut(home).unwrap().residents+=1;
+    w.people[worker].has_car=false;
+    w.people[worker].hunger=0.1;
+    w.people[worker].energy=0.9;
+    w.put_inside(worker,home,Act::Home,10000);
+    w.cities[0].stats.open_jobs=vec![yard];w.find_job(worker);
+    assert_eq!(w.people[worker].job,yard);
+    w.go(worker,yard,Act::Work);
+    let mut walked=false;
+    for _ in 0..2500 {
+        w.tick+=1;w.update_people();
+        walked |= w.people[worker].state==State::Moving;
+        if w.people[worker].state==State::Inside && w.people[worker].place==yard {break;}
+    }
+    assert!(walked && w.people[worker].state==State::Inside && w.people[worker].place==yard);
+    assert_eq!(w.people[worker].act,Act::Work);
+    let fee=w.def(w.b(yard).unwrap()).demand as f64*0.1;
+    assert!(fee>0.);
+    let feeder=w.map.idx(37,20).unwrap();
+    w.roads.rebuild(&w.map);w.update_power();
+    assert!(w.b(plant).unwrap().powered && w.b(yard).unwrap().powered);
+    // Disconnect just this street branch; the source remains online.
+    assert!(w.set_road(feeder,false));w.roads.rebuild(&w.map);w.update_power();
+    assert!(w.b(plant).unwrap().powered && !w.b(yard).unwrap().powered);
+    // A cash-poor yard has finished six loss days. Today's books have no
+    // revenue, wages or purchases. A fictitious seventh loss would close it.
+    w.companies[firm].cash=100.;w.companies[firm].losses=6;
+    w.companies[firm].income=0.;w.companies[firm].spent=0.;
+    let saved=w.save();w=World::load(&saved).unwrap();assert_eq!(w.save(),saved);
+    let total=w.total_money();let budget=w.cities[0].cash;
+    w.company_day(firm);
+    assert!(w.companies[firm].alive,"power was not supplied: a phantom bill closed the builder yard");
+    assert_eq!(w.companies[firm].cash,100.);assert_eq!(w.companies[firm].losses,0);
+    assert_eq!(w.cities[0].cash,budget);assert_eq!(w.people[worker].job,yard);
+    assert_eq!(w.b(yard).unwrap().workers,1);assert!((w.total_money()-total).abs()<1e-7);
+    // Actual restoration of the connection must restore normal billing.
+    assert!(w.set_road(feeder,true));w.roads.rebuild(&w.map);w.update_power();
+    assert!(w.b(yard).unwrap().powered);let budget=w.cities[0].cash;let total=w.total_money();
+    w.company_day(firm);
+    assert!((w.companies[firm].cash-(100.-fee)).abs()<1e-7);
+    assert!((w.cities[0].cash-budget-fee).abs()<1e-7);
+    assert_eq!(w.companies[firm].losses,1);
+    assert!((w.total_money()-total).abs()<1e-7);
+    // An unfinished building in an older snapshot can carry a stale true
+    // display flag, but the construction site can't yet consume grid power.
+    w.b_mut(yard).unwrap().progress=0.5;
+    let saved=w.save();w=World::load(&saved).unwrap();assert_eq!(w.save(),saved);
+    let budget=w.cities[0].cash;let cash=w.companies[firm].cash;
+    w.company_day(firm);
+    assert_eq!(w.companies[firm].cash,cash);assert_eq!(w.cities[0].cash,budget);
+    assert_eq!(w.companies[firm].losses,0);
+}

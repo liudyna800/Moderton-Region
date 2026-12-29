@@ -489,7 +489,7 @@ impl World {
         // resident. A parked/servicing vehicle can obstruct it as well.
         if let Some(b)=self.b(h) {
             let point=self.door_approach(b);
-            let blocked=self.door_body_blocked(i,point)||!self.pedestrian_clear(point,point);
+            let blocked=self.door_body_blocked(i,point,false)||!self.pedestrian_clear(point,point);
             if blocked{
                 let id=self.ph(i);
                 let Some(mut j)=self.indoor_journeys.get(&id).copied()else{return true;};
@@ -508,7 +508,7 @@ impl World {
         self.admissions.door_next.insert(h,self.tick.saturating_add(EXIT_GAP));
         true
     }
-    fn door_body_blocked(&self,i:usize,point:(f32,f32))->bool {
+    fn door_body_blocked(&self,i:usize,point:(f32,f32),stationary_only:bool)->bool {
         let Some(cell)=self.map.at(point.0,point.1)else{return true;};
         let (cx,cz)=self.map.xz(cell);
         // The pedestrian spatial index is prepared before due departures
@@ -518,6 +518,7 @@ impl World {
             if self.pedestrian_cells.get(&k).is_some_and(|people|people.iter().any(|&j|{
                 let p=&self.people[j as usize];
                 j as usize!=i && p.alive && p.ride==Ride::Foot
+                    && (!stationary_only || p.state!=State::Moving)
                     && matches!(p.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse)
                     && (p.x-point.0).hypot(p.z-point.1)<DOOR_BODY_GAP
             })){return true;}
@@ -1091,7 +1092,15 @@ impl World {
                     self.yield_door(i,goal,route_target,left);
                     return;
                 }
-                if (route_target.0-x).hypot(route_target.1-z)<1.15&&!self.door_clear(goal){return;}
+                if (route_target.0-x).hypot(route_target.1-z)<1.15 {
+                    // The final threshold is a single body-sized point.
+                    // Wait on its porch rather than orbiting a stationary
+                    // occupant until a crowd retry sends us back to the road.
+                    // Ordinary moving arrivals still steer and admit normally:
+                    // two of them must not wait on each other indefinitely.
+                    if !self.door_clear(goal)
+                        || (!self.pedestrian_roadway((x,z)) && self.door_body_blocked(i,route_target,true)) {return;}
+                }
             }
             if dist > 1e-3 {
                 let take = left.min(dist);

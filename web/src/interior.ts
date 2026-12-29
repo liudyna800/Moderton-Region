@@ -1440,6 +1440,19 @@ export class Interior {
     for (let y = Math.max(0, from); y <= Math.min(this.b.floors - 1, to); y++) out.push(...this.floor(y).leaves);
     return out;
   }
+  private entranceLeaf: Leaf | null | undefined;
+  /** Door geometry for an active near shell. Its ground-floor placeholder
+   * is suppressed for the whole building, even when the active interior
+   * floor window starts upstairs. Keep just the real hinged front leaf,
+   * not every door and fitting downstairs. The immutable floor owns it. */
+  visibleLeaves(from: number, to: number): Leaf[] {
+    const leaves = this.leaves(from, to);
+    if (this.b.open && from > 0) {
+      if (this.entranceLeaf === undefined) this.entranceLeaf = this.floor(0).leaves.find(l => l.front) ?? null;
+      if (this.entranceLeaf) leaves.push(this.entranceLeaf);
+    }
+    return leaves;
+  }
   /** What a shut door leaves no way through. */
   static bar(l: Leaf): Solid {
     const along = l.side % 2 ? 0.08 : l.half, across = l.side % 2 ? l.half : 0.08;

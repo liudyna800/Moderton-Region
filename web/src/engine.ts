@@ -235,11 +235,13 @@ export class ModertonEngine {
   private keys: { home: number; job: number; flat: number } = { home: 0, job: 0, flat: 0 };
   onLocked: () => void = () => {};
   private bars(near: Interior[]): Solid[] {
-    const r = this.renderer, shut = r.shut, slot = (h: number): number => h ? h & 0xfffff : -1;
+    const r = this.renderer, shut = r.shut;
     shut.clear();
     for (const i of near) {
-      const own = slot(this.keys.home) === i.b.slot, mine = own ? i.flatUnit(this.keys.flat) : null;
-      const level = Math.round((this.body!.y - i.b.y) / 3), closed = ((r.flags[i.b.slot] ?? 0) & 8) !== 0 && slot(this.keys.job) !== i.b.slot;
+      // A demolished building can be replaced in the same slot. A key
+      // belongs to the full generation-aware building handle, not the slot.
+      const own = this.keys.home !== 0 && this.keys.home === i.b.handle, mine = own ? i.flatUnit(this.keys.flat) : null;
+      const level = Math.round((this.body!.y - i.b.y) / 3), closed = ((r.flags[i.b.slot] ?? 0) & 8) !== 0 && (!this.keys.job || this.keys.job !== i.b.handle);
       for (const l of i.leaves(level, level)) {
         const locked = l.front ? closed : l.unit > 0 && !(mine && mine[0] === l.floor && mine[1] === l.unit) && !(r.occupants.place === i.b.slot && r.occupants.answers(l));
         if (locked && l.open < 0.2) shut.add(l);

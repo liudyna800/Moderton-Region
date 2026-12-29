@@ -1344,13 +1344,13 @@ export class Interior {
     const f = this.outline(y), id = f.room[c];
     return id < 0 ? null : { id, ...f.rooms[id] };
   }
-  private readonly destinations = new Map<string, { floor: number; rooms: Room[] }[]>();
+  private readonly destinations = new Map<string, { rooms: {floor:number; cells:number[]; end:number}[]; count:number }>();
   /** The destination room is a property of the resident's activity, not the camera.
    * Only outlines are used, so the distant view never creates furniture or bodies. */
   activityRoom(id: number, act: number, flat: number, floor: number): {floor:number; cells:number[]} | null {
     const key = flat+":"+floor+":"+act;
-    let candidates = this.destinations.get(key);
-    if (!candidates) {
+    let saved = this.destinations.get(key);
+    if (!saved) {
       const own=this.flatUnit(flat,floor);
       if (flat && this.b.style >= 1 && this.b.style <= 2 && !own) return null;
       const top=this.stairs>=0?this.top:0;
@@ -1369,15 +1369,30 @@ export class Interior {
         if(usable.some(a=>a.rooms.length))all=usable;
       }
       // Use all rooms of the first available kind, not a different random room per window.
-      candidates=all;
+      let candidates=all;
       for(const kind of preferences){const match=all.map(a=>({floor:a.floor,rooms:a.rooms.filter(r=>r.kind===kind)}));if(match.some(a=>a.rooms.length)){candidates=match;break;}}
-      this.destinations.set(key,candidates);
+      // The candidate sequence is immutable for this Interior. Flatten it
+      // once, retaining its original floor/room order and weighted ranges.
+      const rooms:{floor:number;cells:number[];end:number}[]=[];
+      let count=0;
+      for(const a of candidates)for(const r of a.rooms){
+        const weight=act===8?r.cells.length:1;
+        if(weight){count+=weight;rooms.push({floor:a.floor,cells:r.cells,end:count});}
+      }
+      saved={rooms,count};this.destinations.set(key,saved);
     }
-    const count=candidates.reduce((n,a)=>n+a.rooms.reduce((sum,r)=>sum+(act===8?r.cells.length:1),0),0);
+    const {rooms,count}=saved;
     if(!count)return null;
-    let n=hash(id)%count;
-    for(const a of candidates)for(const r of a.rooms){const weight=act===8?r.cells.length:1;if(n<weight)return {floor:a.floor,cells:r.cells};n-=weight;}
-    return null;
+    const n=hash(id)%count;
+    // All ordinary activities except the weighted circulation selection
+    // have one ticket per room, so the hash is already the room index.
+    let k=n;
+    if(act===8){
+      let lo=0,hi=rooms.length;
+      while(lo<hi){const m=(lo+hi)>>>1;if(n<rooms[m].end)hi=m;else lo=m+1;}
+      k=lo;
+    }
+    const r=rooms[k];return {floor:r.floor,cells:r.cells};
   }
   private readonly circulationCache=new Map<number,number[]>();
   /** Public circulation lights on a floor used by awake people. */

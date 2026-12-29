@@ -80,3 +80,14 @@ test('a full pool of old camera-sized buffers adapts to a sustained larger view'
  assert.equal(pool.allocated,15,'new view buffers are retained after the first frame instead of allocating forever');
  assert.equal(pool.idle.length,12,'retention stays bounded');
 });
+
+test('rejected incomplete static packet cannot mark an undelivered building as already sent',()=>{
+ const d=new StaticDelta(buildingRecordWords);
+ const a=building(5,12),b=building(8,24);
+ assert.deepEqual(d.apply(packet(a)),packet(a));
+ const incomplete=packet(b,a).slice(0,-2);
+ assert.throws(()=>d.apply(incomplete),/Некорректный/);
+ // The first complete record was never delivered because the packet failed.
+ assert.deepEqual(d.apply(packet(b)),packet(b));
+ assert.equal(d.apply(packet(b)),null);
+});

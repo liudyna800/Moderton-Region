@@ -304,3 +304,41 @@ fn dealership_slot_is_released_when_customer_buys_used_car_while_waiting() {
     assert_eq!(w.traffic.vehicles[vehicle].owner, Owner::Business(dealer));
     assert_eq!(w.traffic.vehicles[used].owner, Owner::Citizen(first_id));
 }
+
+#[test]
+fn dealership_stock_counts_customers_already_heading_to_shop() {
+    let mut w = test_city();
+    w.tick = 9 * w.hour_ticks();
+    let dealer = w.place(DEALER, 34, 21, 1, 1.0).unwrap();
+    let home = w.place(kind::HOUSE, 45, 21, 1, 1.0).unwrap();
+    for x in [34,45] {w.place(PARKING,x,18,1,1.0).unwrap();}
+    let first = resident(&mut w, home);
+    let second = resident(&mut w, home);
+    w.found_company(slot(dealer), w.ph(first));
+    w.buildings[slot(dealer)].workers = 1;
+    w.buildings[slot(dealer)].powered = true;
+    w.people[first].money = 800.0;
+    w.people[second].money = 400.0;
+    w.add_vehicle(Owner::Business(dealer), dealer).unwrap();
+    w.vehicle_market(false);
+    assert!(w.visit_dealer(first));
+    assert_eq!(w.people[first].goal,dealer);
+    // The accepted customer is still descending the stairs. One car
+    // must not generate a second appointment while the first is travelling.
+    w.people[second].money = 800.0;
+    w = World::load(&w.save()).unwrap();
+    w.vehicle_market(false);
+    assert!(!w.visit_dealer(first), "a descending customer must not receive a duplicate reservation");
+    wait_until(&mut w,|w| w.people[first].state==State::Moving);
+    w.vehicle_market(false);
+    assert!(!w.visit_dealer(second), "the only car is reserved for a customer in transit");
+    wait_until(&mut w,|w| w.people[first].state==State::Inside && w.people[first].place==dealer);
+    w.vehicle_market(false);
+    assert!(!w.visit_dealer(second), "the shopper has reached the dealership but not completed the sale");
+    // A cancelled appointment frees the car for a different customer.
+    w.people[first].money=0.0;
+    w.go(first, home, Act::Home);
+    w.vehicle_market(false);
+    assert!(w.visit_dealer(second));
+    assert_eq!(w.people[second].goal,dealer);
+}

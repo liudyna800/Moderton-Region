@@ -1928,8 +1928,26 @@ impl World {
 
         let mut staff = BTreeMap::<Handle, Vec<usize>>::new();
         let mut buyers = BTreeMap::<u16, Vec<usize>>::new();
+        let mut attending = BTreeMap::<Handle, usize>::new();
         for (i, p) in self.people.iter().enumerate() {
-            if !p.alive || p.state != State::Inside {
+            if !p.alive { continue; }
+            // An appointment becomes a shopping journey when accepted.
+            // Count customers descending at home, travelling, or waiting
+            // inside a dealership until their actual sale. Otherwise the
+            // same parked car can be promised again at each market pass.
+            let shopping = match p.state {
+                State::Inside if p.goal != 0 && p.leg == Act::Shop as u16 => p.goal,
+                State::Inside if p.goal == 0 && p.act == Act::Shop => p.place,
+                State::Moving | State::Transit if p.act == Act::Shop => p.goal,
+                _ => 0,
+            };
+            if !p.has_car && p.money >= PRICE && self.b(shopping).is_some_and(|b| self.def(b).style == DEALER) {
+                *attending.entry(shopping).or_default() += 1;
+                // Legacy worlds may also hold a duplicate waiting order.
+                self.traffic.orders.remove(&self.ph(i));
+                continue;
+            }
+            if p.state != State::Inside {
                 continue;
             }
             if p.act == Act::Work
@@ -1986,7 +2004,7 @@ impl World {
                     .values()
                     .filter(|&&h| h == dealer)
                     .count();
-                for i in customers.by_ref().take(on_sale.saturating_sub(orders)) {
+                for i in customers.by_ref().take(on_sale.saturating_sub(orders + attending.get(&dealer).copied().unwrap_or(0))) {
                     self.traffic.orders.insert(self.ph(i), dealer);
                 }
                 let need =

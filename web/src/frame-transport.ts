@@ -56,6 +56,15 @@ export class StaticDelta {
   constructor(private readonly wordsAt: (data: Uint32Array, at: number) => number, private readonly maxWords = 1024 * 1024) {}
   clear(): void { this.records.clear(); this.cachedWords = 0; }
   apply(data: Uint32Array): Uint32Array | null {
+    try { return this.delta(data); }
+    catch (error) {
+      // A rejected packet was never delivered. Drop its potentially
+      // partial cache changes so the next valid export can resend them.
+      this.clear();
+      throw error;
+    }
+  }
+  private delta(data: Uint32Array): Uint32Array | null {
     if (!data[0]) return null;
     let at = 1, words = 1;
     const changed: [number, number][] = [];

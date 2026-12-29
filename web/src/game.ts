@@ -1,3 +1,4 @@
+import { bindStick } from './touch-controls';
 import { hash } from './math';
 import { intParam } from './lifecycle';
 import { store } from './world-store';
@@ -692,10 +693,7 @@ $('#kind').onchange = () => { kind = Number($<HTMLSelectElement>('#kind').value)
 
 const pad = $('#stick'), knob = $('#knob');
 const steer = (x: number, y: number): void => { engine.controls.stick.x = x; engine.controls.stick.y = y; knob.style.transform = `translate(${x * 34}px,${y * 34}px)`; };
-const touch = (e: PointerEvent): void => { const r = pad.getBoundingClientRect(), x = ((e.clientX - r.left) / r.width) * 2 - 1, y = ((e.clientY - r.top) / r.height) * 2 - 1, l = Math.max(1, Math.hypot(x, y)); steer(x / l, y / l); };
-pad.onpointerdown = (e) => { pad.setPointerCapture(e.pointerId); touch(e); };
-pad.onpointermove = (e) => { if (pad.hasPointerCapture(e.pointerId)) touch(e); };
-pad.onpointerup = pad.onpointercancel = pad.onlostpointercapture = () => steer(0, 0);
+bindStick(pad, steer);
 for (const [id, v] of [['#rise', 1], ['#sink', -1]] as const) {
   const b = $(id);
   b.onpointerdown = (e) => { b.setPointerCapture(e.pointerId); engine.controls.lift = v; };

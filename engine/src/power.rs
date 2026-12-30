@@ -155,6 +155,8 @@ impl World {
         let k = b.city.wrapping_sub(1) as usize;
         let load = self.cities.get(k).map_or(1.0, |c| (c.stats.demand * 1.15 / def.supply.max(1.0)).clamp(0.15, 1.0));
         if def.role == Role::ThermalPower {
+            // A tripped unit cannot buy coal or feed the grid. Nuclear cooling stays independent.
+            if !self.safe(i) || whole < 0.70 { return 0.0; }
             // Coal burnt per second at full load; the city buys it from the market.
             let need = 200.0 * load / self.cfg.day_ticks as f32 * 10.0;
             let Some(c) = self.cities.get_mut(k) else { return def.supply * staff * whole };

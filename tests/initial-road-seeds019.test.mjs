@@ -6,7 +6,7 @@ import test from 'node:test';
 import {readFile} from 'node:fs/promises';
 import {Simulation} from '../web/src/sim.ts';
 
-const previous=await readFile(new URL('../assets/engine-BSHb4Btj.wasm',import.meta.url)); // published 0.1.8
+const previous=await readFile(new URL('../assets/engine-B2A4eS7M.wasm',import.meta.url)); // 0.1.15 industrial layout
 const current=await readFile(new URL('../web/wasm/engine.wasm',import.meta.url));
 const size=256, chunk=32, per=size/chunk;
 const options={size,countries:3,cities:2,people:900};
@@ -30,16 +30,28 @@ function roads(sim){
   return result;
 }
 const fixtures=[
-  [7,2166,544,983],
-  [13,2297,573,1208],
-  [31,2211,569,1130],
-  [42,2267,561,1110],
-  [83,2360,581,1159]
+  [7, 2364, 569, 1224],
+  [13, 2279, 557, 1050],
+  [31, 2298, 574, 1169],
+  [42, 2287, 565, 1134],
+  [83, 2410, 588, 1229]
 ];
 for(const [seed,count,buildings,vehicles] of fixtures){
-  test(`seed ${seed}: civilian initial roads and population retain the 0.1.8 layout`,async()=>{
+  test(`seed ${seed}: civilian initial roads and population retain the 0.1.15 layout`,async()=>{
     const reference=await Simulation.create(previous,{...options,seed});
     const candidate=await Simulation.create(current,{...options,seed});
+    const cities=candidate.describe(0,0).cities.map(id=>[candidate.describe(3,id),candidate.describe(11,id).blocks]);
+    let plants=0;
+    for (;;) {
+      const record=candidate.buildings(1);
+      if(!record[0])break;
+      if(record[3]!==9)continue;
+      const [city,blocks]=cities[record[14]-1];
+      const bx=Math.floor((record[5]-city.x/12)/8),bz=Math.floor((record[6]-city.z/12)/8);
+      assert.equal(blocks.find(b=>b.bx===bx&&b.bz===bz)?.planned,4,'CHP belongs in an industrial block');
+      plants++;
+    }
+    assert.ok(plants>0);
     const a=roads(reference),b=roads(candidate);
     assert.equal(a.reduce((sum,v)=>sum+v,0),count);
     assert.equal(b.reduce((sum,v)=>sum+v,0),count);

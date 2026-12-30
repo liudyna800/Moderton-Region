@@ -264,7 +264,7 @@ impl World {
         // Only the first two outskirts sectors need a two-step bootstrap.
         // Once the town has enough surrounding blocks, grow compactly as
         // usual instead of sending roads far out to force a zoning label.
-        if c.blocks.len()>5 || !matches!(self.civilian_lot_use(kind),Some(crate::districts::INDUSTRIAL|crate::districts::AGRICULTURAL)) {return false;}
+        if (c.blocks.len()>5 && kind!=CHP) || !matches!(self.civilian_lot_use(kind),Some(crate::districts::INDUSTRIAL|crate::districts::AGRICULTURAL)) {return false;}
         let mut best=None;
         for first in available.into_iter().filter(|&b|dist(b)<=min+2) {
             for (dx,dz) in [(0,-1),(1,0),(0,1),(-1,0)] {
@@ -314,6 +314,11 @@ impl World {
             let distance=(b.0 as i32*PX).pow(2)+(b.1 as i32*PZ).pow(2);
             (rank,distance,b)
         }).collect();
+        if kind==CHP {
+            // Reserve industrial parcels for thermal generation, both at
+            // world creation and when looking for live street frontage.
+            ranked.retain(|&(rank,_,b)|rank==0 && planned_zone(c.seed,b)==INDUSTRIAL);
+        }
         ranked.sort_unstable();ranked
     }
 
@@ -464,7 +469,7 @@ impl World {
         // mixed; only separate uses once residents have a local centre.
         let initial_limit=if self.frontier {2}else{4};
         let bootstrap=self.cities[k].blocks.len()==1&&self.cities[k].buildings.len()<initial_limit;
-        let mut tried_preferred=!civil||bootstrap;
+        let mut tried_preferred=!civil||(bootstrap && kind!=CHP);
         for _ in 0..12 {
             let lot=self.find_lot(k,kind);
             if lot.is_none_or(|(_,_,rank)|rank>1)&&!tried_preferred {
@@ -895,7 +900,13 @@ impl World {
         }
         let k = self.cities.len();
         let level = self.map.cell_height(self.map.idx(x, z)?).max(1.0);
-        let seed = self.rng.next();
+        // Orient the industrial sector toward reachable land before fixing
+        // the town plan. Never rotate an existing or loaded city.
+        let original = self.rng.next();
+        let seed = (0..4).map(|turn| original.wrapping_add(turn)).find(|s| {
+            let (dx,dz) = [(1,0),(0,1),(-1,0),(0,-1)][(*s % 4) as usize];
+            self.block_ok(x,z,(dx,dz),0) && self.block_ok(x,z,(2*dx,2*dz),0)
+        }).unwrap_or(original);
         let day = self.day();
         self.cities.push(City {
             alive: true,
@@ -1637,10 +1648,11 @@ mod civilian_migration82_tests {
         w.cfg.auto_growth=false;
         w.cfg.auto_war=false;
         w.draw_road(12,20,36,20);
-        w.draw_road(60,70,112,70);
+        // Keep this synthetic street outside the newly generated industrial blocks.
+        w.draw_road(60,54,112,54);
         let old=w.place(HOUSE,20,21,2,1.).unwrap();
-        let homes=[w.place(HOUSE,68,71,2,1.).unwrap(),w.place(HOUSE,76,71,2,1.).unwrap()];
-        let jobs=[w.place(OFFICE,84,71,2,1.).unwrap(),w.place(OFFICE,96,71,2,1.).unwrap()];
+        let homes=[w.place(HOUSE,68,55,2,1.).unwrap(),w.place(HOUSE,76,55,2,1.).unwrap()];
+        let jobs=[w.place(OFFICE,84,55,2,1.).unwrap(),w.place(OFFICE,96,55,2,1.).unwrap()];
         for h in jobs { w.found_company(slot(h),0); }
         let adult=w.spawn(1,35.,true,3).unwrap();
         w.people[adult].home=old;
@@ -1755,6 +1767,23 @@ mod civilian_district98_plan_tests {
     fn block_of(w:&World,h:Handle)->(i16,i16) {
         let c=&w.cities[0];let b=w.b(h).unwrap();
         (((b.x as i32+b.w as i32/2-c.cx).div_euclid(PX)) as i16,((b.z as i32+b.d as i32/2-c.cz).div_euclid(PZ)) as i16)
+    }
+
+    #[test]
+    fn thermal_plant_uses_industrial_sector() {
+        for seed in 0..4 {
+            let mut w=fixture(seed);
+            let h=w.build(0,CHP,1.).unwrap();
+            let (x,z,_) = w.find_lot(0,HOUSE).unwrap();
+            if planned_zone(seed,(((x-64).div_euclid(PX)) as i16,((z-64).div_euclid(PZ)) as i16))!=crate::districts::INDUSTRIAL {
+                assert_eq!(w.command(&[7.,CHP as f64,x as f64,z as f64,0.,1.]),0.);
+            }
+            assert_eq!(planned_zone(seed,block_of(&w,h)),crate::districts::INDUSTRIAL);
+            if let Some((x,z,_))=w.find_live_lot(0,CHP) {
+                let c=&w.cities[0];
+                assert_eq!(planned_zone(seed,((x-c.cx).div_euclid(PX) as i16,(z-c.cz).div_euclid(PZ) as i16)),crate::districts::INDUSTRIAL);
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "moderton-region",
-  "version": "0.1.14-alpha",
+  "version": "0.1.15-alpha",
   "private": true,
   "type": "module",
   "description": "Moderton Region, god game on Moderton Engine for Moderton Region",

@@ -57,7 +57,7 @@ pub fn civilian_zone(kind: u8) -> Option<u8> {
     Some(match kind {
         HOUSE | APARTMENT | TOWER | COTTAGE..=PANORAMA => RESIDENTIAL,
         SHOP | RESTAURANT | OFFICE | crate::traffic::DEALER => COMMERCIAL,
-        FACTORY | MINE | BUILDERS | WAREHOUSE | crate::traffic::FACTORY => INDUSTRIAL,
+        CHP | FACTORY | MINE | BUILDERS | WAREHOUSE | crate::traffic::FACTORY => INDUSTRIAL,
         FARM => AGRICULTURAL,
         CITY_HALL => CENTER,
         HOSPITAL | SCHOOL | FIRE | PARK | CEMETERY | FUNERAL | DUMP | crate::traffic::PARKING => MIXED,
@@ -123,7 +123,7 @@ pub(crate) fn known_use(kind: u8, role: Role, output: u8) -> Option<u8> {
         RESIDENTIAL => role == Role::Home,
         COMMERCIAL => matches!(role, Role::Shop | Role::Meal) || role == Role::Producer && kind == OFFICE,
         INDUSTRIAL | AGRICULTURAL => (role == Role::Producer && output as usize != crate::catalog::ARMS)
-            || role == Role::Depot && kind == WAREHOUSE,
+            || role == Role::Depot && kind == WAREHOUSE || role == Role::ThermalPower && kind == CHP,
         CENTER => role == Role::CityHall,
         MIXED => matches!(role, Role::Hospital | Role::School | Role::Fire | Role::Park | Role::Depot),
         _ => false,

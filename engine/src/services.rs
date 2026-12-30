@@ -445,7 +445,7 @@ impl World {
     }
 
     /// Nothing burns, falls or waits for the excavator, so people may work inside.
-    fn safe(&self, i: usize) -> bool {
+    pub(crate) fn safe(&self, i: usize) -> bool {
         let b = &self.buildings[i];
         b.alive && !self.condemned(i) && b.fire <= 0.0 && b.progress >= 1.0 && b.floors > 0 && !self.unstable.contains(&(i as u32))
     }
@@ -4829,7 +4829,8 @@ mod civilian_weatherproofing54_tests {
             let (bx,bz)=(w.buildings[base].x as i32,w.buildings[base].z as i32);
             let net=w.roads.net[w.buildings[base].access as usize];
             let (x,z)= (0..w.map.n as i32).flat_map(|x| (0..w.map.n as i32).map(move |z|(x,z)))
-                .filter(|&(x,z)| w.fits(x,z,1,1).is_some_and(|(_,r,_)| w.roads.net[r]==net))
+                // Keep a real trip between the depot and the repair site, even in a dense industrial block.
+                .filter(|&(x,z)| w.fits(x,z,1,1).is_some_and(|(_,r,_)| w.roads.net[r]==net && (x-bx).abs()+(z-bz).abs()>=4))
                 .min_by_key(|&(x,z)|(x-bx).abs()+(z-bz).abs()).unwrap();
             slot(w.place(HOUSE,x,z,1,1.0).unwrap())
         } else {

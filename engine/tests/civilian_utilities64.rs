@@ -76,3 +76,24 @@ fn ordinary_farm_shift_pay_and_stock_survive_roundtrip(){
     assert!(w.cities[0].stock[FOOD]>stock);
     assert!((w.total_money()-old_total).abs()<1e-7);
 }
+
+#[test]
+fn thermal_trip_cuts_homes_and_lamps_unless_backup_runs(){
+    let mut w=town();
+    let a=w.place(kind::CHP,18,21,1,1.).unwrap();
+    let b=w.place(kind::CHP,48,21,1,1.).unwrap();
+    let house=w.place(kind::HOUSE,31,21,1,1.).unwrap();
+    w.roads.rebuild(&w.map);
+    let road=w.b(house).unwrap().access as usize;
+    w.b_mut(a).unwrap().fire=10.;
+    w.update_power();
+    assert!(w.b(house).unwrap().powered && w.map.powered[road]);
+    w.b_mut(b).unwrap().floors=0;
+    let fuel=w.cities[0].stock[moderton_engine::catalog::FUEL];
+    w.update_power();
+    assert!(!w.b(house).unwrap().powered && !w.map.powered[road]);
+    assert_eq!(fuel,w.cities[0].stock[moderton_engine::catalog::FUEL]);
+    w.b_mut(a).unwrap().fire=0.;
+    w.update_power();
+    assert!(w.b(house).unwrap().powered && w.map.powered[road]);
+}

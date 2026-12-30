@@ -78,7 +78,7 @@ const TOOLS: Record<string, Tool> = {
     if (frontier && !c) return say('Сначала высади жителей через «Стройка → Люди»');
     const owner = (await engine.describe(Subject.Cell,h.cell))?.city;
     const id = owner >= 0 ? owner : c?.id ?? -1;
-    if (!await engine.build(actualKind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say('Нужен свободный участок рядом с дорогой');
+    if (!await engine.build(actualKind, h.x, h.z, id, id >= 0 ? 0.02 : 1)) say(actualKind === 9 ? 'Для ТЭЦ нужен свободный участок у дороги в промышленном районе' : 'Нужен свободный участок рядом с дорогой');
     else if (id>=0) say('Стройплощадка готова. Жители достроят здание.');
   } },
   road: { name: 'Дорога', hint: 'Нажми на начало дороги, затем на конец', use: async (h) => {

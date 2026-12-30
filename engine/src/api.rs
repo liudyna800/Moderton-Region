@@ -171,6 +171,15 @@ impl World {
                     c if c >= 0 && (c as usize) < self.cities.len() => c as u16 + 1,
                     _ => self.map.idx(i(2), i(3)).map_or(0, |c| self.map.city[c]),
                 };
+                if u(1) as u8 == crate::catalog::kind::CHP {
+                    use crate::districts::{planned_zone, BLOCK_CELLS, INDUSTRIAL};
+                    let Some(c)=self.cities.get(city.wrapping_sub(1) as usize) else {return 0.0};
+                    let block=|x:i32,z:i32| ((x-c.cx).div_euclid(BLOCK_CELLS) as i16,(z-c.cz).div_euclid(BLOCK_CELLS) as i16);
+                    let def=&self.defs[crate::catalog::kind::CHP as usize];
+                    let (x,z)=(i(2),i(3));
+                    if self.map.idx(x,z).is_none() || planned_zone(c.seed,block(x,z))!=INDUSTRIAL
+                        || block(x,z)!=block(x+def.w as i32-1,z+def.d as i32-1) {return 0.0;}
+                }
                 self.place(u(1) as u8, i(2), i(3), city, if n(5) > 0.0 { f(5).min(1.0) } else { 1.0 }).unwrap_or(0) as f64
             }
             8 => {

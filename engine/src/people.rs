@@ -1452,14 +1452,18 @@ impl World {
             // vehicle/crowd detour. A displaced steering target must not
             // redefine where a numbered route leg ends.
             let canonical=(tx,tz);
-            if self.people[i].ride==Ride::Foot&&on_road
+            let park_exit=if leg==0 && on_road && self.people[i].ride==Ride::Foot {
+                self.park_exit_guide(i)
+            }else{None};
+            if park_exit.is_none() && self.people[i].ride==Ride::Foot&&on_road
                 && self.ordinary_anchor_passed(i,leg,canonical) {
                 self.people[i].leg+=1;
                 self.people[i].waited=0;
                 continue;
             }
             if self.people[i].ride==Ride::Foot && !last && (tx-x).hypot(tz-z)<8.0 && (!self.traffic.vehicles.is_empty()||!self.service_cells.is_empty()) { (tx,tz)=self.clear_walk_target(i,(tx,tz),!on_road); }
-            let detour=if self.people[i].ride==Ride::Foot {self.service_walk_detour(i,(tx,tz),!on_road)}else{None};
+            if let Some(guide)=park_exit{(tx,tz)=guide;}
+            let detour=if self.people[i].ride==Ride::Foot {self.service_walk_detour(i,(tx,tz),!on_road).or(park_exit)}else{None};
             let route_target=(tx,tz);
             if let Some(p)=detour{(tx,tz)=p;}
             let (dx, dz) = (tx - x, tz - z);
@@ -2130,6 +2134,38 @@ impl World {
                 self.greet(self.ph(i), self.ph(j), ticks);
             }
         }
+    }
+
+    /// The first street anchor is outside the park. From the far side
+    /// of its paved loop a direct chord to that anchor crosses the raised
+    /// island. Follow short chords on the loop, then the authored gate path.
+    /// This guide is not a new route node and survives a mid-walk reload.
+    fn park_exit_guide(&self,i:usize)->Option<(f32,f32)> {
+        let p=&self.people[i];
+        let cell=self.map.at(p.x,p.z)?;
+        let slot=self.map.building[cell].checked_sub(1)? as usize;
+        let b=self.buildings.get(slot)?;
+        if !b.alive || self.def(b).style!=crate::catalog::kind::PARK || b.floors!=0
+            || p.goal==self.bh(slot) || p.path.first()!=Some(&b.access) {return None;}
+        let center=((b.x as f32+0.5*b.w as f32)*CELL,(b.z as f32+0.5*b.d as f32)*CELL);
+        let (x,z)=(p.x-center.0,p.z-center.1);
+        let (gx,gz)=(b.door.0-center.0,b.door.1-center.1);
+        let g=gx.hypot(gz); if g<0.001{return None;}
+        let along=(x*gx+z*gz)/g;let side=(x*gz-z*gx)/g;
+        if along>=g-0.35 && side.abs()<1.0{return None;}
+        let r=x.hypot(z);
+        if r<0.01 || (along>0. && side.abs()<0.55) || (along>=6.25 && side.abs()<2.) {return Some(b.door);}
+        let (ux,uz)=(x/r,z/r);
+        let sign=if side.abs()<0.001 && along<0. {
+            if p.seed&1==0{1.}else{-1.}
+        }else{side.signum()};
+        // Shorten the final chord to the radial gate line; do not switch
+        // sides on successive ticks as it approaches the gate.
+        let radius=4.8+(p.seed%7) as f32*0.08;
+        if along>0. && side.abs()<0.32*r {
+            return Some((center.0+radius*gx/g,center.1+radius*gz/g));
+        }
+        Some((center.0+radius*(0.96*ux-sign*0.28*uz),center.1+radius*(0.96*uz+sign*0.28*ux)))
     }
 
     /// Time spent in a park or square: from spot to spot, with stops, until it is time to go on.
@@ -3225,12 +3261,12 @@ impl World {
         if let Some(h)=vacancy {self.try_hire_at(i,h);}
     }
 
-    fn job_vacant(&self,h:Handle,b:&Building)->bool {
+    pub(crate) fn job_vacant(&self,h:Handle,b:&Building)->bool {
         let d=self.def(b);
         b.progress>=1.0 && b.workers<d.jobs && (d.public||b.company!=0) && !self.civilian_venue_closed(h,b)
     }
 
-    fn try_hire_at(&mut self,i:usize,h:Handle)->bool {
+    pub(crate) fn try_hire_at(&mut self,i:usize,h:Handle)->bool {
         let Some(b)=self.b(h) else{return false;};
         let def=self.def(b);
         if !self.job_vacant(h,b){return false;}

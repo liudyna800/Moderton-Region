@@ -340,6 +340,8 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
     engine.controls.enabled=false;
     if(document.pointerLockElement===engine.canvas) document.exitPointerLock();
     const knob=document.getElementById('knob'); if(knob) knob.style.transform='';
-    panel.hidden=false; onVisibility?.(true); toggle(true);
+    // Reading the atlas must not switch the playfield into political picking
+    // mode. Only the explicit border buttons change the world overlay.
+    panel.hidden=false; onVisibility?.(true); void refresh();
   }, reset:()=>{serial++;search.value='';close();mode(false,false);toggle(false);} };
 }

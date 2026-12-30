@@ -13,6 +13,7 @@ pub const MAX_CARS: usize = 50_000;
 /// Half-length including clearance for a pedestrian at either bumper.
 pub(crate) const CAR_HALF: f32 = 2.42;
 const PRICE: f64 = 360.0;
+const WHOLESALE: f64 = PRICE * 55.0 / 100.0;
 const PARTS: f32 = 12.0;
 const SEATS: usize = 3;
 /// How far people walk between a building and a parked car, metres.
@@ -719,7 +720,18 @@ impl World {
         } else {
             pickup.push(start);
         }
-        let chosen = self.choose_drive_bay(road, goal, old_bay, delivery);
+        // Stock left unpaid at the dealership may already occupy a real
+        // receiving stall. Have the worker walk back to it to sign it over;
+        // do not tow the car or require a second lot on the same street.
+        let onsite=old_bay.filter(|&bay|delivery && self.traffic.bays.get(&bay)==Some(&id)
+            && self.bay_layout(bay).is_some_and(|(p,_,_)|distance(start,p)<0.05)
+            && self.b(from).zip(self.b(goal)).is_some_and(|(factory,dealer)|{
+                let d=distance(start,dealer.door);
+                d<=REACH && d<distance(start,factory.door)
+                    && self.roads.net.get(road).is_some_and(|&n|n!=0&&self.roads.net.get(dealer.access as usize)==Some(&n))
+            }));
+        let chosen = onsite.map(|bay|(bay,vec![road as u32]))
+            .or_else(||self.choose_drive_bay(road, goal, old_bay, delivery));
         let Some((bay, path)) = chosen else {
             return false;
         };
@@ -2073,6 +2085,14 @@ impl World {
                 return true;
             }
             let start = self.traffic.vehicles[id].bay;
+            if t.delivery && start==Some(t.bay) {
+                // The employee has physically reached the parked stock.
+                // Recheck the receiving road if it changed during the walk.
+                self.roads.ensure_current(&self.map);
+                let connected=self.bay_road(t.bay).zip(self.b(t.goal)).is_some_and(|(a,b)|
+                    self.roads.net.get(a).is_some_and(|&n|n!=0 && self.roads.net.get(b.access as usize)==Some(&n)));
+                return if connected { self.unload_stopped(id,t,true) } else { self.abort_trip(id,t) };
+            }
             if start.is_some_and(|bay| self.parking_is_busy(bay.lot, id))
                 || self.service_at_car(at.0, at.1, heading)
             {
@@ -2363,10 +2383,21 @@ impl World {
 
         let mut stock = BTreeMap::<Handle, Vec<usize>>::new();
         let mut inbound = BTreeMap::<Handle, usize>::new();
+        // A shipment is paid on arrival. Derive commitments from the live
+        // trips, so cancelling a trip releases its budget and loading a
+        // save cannot book the same money again. Branches share one till.
+        let mut committed = BTreeMap::<u16,usize>::new();
         for (id, car) in self.traffic.vehicles.iter().enumerate() {
             if let Some(trip) = &car.trip {
                 if trip.delivery {
                     *inbound.entry(trip.goal).or_default() += 1;
+                    if let Owner::Business(h)=car.owner {
+                        if let (Some(to),Some(from))=(self.b(trip.goal),self.b(h)) {
+                            if to.company!=0 && from.company!=0 && to.company!=from.company {
+                                *committed.entry(to.company).or_default()+=1;
+                            }
+                        }
+                    }
                 }
             } else if let Owner::Business(h) = car.owner {
                 stock.entry(h).or_default().push(id);
@@ -2462,12 +2493,17 @@ impl World {
                 let Some(facilities) = factories.get(&city) else {
                     continue;
                 };
+                let buyer = self.b(dealer).unwrap().company;
+                let Some(till) = self.companies.get(buyer as usize - 1).filter(|firm|firm.alive) else {continue;};
+                let budget = (till.cash.max(0.0)/WHOLESALE).floor() as usize;
                 let mut sent = 0;
                 for &h in facilities {
+                    let external = self.b(h).unwrap().company != buyer;
                     let (Some(workers), Some(cars)) = (staff.get_mut(&h), stock.get_mut(&h)) else {
                         continue;
                     };
                     while sent < need {
+                        if external && committed.get(&buyer).copied().unwrap_or(0)>=budget {break;}
                         let Some(&i) = workers.last() else { break; };
                         // Preserve the usual newest-first stock order, but
                         // a blocked driveway or unreachable pickup for one
@@ -2485,6 +2521,7 @@ impl World {
                         p.leg = 0;
                         p.goal = dealer;
                         self.movers.push(i as u32);
+                        if external { *committed.entry(buyer).or_default()+=1; }
                         sent += 1;
                     }
                 }
@@ -2499,13 +2536,17 @@ impl World {
             _ => 0,
         };
         let buyer = b.company;
-        if seller != buyer && seller != 0 && buyer != 0 {
+        // If another expense consumed the funds during the drive (or a
+        // firm closed), the physical car stays parked in the seller's stock.
+        // Never surrender a whole registration for a fraction of its price.
+        if ![seller,buyer].into_iter().all(|c|c.checked_sub(1).and_then(|i|self.companies.get(i as usize)).is_some_and(|firm|firm.alive)) {return;}
+        if seller != buyer {
             let (buyer, seller) = (buyer as usize - 1, seller as usize - 1);
-            let amount = self.companies[buyer].cash.min(PRICE * 0.55).max(0.0);
-            self.companies[buyer].cash -= amount;
-            self.companies[buyer].spent += amount;
-            self.companies[seller].cash += amount;
-            self.companies[seller].income += amount;
+            if self.companies[buyer].cash < WHOLESALE {return;}
+            self.companies[buyer].cash -= WHOLESALE;
+            self.companies[buyer].spent += WHOLESALE;
+            self.companies[seller].cash += WHOLESALE;
+            self.companies[seller].income += WHOLESALE;
         }
         self.traffic.vehicles[id].owner = Owner::Business(dealer);
     }

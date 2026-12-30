@@ -1371,6 +1371,7 @@ impl World {
                 continue;
             }
             let from = self.people[i].city;
+            let needs_job = (18.0..65.0).contains(&self.age(c));
             let Some(country) = self.cities.get(from.wrapping_sub(1) as usize).map(|c| c.country) else { continue };
             let to = (0..self.cities.len()).find_map(|k| {
                 let c = &self.cities[k];
@@ -1383,9 +1384,16 @@ impl World {
                 let vacancy = c.stats.open_homes.iter().copied().find(|&h| {
                     self.b(h).is_some_and(|b| b.city == city) && self.has_room(h)
                 })?;
-                Some((k, vacancy))
+                // Another arrival may already have taken the last real job
+                // since the census. Do not surrender a home or employer on
+                // the strength of stale listings. Non-workers need no offer.
+                let offer = if needs_job {
+                    Some(c.stats.open_jobs.iter().copied().find(|&h|
+                        self.b(h).is_some_and(|b| b.city==city && self.job_vacant(h,b)))?)
+                } else { None };
+                Some((k, vacancy, offer))
             });
-            if let Some((k, vacancy)) = to {
+            if let Some((k, vacancy, offer)) = to {
                 self.leave_home(i);
                 self.quit_job(i);
                 self.people[i].city = k as u16 + 1;
@@ -1397,6 +1405,11 @@ impl World {
                     self.b_mut(vacancy).expect("checked vacancy").residents += 1;
                 }
                 self.find_job(i);
+                // Keep the usual job choice when it succeeds. If its draws
+                // miss a real vacancy, finish the agreed move with that job.
+                if self.people[i].job==0 {
+                    if let Some(h)=offer {self.try_hire_at(i,h);}
+                }
             }
         }
     }
@@ -1636,6 +1649,54 @@ impl World {
 #[cfg(test)]
 mod civilian_migration82_tests {
     use super::*;
+
+    // A census is a shortlist, not a promise. Both flats remain vacant
+    // while two arriving adults compete for the final actual office job.
+    fn job_race(reload: bool) {
+        let mut w=World::new(128,93);
+        w.map.kind.fill(terrain::GRASS); w.map.height.fill(4.);
+        let country=w.add_country().unwrap();
+        for (n,c) in [(32,1),(88,2)] {assert_eq!(w.found_city(country,n,n,0),Some(c));}
+        w.cfg.auto_growth=false; w.cfg.auto_war=false;
+        w.draw_road(12,20,36,20); w.draw_road(60,54,112,54);
+        w.roads.rebuild(&w.map);
+        let old=w.place(HOUSE,20,21,1,1.).unwrap();
+        let homes=[68,76].map(|x|w.place(HOUSE,x,55,2,1.).unwrap());
+        let jobs=[84,96].map(|x|w.place(OFFICE,x,55,2,1.).unwrap());
+        for h in jobs { w.found_company(slot(h),0); }
+        // Small offices legitimately have only one position each.
+        w.defs[OFFICE as usize].jobs=1;
+        let incumbent=w.spawn(2,29.,true,7).unwrap();
+        w.people[incumbent].home=homes[0]; w.b_mut(homes[0]).unwrap().residents+=1;
+        w.people[incumbent].job=jobs[0]; w.b_mut(jobs[0]).unwrap().workers=1;
+        let applicants=[1,2].map(|fam|{
+            let i=w.spawn(1,35.,true,fam).unwrap();
+            w.people[i].home=old; w.b_mut(old).unwrap().residents+=1; i
+        });
+        if reload { w=World::load(&w.save()).unwrap(); }
+        w.cities[0].stats.open_homes.clear(); w.cities[0].stats.open_jobs.clear();
+        w.cities[1].stats.open_homes=homes.to_vec(); w.cities[1].stats.open_jobs=jobs.to_vec();
+        for _ in 0..256 { w.migrate(); }
+        let moved:Vec<_>=applicants.into_iter().filter(|&i|w.people[i].city==2).collect();
+        assert_eq!(moved.len(),1,"only the person with a real job offer should give up their home");
+        let winner=moved[0]; let waiting=applicants.into_iter().find(|&i|i!=winner).unwrap();
+        assert_eq!(w.people[winner].job,jobs[1]);
+        assert_eq!((w.people[waiting].city,w.people[waiting].home,w.people[waiting].job),(1,old,0));
+        assert_eq!(w.b(old).unwrap().residents,1);
+        // Releasing the incumbent's slot must actually unblock relocation.
+        // Their existing home is unchanged, so no new housing appears.
+        w.quit_job(incumbent);
+        for _ in 0..256 { w.migrate(); }
+        let saved=World::load(&w.save()).unwrap();
+        assert_eq!(saved.people[waiting].city,2);
+        assert!(homes.contains(&saved.people[waiting].home));
+        assert_eq!(saved.people[waiting].job,jobs[0]);
+        assert_eq!(saved.b(old).unwrap().residents,0);
+        assert_eq!(jobs.map(|h|saved.b(h).unwrap().workers),[1,1]);
+    }
+
+    #[test] fn two_jobseekers_do_not_relocate_for_one_vacancy(){job_race(false);}
+    #[test] fn only_available_job_is_claimed_after_reload(){job_race(true);}
 
     #[test]
     fn migration_retains_current_house_when_cached_destination_vacancies_are_full() {

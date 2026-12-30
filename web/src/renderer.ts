@@ -16,6 +16,7 @@ import { Program, texture, type GL } from './gl';
 import { clamp, hash, lerp, lookTo, mul, ortho, rand, visible, boxVisibility, type Mat4, type Vec3 } from './math';
 import { MeshWriter } from './mesh';
 import { DoorMesh } from './door-mesh';
+import { ChunkView } from './chunk-view';
 import { meshSpans, visibleSpans,visibleStatic } from './render-spans';
 import { modelRadius, propSpans, streetSpans, visibleProps, visibleStreets } from './static-culling';
 import * as models from './models';
@@ -102,6 +103,7 @@ export class Renderer {
   private readonly programs: Record<string, Program> = {};
   private readonly models: Record<string, Model & { data: Float32Array; vbo: WebGLBuffer; ibo?: WebGLBuffer; radius:number }> = {};
   private chunks: Chunk[] = [];
+  private chunkView=new ChunkView<Chunk>();
   private per = 0;
   private cellTex!: WebGLTexture; private heightTex!: WebGLTexture; private flagTex!: WebGLTexture;
   private roomMeta!: WebGLTexture; private roomBits!: WebGLTexture;
@@ -251,7 +253,7 @@ export class Renderer {
     this.roomMeta=texture(gl,gl.RGBA32UI,1024,64,gl.NEAREST);
     this.roomBits=texture(gl,gl.R32UI,1024,1024,gl.NEAREST);
     this.roomLights=new RoomLights();
-    this.chunks = [];
+    this.chunks = [];this.chunkView=new ChunkView<Chunk>();
     for (let z = 0; z < this.per; z++) for (let x = 0; x < this.per; x++) {
       this.chunks.push({ x, z, lo: 0, hi: 0, vao: null, vbo: null, count: 0, farAt: 0, farCount: 0, dirty: false, slots: new Set(), ranges: [], uploaded: new Map(), propsDirty: true, streetDirty: true, received: false, props: [], street: null });
     }
@@ -343,6 +345,7 @@ export class Renderer {
       }
       at += CHUNK * CHUNK;
       const side = CHUNK + 1, h = floats.subarray(at, at + side * side);
+      const oldLo=c.lo,oldHi=c.hi;
       c.lo = 1e9; c.hi = -1e9;
       for (let z = 0; z < side; z++) for (let x = 0; x < side; x++) {
         const v = h[z * side + x], i = (z0 + z) * w + x0 + x;
@@ -362,6 +365,7 @@ export class Renderer {
         }
         c.lo = Math.min(c.lo, v); c.hi = Math.max(c.hi, v);
       }
+      if(c.lo!==oldLo||c.hi!==oldHi)this.chunkView?.invalidate();
       if (heightChanged) {
         gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, x0, z0, side, side, gl.RED, gl.FLOAT, h);
@@ -1207,13 +1211,9 @@ export class Renderer {
     if (cast || !this.shadowVP) this.shadowVP = mul(ortho(span, span, -600, 600), light);
     const shadowVP = this.shadowVP;
     if (!profile.shadows) this.shadowVP = null;
-    const near = this.chunks.map((c) => {
-      const s = CHUNK * CELL, x0 = c.x * s, z0 = c.z * s;
-      if (pixel) return { c, x0, z0, s, dist: cam.art.density >= 1 ? 70 : cam.art.density >= 0.5 ? 200 : profile.detail + 1 };
-      const dx = Math.max(x0 - cam.eye[0], 0, cam.eye[0] - x0 - s), dz = Math.max(z0 - cam.eye[2], 0, cam.eye[2] - z0 - s);
-      return { c, x0, z0, s, dist: Math.hypot(dx, dz, Math.max(0, cam.eye[1] - c.hi) * 0.8) };
-    });
-    const build = (list: typeof near, p: Program, vp: Mat4): void => {
+    const seen=this.chunkView.select(this.chunks,CHUNK*CELL,cam.vp,cam.eye,pixel ?
+      (cam.art.density>=1 ? 70 : cam.art.density>=.5 ? 200 : profile.detail+1) : null);
+    const build = (list: typeof seen, p: Program, vp: Mat4): void => {
       const inView=boxVisibility(vp);
       p.use().m('u_vp', vp).i('u_flags', 3);
       for (const { c, dist } of list) {
@@ -1247,7 +1247,7 @@ export class Renderer {
         }
       }
     };
-    const props = (list: typeof near, p: Program, vp: Mat4, reach: number, full: number): void => {
+    const props = (list: typeof seen, p: Program, vp: Mat4, reach: number, full: number): void => {
       const inView=boxVisibility(vp);
       p.use().m('u_vp', vp).f('u_clock', this.clock).f('u_nightV', this.night).u('u_signalTick',this.words[0]);
       this.bindWorld(p);
@@ -1280,7 +1280,7 @@ export class Renderer {
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.5, 3);
-      const casters = near.filter(({ c, x0, z0, s }) => visible(shadowVP, x0, c.lo, z0, x0 + s, c.hi + 45, z0 + s));
+      const casters=this.chunkView.casters(shadowVP);
       build(casters, this.programs.buildingShadow, shadowVP);
       props(casters, this.programs.propShadow, shadowVP, 420, 0);
       this.drawAgents(this.programs.agentShadow, shadowVP, 0, span < 400 ? [0, 1, 2, 3] : [2, 3]);
@@ -1296,7 +1296,7 @@ export class Renderer {
         .m('u_shadowVP', shadowVP).i('u_shadow', 4).f('u_shadowOn', profile.shadows ? 1 : 0).v4('u_flash', this.flashes).v4('u_wave', this.waves);
       return p;
     };
-    const seen = near.filter(({ c, x0, z0, s }) => visible(cam.vp, x0, Math.min(c.lo, 0), z0, x0 + s, c.hi + 45, z0 + s)).sort((a, b) => a.dist - b.dist);
+
     gl.uniform4iv(common(this.programs.building).loc('u_open'), this.open);
     gl.uniform4iv(this.programs.building.loc('u_from'), this.from);
     this.bind(8,this.roomMeta); this.bind(9,this.roomBits);

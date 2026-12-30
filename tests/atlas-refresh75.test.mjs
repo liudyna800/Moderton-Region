@@ -99,3 +99,21 @@ test('atlas clicks outside or at a collapsed map neither move camera nor close t
  geo.onclick({clientX:35,clientY:45});
  assert.deepEqual(f.locations,[[6,6]]);assert.deepEqual(f.towns,[0]);assert.equal(f.el('atlas').hidden,true);
 });
+
+test('opening and closing the atlas preserves the explicit world overlay setting',async()=>{
+ const f=fixture();
+ f.map.reset(); // initial city view, borders off
+ assert.equal(f.engine.renderer.politics,0);
+ for(const expected of [0,1]){
+   f.map.open();
+   const actual=f.engine.renderer.politics;
+   const request=f.pending.shift(); assert.equal(request.what,f.Subject.Territories);
+   request.resolve(new Uint16Array([1,1,0,0]));await settle();
+   assert.equal(f.pending[0].what,f.Subject.World,'a hidden world overlay must not prevent map rendering');
+   f.el('dismiss').onclick();
+   f.pending.shift().resolve({cities:[],countries:[],population:0,buildings:0,companies:0});await settle();
+   assert.equal(actual,expected);assert.equal(f.engine.renderer.politics,expected);
+   assert.match(f.el('show').textContent,expected?/Скрыть/:/Показать/);
+   if(expected===0){f.el('layer').onclick();f.pending.shift().resolve(new Uint16Array(4));await settle();}
+ }
+});

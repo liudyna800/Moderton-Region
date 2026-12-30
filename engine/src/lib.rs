@@ -2,6 +2,7 @@
 pub mod api;
 pub mod catalog;
 pub mod city;
+mod civilian_tick;
 pub mod districts;
 pub mod combat;
 pub mod destruction;

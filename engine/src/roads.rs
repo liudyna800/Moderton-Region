@@ -161,11 +161,12 @@ impl Roads {
     /// IDs before the periodic update. Refresh once on demand, after the
     /// entire sequence of edits, before using either representation.
     pub(crate) fn ensure_current(&mut self, map:&Map) {
-        if self.dirty {self.rebuild(map);}
+        if self.dirty||self.net.len()!=map.road.len()||self.node_at.len()!=map.road.len(){self.rebuild(map);}
     }
 
     /// Route from one road cell to another as a list of turning cells, both ends included.
     pub fn route(&mut self, map: &Map, a: usize, b: usize) -> Option<Vec<u32>> {
+        if a>=map.road.len()||b>=map.road.len(){return None;}
         self.ensure_current(map);
         if !map.road[a] || !map.road[b] || self.net[a] != self.net[b] || self.net[a] == 0 {
             return None;

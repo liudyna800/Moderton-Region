@@ -37,6 +37,8 @@ pub struct World {
     #[serde(skip)]
     pub(crate) admissions: crate::people::Admissions,
     #[serde(skip)]
+    pub(crate) civilian_tick: crate::civilian_tick::CivilianTick,
+    #[serde(skip)]
     pub(crate) pedestrian_cells: crate::traffic::PedestrianCells,
     #[serde(skip)]
     pub(crate) service_cells: BTreeMap<usize, Vec<usize>>,
@@ -107,6 +109,7 @@ impl World {
             indoor_journeys: BTreeMap::new(),
             routines: Vec::new(),
             admissions: Default::default(),
+            civilian_tick: Default::default(),
             pedestrian_cells: Default::default(),
             service_cells: BTreeMap::new(),
             pedestrian_obstacles: Default::default(),
@@ -470,21 +473,44 @@ impl World {
         self.changed.insert(i as u32);
     }
 
-    /// Everybody inside runs out to the street.
+    /// Emergency placement only when the complete building disappears.
+    /// Intact or damaged buildings instead use timed civilian egress.
     pub fn evict(&mut self, i: usize) {
         let h = self.bh(i);
-        let door = self.buildings[i].door;
-        for k in 0..self.people.len() {
-            if self.people[k].alive && self.people[k].state == State::Inside && self.people[k].place == h {
-                self.leave(k);
-                let c = &mut self.people[k];
-                (c.x, c.z) = door;
-                c.goal = 0;
-                c.path.clear();
-                c.state = State::Moving;
-                self.movers.push(k as u32);
-                self.collapse_person(k);
+        let door = self.door_approach(&self.buildings[i]);
+        let residents: Vec<_> = self.people.iter().enumerate()
+            .filter(|(_,c)|c.alive && c.state==State::Inside && c.place==h)
+            .map(|(k,_)|k).collect();
+        if residents.is_empty() {return;}
+        self.index_pedestrians();
+        let mut spots = crate::civilian_tick::EvictionSpots::new(door);
+        for &id in &self.movers {
+            if let Some(p)=self.people.get(id as usize).filter(|p|p.alive && p.state!=State::Inside && p.ride==Ride::Foot) {
+                if (p.x-door.0).abs()<152.0 && (p.z-door.1).abs()<152.0 {spots.reserve((p.x,p.z));}
             }
+        }
+        for k in residents {
+            // Use real nearby ground/aprons, never a live neighbouring room,
+            // vehicle or lane. The old interior has ceased to be usable.
+            let mut selected=None;
+            while let Some(p)=spots.next() {
+                if !spots.clear(p) || self.pedestrian_roadway(p) || !self.pedestrian_surface(k,p,false)
+                    || !self.pedestrian_clear(p,p) {continue;}
+                selected=Some(p);break;
+            }
+            // Degenerate map or extremely overcrowded legacy save: retain
+            // the old exterior threshold rather than placing someone in water.
+            let point=selected.unwrap_or(door);
+            self.leave(k);
+            self.release_lane(k);
+            let c = &mut self.people[k];
+            (c.x,c.z)=point;
+            c.goal=0;c.path.clear();c.leg=0;c.place=0;c.wake=0;
+            c.ride=Ride::Foot;c.state=State::Moving;c.act=Act::Shelter;c.waited=0;
+            self.movers.push(k as u32);
+            self.register_foot_exit(k);
+            self.collapse_person(k);
+            spots.reserve((self.people[k].x,self.people[k].z));
         }
     }
 

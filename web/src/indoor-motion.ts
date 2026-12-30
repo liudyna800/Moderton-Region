@@ -3,6 +3,10 @@ export type IndoorPoint = [number, number, number];
 export interface Journey { phase: number; start: number; end: number; from: number; floor: number }
 /** Fraction along a stable door-to-room route. A mid-entry evacuation reverses the same route. */
 export function journeyFraction(j: Journey, tick: number): number {
+  // The core uses equal start/end timestamps to suspend a departure at
+  // its last completed fraction until the building's exit becomes legal.
+  // It is not a one-tick transition or a request to restart the route.
+  if(j.phase>1&&j.start===j.end)return Math.max(0,Math.min(1,j.from));
   const t = Math.max(0, Math.min(1,(tick-j.start)/Math.max(1,j.end-j.start)));
   return j.from + ((j.phase === 1 ? 1 : 0)-j.from)*t;
 }

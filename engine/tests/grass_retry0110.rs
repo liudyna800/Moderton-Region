@@ -93,6 +93,9 @@ fn no_reachable_street_after_road_closure_still_cancels_trip(){
     let (mut w,i,_home,start)=town();
     let _blockers=crowd(&mut w,i);
     let closed=w.map.idx(40,20).unwrap();assert!(w.set_road(closed,false));
+    // Removing a road leaves its raised, walkable embankment. This test
+    // is for a genuinely disconnected landing; restore the flooded cell.
+    w.map.kind[closed]=terrain::SHALLOW;
     for _ in 0..500{
         w.update_people();w.tick+=1;
         let p=&w.people[i];assert_eq!(w.map.at(p.x,p.z),Some(start));

@@ -71,6 +71,31 @@ fn pedestrians_wait_on_the_kerb_but_clear_the_road_on_red(){
 }
 
 #[test]
+fn crossing_owns_both_sides_of_the_junction_cell_seam() {
+    let (mut w,k)=cross();let (x,z)=w.map.center(k);
+    let outside=(x-3.45,z-6.08);
+    let inside=(x-3.45,z-5.92);
+    assert_ne!(w.map.at(outside.0,outside.1),w.map.at(inside.0,inside.1));
+    at_phase(&mut w,k,345);
+    // A single crossing spans both cells: no freeze or retreat in traffic
+    // merely because the light changed at the map-cell boundary.
+    assert!(w.pedestrian_signal_open(outside,inside));
+    assert!(w.pedestrian_signal_open(inside,outside));
+    // The same cell seam cannot grant a longitudinal road-centre entry.
+    assert!(!w.pedestrian_signal_open((x,z-6.1),(x,z-5.9)));
+    // Coupled sideways and longitudinal steps during a real zebra crossing
+    // can span the seam; crossing laterally does not become a red trap.
+    assert!(w.pedestrian_signal_open((x,z-6.08),(x+0.2,z-5.92)));
+    // Approaching the controlled arm from ordinary roadway cannot use
+    // that unrelated roadway as authorization to enter on red.
+    let ordinary=(x-3.45,z-7.08);let monitored=(x-3.45,z-6.91);
+    assert!(!w.pedestrian_signal_open(ordinary,monitored));
+    assert!(!w.pedestrian_signal_open((x-3.75,z-6.08),outside));
+    at_phase(&mut w,k,220);
+    assert!(w.pedestrian_signal_open(ordinary,monitored));
+}
+
+#[test]
 fn a_real_commuter_waits_on_red_and_drives_across_on_green(){
     use moderton_engine::{catalog::kind,map::terrain,traffic::{Owner,PARKING},types::{Act,State}};
     let mut w=World::new(128,42);

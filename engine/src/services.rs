@@ -2749,9 +2749,12 @@ impl World {
                             self.face(w.who, s.at(9.0, 0.0));
                         }
                     }
-                    if t.timer % 50 == 10 {
-                        self.evict(i);
-                    }
+                    // A scheduled civic demolition must not remove a floor
+                    // underneath people waiting at a real door or stairwell.
+                    if self.buildings[i].occupants>0 {
+                        if t.timer % 50 == 10 {self.evacuate_building(i);}
+                        false
+                    } else {
                     if t.timer > 250 && t.timer % 60 == 0 {
                         let floors = self.buildings[i].floors;
                         let cut = self.services.cuts.entry(h).or_default();
@@ -2764,6 +2767,7 @@ impl World {
                         }
                     }
                     false
+                    }
                 }
             }
         };

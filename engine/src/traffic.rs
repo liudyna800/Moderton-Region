@@ -875,9 +875,16 @@ impl World {
     fn recover_car(&mut self, id: usize, reserved: Option<Bay>) -> bool {
         let car = &self.traffic.vehicles[id];
         let from = (car.x, car.z);
+        // A vacant stall on the far side of a severed road cannot receive
+        // even an empty car by tow. Retain the off-road legacy fallback
+        // when no actual road can be identified at the car's position.
+        let origin_net=self.map.at(from.0,from.1).filter(|&k|self.map.road[k]).map(|k|{
+            self.roads.ensure_current(&self.map);self.roads.net[k]
+        });
         // Never recover an empty vehicle onto a pedestrian, including a
         // driver or passenger who just left that vehicle this same tick.
         let available=|bay:Bay| self.traffic.bays.get(&bay).is_none_or(|&owner|owner==id)
+            && origin_net.is_none_or(|net|self.bay_road(bay).is_some_and(|k|self.roads.net[k]==net))
             && self.bay_layout(bay).is_some_and(|(at,yaw,_)|self.parked_position_clear(id,at,yaw));
         let bay = reserved
             .filter(|&bay| available(bay))
@@ -2004,9 +2011,19 @@ impl World {
         let heading = car.heading;
         if t.stage==Stage::Abort{return self.unload_stopped(id,t,false);}
         if self.b(t.goal).is_none() {return self.abort_trip(id,t);}
-        if self.bay_road(t.bay).is_none() {
+        let bay_gate = self.bay_road(t.bay);
+        // A road edit can isolate a parking lot without touching its actual
+        // driveway. Compare the car's current road, NOT the trip origin:
+        // a cut behind the vehicle must not cancel its valid reservation.
+        // One lazy graph refresh per edit; no new route search on intact trips.
+        let isolated = t.stage == Stage::Road && bay_gate.is_some_and(|gate| {
+            self.roads.ensure_current(&self.map);
+            self.roads.nets > 1 && self.map.at(at.0, at.1).is_some_and(|k|
+                self.map.road[k] && self.roads.net[k] != self.roads.net[gate])
+        });
+        if bay_gate.is_none() || isolated {
             // The destination is still open, but its planned parking has
-            // disappeared. Keep occupants in the moving car if another
+            // disappeared or lost road access. Keep occupants in the car if another
             // reachable stall serves the same destination. Do not invent
             // routes out of an unfinished or already occupied parking turn.
             let replacement=if t.stage==Stage::Road {

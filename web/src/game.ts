@@ -454,7 +454,15 @@ async function state(id: number): Promise<void> {
   card(c.name, [['Президент', c.presidentName || 'не выбран'], ['Казна', num(c.cash)], ['Налог', percent(c.tax)], ['Воюет с', enemies.map((o) => o.name).join(', ') || 'ни с кем']],
     others.map((o) => { const on = c.war.includes(o.id); return { label: `${on ? 'Мир с' : 'Война с'}: ${o.name}`, run: async () => { await engine.war(id, o.id, !on); await state(id); } }; }));
 }
-const map = atlas(engine, look, town, state);
+// Keep the whole playfield (including dynamically created HUD buttons) out
+// of pointer, keyboard and accessibility navigation while a sheet is open.
+function syncWorldHud(focus: string): void {
+  const menu=$('#menu'), atlas=$('#atlas'), hud=$('#worldHud');
+  hud.inert=!menu.hidden || !atlas.hidden;
+  const target=$(focus);
+  if (!target.hidden && !target.closest('[hidden],[inert]')) target.focus({preventScroll:true});
+}
+const map = atlas(engine, look, town, state, open => syncWorldHud(open ? '#dismiss' : '#states'));
 
 // ---- camera -------------------------------------------------------------------------------------
 
@@ -544,7 +552,7 @@ async function ready(initialSpeed = 1): Promise<void> {
     }
     group('found'); choose('pioneers');
   }
-  $('#note').hidden = true; $('#menu').hidden = true; engine.controls.enabled = true;
+  $('#note').hidden = true; $('#menu').hidden = true; engine.controls.enabled = true; syncWorldHud('#view');
 }
 async function open(): Promise<void> {
   await menuTask(async () => {
@@ -800,8 +808,8 @@ $('#views').onclick = () => {
 $('#hand').onclick = () => { group(''); closeCard(); $('#note').hidden=true; };
 
 $('#close').onclick = () => { closeCard(); };
-$('#open').onclick = () => { stopTracking(); closeCard(); engine.controls.enabled = false; engine.controls.reset(); if (document.pointerLockElement === engine.canvas) document.exitPointerLock(); $('#knob').style.transform = ''; $('#menu').hidden = false; $('#back').hidden = !engine.active; };
-$('#back').onclick = () => { $('#menu').hidden = true; engine.controls.enabled = true; };
+$('#open').onclick = () => { stopTracking(); closeCard(); engine.controls.enabled = false; engine.controls.reset(); if (document.pointerLockElement === engine.canvas) document.exitPointerLock(); $('#knob').style.transform = ''; $('#menu').hidden = false; $('#back').hidden = !engine.active; syncWorldHud(engine.active ? '#back' : '#fresh'); };
+$('#back').onclick = () => { $('#menu').hidden = true; engine.controls.enabled = true; syncWorldHud('#open'); };
 $('#save').onclick = () => void save();
 $('#downloadSave').onclick = () => void downloadSave();
 $('#load').onclick = () => void open();

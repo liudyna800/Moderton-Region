@@ -56,7 +56,7 @@ pub(crate) struct Admissions {
     preparing: BTreeMap<Handle,u32>, // residents with a usable, scheduled descent from a different building
     door_next: BTreeMap<Handle,u32>,
     exit_slots: BTreeMap<Handle,BTreeSet<(u32,Handle)>>,
-    nearby: BTreeMap<usize,Vec<usize>>,
+    nearby: BTreeMap<(usize,i32),Vec<usize>>,
     entry_turns: BTreeMap<Handle,Option<usize>>,
 }
 const ENTRY_GAP:u32=5;
@@ -448,7 +448,7 @@ impl World {
     /// A building with real ordered evacuees is not a destination, even if
     /// the flames are already out. Rebuild on load, then only while there
     /// are active evacuations. No full-population scan per route/footstep.
-    fn refresh_evacuation_index(&mut self) {
+    pub(crate) fn refresh_evacuation_index(&mut self) {
         if self.admissions.evacuation_tick==Some(self.tick){return;}
         if self.admissions.evacuation_tick.is_none() || !self.admissions.evacuating.is_empty() {
             let mut counts=BTreeMap::new();
@@ -2183,6 +2183,18 @@ impl World {
         }
     }
 
+    fn nearby_venues(&mut self,cx:i32,cz:i32,radius:i32)->Vec<usize> {
+        let cell=self.map.idx(cx,cz);
+        if let Some(list)=cell.and_then(|k|self.admissions.nearby.get(&(k,radius))){return list.clone();}
+        let mut unique=BTreeSet::new();
+        for dz in -radius..=radius{for dx in -radius..=radius{
+            if let Some(k)=self.map.idx(cx+dx,cz+dz).and_then(|k|self.map.building[k].checked_sub(1)){unique.insert(k as usize);}
+        }}
+        let list:Vec<_>=unique.into_iter().collect();
+        if let Some(k)=cell{self.admissions.nearby.insert((k,radius),list.clone());}
+        list
+    }
+
     /// Select an available destination using normal civilian access rights.
     pub fn take_cover(&mut self, i: usize, threat: Option<(f32, f32)>) {
         self.refresh_evacuation_index();
@@ -2194,18 +2206,21 @@ impl World {
         let (cx,cz)=((me.0/CELL) as i32,(me.1/CELL) as i32);
         let far=|a:(f32,f32),b:(f32,f32)|(a.0-b.0).hypot(a.1-b.1);
         self.prepare_crowd();
-        let cell=self.map.idx(cx,cz);
-        let mut candidates=if let Some(cached)=cell.and_then(|cell|self.admissions.nearby.get(&cell)){cached.clone()}else{
-            let mut unique=BTreeSet::new();
-            for dz in -13..=13{for dx in -13..=13{
-                if let Some(k)=self.map.idx(cx+dx,cz+dz).and_then(|k|self.map.building[k].checked_sub(1)){unique.insert(k as usize);}
-            }}
-            let list:Vec<_>=unique.into_iter().collect();
-            if let Some(cell)=cell{self.admissions.nearby.insert(cell,list.clone());}
-            list
-        };
-        if self.b(home).is_some()&&!candidates.contains(&slot(home)){candidates.push(slot(home));}
         let old_inbound=self.inbound_goal(i);
+        let mut candidates=self.nearby_venues(cx,cz,13);
+        // If all the available public entrances in this neighbourhood are
+        // already busy, compare the next blocks before sending still more
+        // people to a single door. A private home never becomes public.
+        let queued=|h|self.admissions.incoming.get(&h).copied().unwrap_or(0).saturating_sub(u32::from(old_inbound==h));
+        if !self.shelter_available(i,home)
+            && candidates.iter().any(|&k|{let h=self.bh(k);queued(h)>=32 && self.shelter_available(i,h)})
+            && !candidates.iter().any(|&k|{
+                let h=self.bh(k);let b=&self.buildings[k];let n=queued(h);
+                n<16 && n+(b.occupants as u32)<crowd_capacity(b) && self.shelter_available(i,h)
+            }) {
+            candidates=self.nearby_venues(cx,cz,26);
+        }
+        if self.b(home).is_some()&&!candidates.contains(&slot(home)){candidates.push(slot(home));}
         let mut ranked=Vec::new();
         for k in candidates{
             let h=self.bh(k);
@@ -2311,8 +2326,19 @@ impl World {
         let c = &self.people[i];
         let from=(c.x,c.z);
         let (nx, nz)=(c.x+dx*scale,c.z+dz*scale);
-        if self.map.at(nx,nz).is_some_and(|k|!self.map.is_water(k)&&self.map.building[k]==0) {
-            if let Some(next)=self.pedestrian_step(i,(nx,nz),false).filter(|&p|p!=from && (p.0-from.0).hypot(p.1-from.1)<=budget+0.0002) {
+        // An idle turn isn't a route across traffic. Keep the tangential
+        // component of a step into the kerb where possible; the normal
+        // steering solver still has to clear people and cars. Committed
+        // crossings, including a stranded walker's exit, use advance().
+        let mut desired=(nx,nz);
+        if self.pedestrian_roadway(desired) {
+            let a=(nx,from.1);let b=(from.0,nz);
+            desired=if !self.pedestrian_roadway(a){a}
+                else if !self.pedestrian_roadway(b){b}else{return;};
+        }
+        if self.map.at(desired.0,desired.1).is_some_and(|k|!self.map.is_water(k)&&self.map.building[k]==0) {
+            if let Some(next)=self.pedestrian_step(i,desired,false).filter(|&p|p!=from
+                && (p.0-from.0).hypot(p.1-from.1)<=budget+0.0002 && !self.pedestrian_roadway(p)) {
                 let c=&mut self.people[i];c.heading=(next.0-from.0).atan2(next.1-from.1);
                 (c.x,c.z)=next;
             }
@@ -3143,6 +3169,7 @@ impl World {
         self.b(h).is_some_and(|b| {
             let cap = self.def(b).housing as u32 * b.floors as u32 / self.def(b).floors.max(1) as u32;
             b.progress >= 1.0 && (b.residents as u32) < cap
+                && !self.unsafe_destination(h,b,Act::Home)
         })
     }
 

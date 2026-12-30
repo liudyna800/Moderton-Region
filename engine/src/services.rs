@@ -1993,9 +1993,92 @@ impl World {
         t.way.splice(start..end,[ease,pass,merge]);t.wait=0;false
     }
 
+    /// Before crossing the near lane from a kerb, let an oncoming vehicle
+    /// already travelling in that lane pass. A loaded trip from an older save
+    /// may already have nosed out: ease back towards its recorded kerb on a
+    /// short checked arc, never past it or through someone behind the cab.
+    fn yield_kerb_departure(&self,t:&mut Trip)->bool {
+        if t.phase!=Back || t.duty!=Medic || t.load==0 || t.next==0 || t.next>20 || t.way.len()<3{return false;}
+        let (start,first)=(t.way[0],t.way[1]);
+        let at=(t.x,t.z); if (at.0-start.0).hypot(at.1-start.1)>6.5{return false;}
+        let Some(k)=self.map.at(start.0,start.1)else{return false;};
+        let mask=self.map.road_mask(k);if !self.map.road[k]{return false;}
+        let (a,b)=(first.0-start.0,first.1-start.1);
+        let f=match mask{
+            0b1010 if a.abs()>0.2 && b.abs()<0.015=>(a.signum(),0.),
+            0b0101 if b.abs()>0.2 && a.abs()<0.015=>(0.,b.signum()),
+            _=>return false,
+        };
+        let n=(-f.1,f.0);
+        let center=self.map.center(k);
+        let across=|p:(f32,f32)|(p.0-center.0)*n.0+(p.1-center.1)*n.1;
+        // This is a U-turn from the opposite kerb, not a pull-out with
+        // traffic or a vehicle already following its normal return lane.
+        if (across(start)+KERB).abs()>0.12 || across(at)>-0.8 ||
+            !t.way.iter().take(24).any(|&p|across(p)>0.5){return false;}
+        let street=|p:(f32,f32)|self.map.at(p.0,p.1).is_some_and(|c|self.map.road[c]&&self.map.road_mask(c)==mask);
+        if !street(at){return false;}
+        let conflict=self.services.cars.iter().any(|c|{
+            if c.id==t.id || c.sin*f.0+c.cos*f.1> -0.98 || (across((c.x,c.z))+LANE).abs()>0.35{return false;}
+            let along=(c.x-start.0)*f.0+(c.z-start.1)*f.1;
+            // The road follower can cover ~40m while the slower cab merges;
+            // release when the passing vehicle's rear has cleared the kerb.
+            (-c.body_half-Self::half(t.duty)-1.0..=45.).contains(&along)
+                && (0..=(along.abs()/4.).ceil() as u32).all(|j|street((start.0+f.0*along.signum()*j as f32*4., start.1+f.1*along.signum()*j as f32*4.)))
+        });
+        if !conflict{return false;}
+        // A loaded older trip can already be partly in the lane. Follow
+        // the short reverse arc tangent to the original kerb, not a lateral
+        // jump or an in-place rotation. In kerb coordinates a circle
+        // through (0,0) and (u,v) has radius (u²+v²)/(2v).
+        let u=(at.0-start.0)*f.0+(at.1-start.1)*f.1;
+        let v=(at.0-start.0)*n.0+(at.1-start.1)*n.1;
+        let chord=u.hypot(v);
+        if chord<0.001 {t.v=0.;t.next=1;t.wait=t.wait.saturating_add(1);return true;}
+        if u<0. || v< -0.005 || v>u {return false;}
+        let step=chord.min(0.16);
+        let (lateral,longitudinal,tangent)=if v>0.001{
+            let r=(u*u+v*v)/(2.*v);
+            if r<2.8{return false;}
+            let angle=2.*v.atan2(u);
+            let next_angle=(angle-0.16/r).max(0.);
+            // Use sin²(a/2) instead of 1-cos(a) on nearly straight arcs.
+            // Look ahead along the reverse arc for the cab's heading, so
+            // the outer chassis corner can clear the edge of the street.
+            (2.*r*(0.5*next_angle).sin().powi(2),r*next_angle.sin(),(next_angle-0.85/r).max(0.))
+        }else{(0.,(u-step).max(0.),0.)};
+        t.v=0.; // Only stop the existing drive after accepting the manoeuvre.
+        let next=(start.0+f.0*longitudinal+n.0*lateral,start.1+f.1*longitudinal+n.1*lateral);
+        let (sn,cs)=tangent.sin_cos();
+        let mut yaw=t.yaw;
+        turn(&mut yaw,angle((f.0*cs+n.0*sn,f.1*cs+n.1*sn)),(0.4*step).min(0.055));
+        // An old departure may already overhang the kerb. Permit a
+        // corrective reverse only if its whole chassis moves back inwards.
+        let edge=|p:(f32,f32),h:f32|{
+            let body=Self::service_body(t,p,h);
+            across(p).abs()+body.body_half*(body.sin*n.0+body.cos*n.1).abs()+body.width*(body.sin*f.0+body.cos*f.1).abs()
+        };
+        let limit=edge(at,t.yaw).max(crate::map::CELL*0.5);
+        let mid=((at.0+next.0)*0.5,(at.1+next.1)*0.5);
+        let dyaw=(yaw-t.yaw).sin().atan2((yaw-t.yaw).cos());
+        if street(next) && edge(next,yaw)<=limit && edge(mid,t.yaw+0.5*dyaw)<=limit
+            && !self.service_body_blocked(t,at,t.yaw,next,yaw)
+            && !self.service_pedestrian_ahead(at,t.yaw,next,yaw,Self::half(t.duty)){
+            (t.x,t.z,t.yaw)=(next.0,next.1,yaw);
+            // Roll back only the already-travelled part of the first
+            // departure; forward travel resumes through the same path.
+            while t.next>1 {
+                let prev=t.way[t.next as usize-1];
+                if (prev.0-start.0)*f.0+(prev.1-start.1)*f.1<longitudinal{break;}
+                t.next-=1;
+            }
+        }
+        t.wait=t.wait.saturating_add(1);true
+    }
+
     /// Drives along the way with inertia: slower into bends, never into anything. True at its end.
     fn steer(&mut self, t: &mut Trip, most: f32) -> bool {
-        if self.recover_kerb_lane(t)||self.recover_kerb_turn(t){return false;}
+        if self.yield_kerb_departure(t)||self.recover_kerb_lane(t)||self.recover_kerb_turn(t){return false;}
         let half = Self::half(t.duty);
         let reach = half + t.v * t.v / (2.0 * BRAKE) + 5.0;
         // What lies ahead: bends, the end of the way and other vehicles.
@@ -3909,6 +3992,50 @@ mod sidewalk_tests {
             eprintln!("saved turn {fx},{fz} rear car={rear_car}: reverse {reversed:.3}m, total {distance:.3}m gap {minimum:.4}");
             assert!(finished&&mid&&reversed<4. && distance>170. && w.services.treated==1);
             assert_eq!(w.people[patient].place,clinic);assert_eq!(w.people[patient].act,Act::Heal);
+        }
+    }
+
+    #[test]
+    fn occupied_lane_has_priority_over_a_medical_turn_from_the_kerb() {
+        for (fx,fz) in [(-1.,0.),(0.,1.),(1.,0.),(0.,-1.)] {
+            let mut w=World::new(128,42);w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+            let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+            if fx==0.{w.draw_road(40,10,40,70);}else{w.draw_road(10,40,70,40);}
+            let k=w.map.idx(40,40).unwrap();
+            let dest=w.map.idx(40-15*fx as i32,40-15*fz as i32).unwrap();
+            let s=Site{r:w.map.center(k),d:(fx,fz),n:(-fz,fx)};
+            let start=s.at(-KERB,0.);let mut van=parked_scene(Medic,17,k as u32,0,0,start,angle(s.d));
+            van.way=smooth(&w.pull_out(&van,k as u32,dest as u32).unwrap());van.phase=Back;van.load=1;van.next=1;
+            let mut other=parked_scene(Medic,18,k as u32,0,0,s.at(-LANE,24.),angle((-fx,-fz)));
+            other.phase=Back;other.load=1;
+            w.survey(std::slice::from_ref(&other));
+            for _ in 0..25 {assert!(!w.steer(&mut van,1.7));assert_eq!((van.x,van.z,van.next),(start.0,start.1,1));}
+            // This second setup mimics a saved manoeuvre which was already
+            // slightly out of the bay when the traffic conflict appeared.
+            w.survey(&[]);
+            for _ in 0..100 {w.steer(&mut van,1.7);if (van.x-start.0).hypot(van.z-start.1)>2.3{break;}}
+            assert!((van.x-start.0).hypot(van.z-start.1)>2.3);
+            let held=(van.x,van.z,van.yaw);let (sn,cs)=van.yaw.sin_cos();
+            let blocker=w.spawn(1,30.,true,77).unwrap();
+            w.people[blocker].ride=Ride::Foot;w.people[blocker].state=State::Possessed;
+            (w.people[blocker].x,w.people[blocker].z)=(held.0-sn*2.98,held.1-cs*2.98);
+            w.index_pedestrians();w.survey(std::slice::from_ref(&other));
+            for _ in 0..25 {assert!(!w.steer(&mut van,1.7));assert_eq!((van.x,van.z,van.yaw),held);}
+            w.people[blocker].state=State::Inside;w.index_pedestrians();w.survey(std::slice::from_ref(&other));
+            for _ in 0..80 {
+                let at=(van.x,van.z,van.yaw);assert!(!w.steer(&mut van,1.7));
+                let step=(van.x-at.0).hypot(van.z-at.1);
+                let turn=(van.yaw-at.2).sin().atan2((van.yaw-at.2).cos()).abs();
+                assert!(step<=0.161 && turn<=0.4*step+0.0001);
+            }
+            assert!((van.x-start.0).hypot(van.z-start.1)<0.002, "dir={fx},{fz} start={start:?} held={held:?} end=({},{},{}) next={} pts={:?}",van.x,van.z,van.yaw,van.next,&van.way[..12]);
+            assert_eq!(van.next,1);
+            // After the through vehicle has passed, the same trip leaves.
+            (other.x,other.z)=s.at(-LANE,-14.);w.survey(std::slice::from_ref(&other));
+            assert!(!w.steer(&mut van,1.7));assert_ne!((van.x,van.z),start);
+            w.survey(&[]); // through traffic continues on its way
+            let mut done=false;for _ in 0..1500{if w.steer(&mut van,1.7){done=true;break;}}
+            assert!(done);assert!((van.x-start.0).hypot(van.z-start.1)>150.);
         }
     }
 

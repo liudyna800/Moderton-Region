@@ -5,6 +5,11 @@ import { LIGHT_WORDS } from './protocol';
 const WIDTH=1024, SLOTS=65536, MAX_WORDS=WIDTH*WIDTH;
 const floatBits=new Float32Array(1), uintBits=new Uint32Array(floatBits.buffer);
 const bits=(n:number):number=>{floatBits[0]=n;return uintBits[0];};
+interface AtlasUpdate {
+  meta:Uint32Array;words:Uint32Array;metaRows:number;
+  /** Sparse mask edits with an unchanged slot/offset table. One GL rectangle. */
+  patch?:{x:number;y:number;width:number;height:number;offset:number};
+}
 interface Entry { b:Building; roster:number[]; words:Uint32Array }
 const same=(a:ArrayLike<number>,b:ArrayLike<number>):boolean=>{
   const n=a.length;if(n!==b.length)return false;
@@ -33,7 +38,7 @@ export class RoomLights {
   private pausedSources:{slots:number[];sources:(Building|undefined)[]}|undefined;
   /** A paused camera sweep may receive identical light snapshots. The frame
    * buffer is transferable/recycled, so check owned bytes and every source. */
-  updatePaused(roster:Uint32Array,buildings:ReadonlyMap<number,Building>,flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
+  updatePaused(roster:Uint32Array,buildings:ReadonlyMap<number,Building>,flags:Uint8Array):AtlasUpdate|null {
     if(this.pausedRoster&&this.pausedSources&&same(roster,this.pausedRoster)){
       const {slots,sources}=this.pausedSources;
       let valid=true;
@@ -54,7 +59,7 @@ export class RoomLights {
     this.pausedRoster=roster.slice();this.pausedSources={slots,sources};return picture;
   }
   invalidatePaused():void { if(this.pausedRoster){this.pausedRoster=undefined;this.pausedSources=undefined;} }
-  update(roster:Uint32Array,buildings:ReadonlyMap<number,Building>, flags:Uint8Array):{meta:Uint32Array;words:Uint32Array;metaRows:number}|null {
+  update(roster:Uint32Array,buildings:ReadonlyMap<number,Building>, flags:Uint8Array):AtlasUpdate|null {
     const groups=new Map<number,number[]>();
     // Consecutive records for one building can reuse the current group.
     // For scattered packets keep the simple map loop. Inspect a bounded
@@ -84,7 +89,8 @@ export class RoomLights {
         g.push(roster[k+1],roster[k+2]);
       }
     }
-    let changed=false;
+    let changed=false,layoutStable=true;
+    let patches:number[]|undefined;
     const next=new Map<number,Entry>();
     for(const [slot,people] of groups){
       const b=buildings.get(slot)!;
@@ -120,13 +126,41 @@ export class RoomLights {
       // module. Avoid rebuilding the full atlas unless the packed output
       // can actually differ. Entries still retain the latest roster.
       const unchanged=!!old&&same(words,old.words);
-      if(!old||!unchanged||b.x!==old.b.x||b.z!==old.b.z||bits(b.y)!==bits(old.b.y)
-         ||b.w!==old.b.w||b.d!==old.b.d||b.floors!==old.b.floors)changed=true;
+      if(!old||old.words.length!==words.length||b.x!==old.b.x||b.z!==old.b.z||bits(b.y)!==bits(old.b.y)
+         ||b.w!==old.b.w||b.d!==old.b.d||b.floors!==old.b.floors){changed=true;layoutStable=false;}
+      else if(!unchanged){
+        changed=true;
+        if(layoutStable){
+          (patches??=[]).push(slot);
+          if(patches.length>8)layoutStable=false; // wide churn: use the dense packer
+        }
+      }
       next.set(slot,{b,roster:people,words:unchanged?old.words:words});
     }
-    changed ||= next.size!==this.entries.size;
+    if(next.size!==this.entries.size){layoutStable=false;changed=true;}
     this.entries=next;
     if(!changed)return null;
+    // A handful of lamps changed without moving, adding or removing a
+    // building. Its existing metadata is the exact offset table for this
+    // frame. Keep previous returned snapshots immutable (copy-on-write).
+    if(layoutStable && patches){
+      let lo=this.data.length,hi=0;
+      for(const slot of patches){
+        const off=this.metadata[slot*4+3];if(!off)continue; // not allocated (atlas full)
+        const words=next.get(slot)!.words;
+        for(let j=0;j<words.length;j++)if(words[j]!==this.data[off+j]){
+          lo=Math.min(lo,off+j);hi=Math.max(hi,off+j+1);
+        }
+      }
+      if(hi===0)return null;
+      const data=this.data.slice();
+      for(const slot of patches){const off=this.metadata[slot*4+3];if(off)data.set(next.get(slot)!.words,off);}
+      this.data=data;
+      const y=Math.floor(lo/WIDTH),height=Math.ceil(hi/WIDTH)-y;
+      const x=height===1?lo%WIDTH:0,width=height===1?hi-lo:WIDTH;
+      return {meta:this.metadata.subarray(0,this.metaRows*WIDTH*4),words:data,metaRows:this.metaRows,
+        patch:{x,y,width,height,offset:y*WIDTH+x}};
+    }
     // Pack entries in slot order; offset zero is reserved for unknown/dark buildings.
     const sorted=[...next].sort((a,b)=>a[0]-b[0]);
     const total=1+sorted.reduce((n,[,v])=>n+v.words.length,0);

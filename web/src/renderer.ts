@@ -631,6 +631,12 @@ export class Renderer {
     if(!update)return;
     const gl=this.gl;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+    if(update.patch){
+      const {x,y,width,height,offset}=update.patch;
+      this.bind(9,this.roomBits);
+      gl.texSubImage2D(gl.TEXTURE_2D,0,x,y,width,height,gl.RED_INTEGER,gl.UNSIGNED_INT,update.words,offset);
+      return;
+    }
     if(update.metaRows){
       this.bind(8,this.roomMeta);
       gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,1024,update.metaRows,gl.RGBA_INTEGER,gl.UNSIGNED_INT,update.meta);

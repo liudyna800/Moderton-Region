@@ -710,6 +710,9 @@ impl World {
                 }
             }
         }
+        // Paused housing queries can precede the first simulation tick.
+        // Restore this transient index from the actual pending exits.
+        w.refresh_evacuation_index();
         w.prune_talks();
         w.restore_crews();
         w.map.touch_all();

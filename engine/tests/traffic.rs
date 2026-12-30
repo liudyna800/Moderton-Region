@@ -177,6 +177,14 @@ fn opposing_commuters_share_one_driveway_without_an_everlasting_jam() {
             commuters.push((i, job, id));
         }
     }
+    // These are real workplaces. Without an employer a completed shift
+    // fires the first arrivals while later commuters are still parking.
+    for job in [left, right] {
+        let &(i, _, _) = commuters.iter().find(|&&(_, to, _)| to == job).unwrap();
+        w.found_company(slot(job), w.ph(i));
+        let firm = w.b(job).unwrap().company;
+        assert!(firm != 0 && w.companies[firm as usize - 1].cash > 0.0);
+    }
     // Start both queues in the same tick, while each lot still has cars leaving.
     for &(i, job, id) in &commuters {
         w.go(i, job, Act::Work);

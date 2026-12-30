@@ -88,7 +88,7 @@ function districtIndex(n:number, grid:Uint16Array, terrain:Uint32Array, reports:
   return {cells,plots,bands,blocks};
 }
 
-export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, town:(id:number)=>void, state:(id:number)=>void) {
+export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, town:(id:number)=>void, state:(id:number)=>void, onVisibility?: (open:boolean)=>void) {
   const el = (id:string) => document.getElementById(id)!;
   const panel=el('atlas'), layer=el('layer'), canvas=el('geo') as HTMLCanvasElement, r=engine.renderer;
   let serial=0, controlsBeforeMap: boolean | null = null, districts=false;
@@ -126,12 +126,14 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
   }, 8000);
   const enabled = () => r.politics > 0;
   const close = () => {
+    const wasOpen = !panel.hidden;
     panel.hidden=true;
     if(controlsBeforeMap!==null){
       engine.controls.reset();
       engine.controls.enabled=controlsBeforeMap;
       controlsBeforeMap=null;
     }
+    if (wasOpen) onVisibility?.(false);
   };
   const visit = (x:number,z:number) => { close(); look(x,z); };
   function toggle(on:boolean) {
@@ -338,6 +340,6 @@ export function atlas(engine: ModertonEngine, look:(x:number,z:number)=>void, to
     engine.controls.enabled=false;
     if(document.pointerLockElement===engine.canvas) document.exitPointerLock();
     const knob=document.getElementById('knob'); if(knob) knob.style.transform='';
-    panel.hidden=false; toggle(true);
+    panel.hidden=false; onVisibility?.(true); toggle(true);
   }, reset:()=>{serial++;search.value='';close();mode(false,false);toggle(false);} };
 }

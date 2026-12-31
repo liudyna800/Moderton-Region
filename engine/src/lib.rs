@@ -21,3 +21,4 @@ pub mod roadworks;
 pub mod traffic;
 pub mod types;
 pub mod world;
+mod rivers;

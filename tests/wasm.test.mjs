@@ -117,3 +117,29 @@ test('room-light roster is independent of camera distance and contains only awak
     assert.ok(((r[k+2]>>>20)&63)!==1 || r[k+2]>>>26);
   }
 });
+
+test('roads over water export a deck, a gap after blast and a rebuilt crossing', async () => {
+  const sim = await Simulation.create(wasm, { ...options, countries: 0 });
+  const i = 2 * sim.size + 2;
+  const cell = () => sim.describe(6, i);
+  const flags = () => {
+    const data = sim.chunks(100);
+    assert.equal(data[1], 0);
+    return data[2 + 2 * 32 + 2] >>> 8 & 0x90;
+  };
+  const bed = cell().kind;
+  assert.ok(bed <= 1);
+  sim.command([5,1,2,3,2]);
+  assert.ok(cell().bridge);
+  assert.equal(flags(), 0x90);
+  sim.command([9,30,cell().height + 4,30,13,480]);
+  assert.equal(flags(), 0x80);
+  assert.equal(cell().road, false);
+  assert.equal(cell().kind, bed);
+  assert.ok(sim.load(sim.save()));
+  sim.command([5,1,2,3,2]);
+  assert.equal(flags(), 0x90);
+  sim.command([6,2,2]);
+  assert.equal(cell().bridge, false);
+  assert.equal(flags(), 0x80);
+});

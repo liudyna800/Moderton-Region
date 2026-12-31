@@ -64,6 +64,20 @@ export function writeStreets(cell: Cell, ground: (x: number, z: number) => numbe
     };
     for (const [bit, dx, dz] of [[N, 0, -1], [E, 1, 0], [S, 0, 1], [W, -1, 0]]) {
       const p = (u: number, v: number): [number, number] => [dx * v - dz * u, dz * v + dx * u];
+      // Bit 7 comes from the chunk flags. Cast parapets only along closed
+      // edges so that bends, junctions and new detours stay open.
+      if ((f & 128) && !(f & bit)) {
+        const a = HALF - 0.34, b = HALF - 0.04, h = HALF - 0.05;
+        const quad = (u: number, v: number, nx: number, ny: number, nz: number, low: number): void => {
+          for (const [s,t,r] of [[-h,u,low],[h,u,low],[h,v,1.15],[-h,u,low],[h,v,1.15],[-h,v,1.15]]) {
+            const [px,pz] = p(s,t);
+            out.push(cx+px, y(px,pz)+r, cz+pz, nx,ny,nz);
+          }
+        };
+        quad(a,a,-dx,0,-dz,KERB);
+        quad(b,b,dx,0,dz,-1.2);
+        quad(a,b,0,1,0,1.15);
+      }
       const lip = (v: number, u: number, s: number): void => { const a = p(-u, v), b = p(u, v); side(a[0], a[1], b[0], b[1], dx * s, dz * s); };
       if (!(f & bit)) { top(p(-ROAD, ROAD), p(ROAD, ROAD), p(ROAD, HALF), p(-ROAD, HALF)); lip(ROAD, ROAD, -1); }
       if (!((cell(x + dx, z + dz) >> 8) & 16)) lip(HALF, HALF, 1);

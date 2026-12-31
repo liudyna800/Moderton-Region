@@ -238,7 +238,7 @@ impl World {
                 let h = &mut self.map.height[vz as usize * w + vx as usize];
                 *h = h.max(0.8);
             }
-            if matches!(self.map.kind[i], terrain::RUBBLE | terrain::SCORCHED) || self.map.is_water(i) {
+            if matches!(self.map.kind[i], terrain::RUBBLE | terrain::SCORCHED) {
                 self.map.kind[i] = terrain::SAND;
             }
         }
@@ -286,7 +286,7 @@ impl World {
                     }
                 } else if let Some(i) = self.map.idx(ix, iz) {
                     let d = ((ix as f32 + 0.5 - cx).powi(2) + (iz as f32 + 0.5 - cz).powi(2)).sqrt() / r;
-                    if d < 1.0 && kind < terrain::COUNT && !self.map.is_water(i) && self.map.building[i] == 0 && !heaps.contains(&(i as u32)) {
+                    if d < 1.0 && kind < terrain::COUNT && self.map.kind[i] > terrain::SHALLOW && self.map.building[i] == 0 && !heaps.contains(&(i as u32)) {
                         self.map.kind[i] = kind.max(terrain::SAND);
                         self.map.touch(i);
                     }
@@ -297,7 +297,7 @@ impl World {
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
                     if let Some(i) = self.map.idx(cx.floor() as i32 + dx, cz.floor() as i32 + dz) {
-                        if self.map.building[i] == 0 && !heaps.contains(&(i as u32)) {
+                        if !self.map.road[i] && self.map.building[i] == 0 && !heaps.contains(&(i as u32)) {
                             let k = self.map.natural_kind(i);
                             let keep = k == terrain::GRASS && self.map.kind[i] == terrain::FOREST;
                             if !keep {

@@ -177,7 +177,7 @@ impl World {
                         self.map.kind[i] = terrain::GRASS;
                     }
                     // Lots that stay free become yards with trees.
-                    if !edge && self.map.building[i] == 0 && self.map.kind[i] != terrain::SAND {
+                    if !edge && !self.map.is_bridge(i) && self.map.building[i] == 0 && self.map.kind[i] != terrain::SAND {
                         let tree = hash(i as u32 ^ self.cities[k].seed) % 3 == 0;
                         self.map.kind[i] = if tree { terrain::FOREST } else { terrain::GRASS };
                     }

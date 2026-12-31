@@ -37,3 +37,25 @@ test('lamps stand on the pavement of straight streets and reach over the road', 
   }
   assert.equal(n, 64);
 });
+
+test('bridge parapets leave connected exits open and disappear with the span', () => {
+  const mesh = flags => writeStreets(() => flags << 8, () => 0.8, 0, 0, 1);
+  assert.equal(mesh(128).length, 0);
+  for (const mask of [5, 10, 3, 7, 15]) {
+    const deck = mesh(128 | 16 | mask);
+    const tall = [];
+    for (let i=0; i<deck.length; i+=6) if (deck[i+1] > 1.8) {
+      const [nx,nz] = [deck[i+3],deck[i+5]];
+      if (nx) assert.notEqual(mask & 10, 10);
+      if (nz) assert.notEqual(mask & 5, 5);
+      if (nx || nz) {
+        const bit = nx ? (deck[i] > 6 ? 2 : 8) : (deck[i+2] > 6 ? 4 : 1);
+        assert.equal(bit & mask, 0);
+      }
+      tall.push(i);
+    }
+    const closed = [1,2,4,8].filter(bit=>!(bit & mask)).length;
+    assert.equal(tall.length, closed * 12);
+    assert.equal(deck.length - mesh(16 | mask).length, closed * 18 * 6);
+  }
+});

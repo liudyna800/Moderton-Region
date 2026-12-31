@@ -329,7 +329,7 @@ export class Renderer {
         // Lamps going dark must not rebuild the forest, and rubble must not
         // reconstruct a street whose road mask and heights haven't changed.
         if (diff & 0x5fff) propsChanged = true;
-        if (((old | v) & 0x1000) && (diff & 0x1f00)) c.streetDirty = true;
+        if (((old | v) & 0x1000) && (diff & 0x9f00)) c.streetDirty = true;
         if (diff & 0x1000) {
           // Kerb endcaps depend on the adjacent road even across chunks.
           if (x === 0 && c.x > 0) this.chunks[c.z * this.per + c.x - 1].streetDirty = true;

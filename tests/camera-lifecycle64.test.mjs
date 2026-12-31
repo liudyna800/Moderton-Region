@@ -38,3 +38,25 @@ test('returning from free view before a render uses the most recent look angle',
  assert.ok(Math.abs(c.x-(500+dx*60))<1e-9);
  assert.ok(Math.abs(c.z-(600+dz*60))<1e-9);
 });
+test('viewing the free camera without flying keeps the map landmark on return',()=>{
+ for(const from of ['iso','pixel']){
+  for(const zoom of [45,260,900,1500]){
+   const c=new Camera();const terrain=(x,z)=>.1*x+.04*z;c.x=430;c.z=570;c.zoom=zoom;
+   c.switchTo(from,terrain);const mapZoom=c.zoom;
+   for(let i=0;i<3;i++){
+    c.update(terrain);c.switchTo('free',terrain);c.update(terrain);
+    c.switchTo(from,terrain);c.update(terrain);
+    assert.deepEqual([c.x,c.z,c.zoom],[430,570,mapZoom]);
+   }
+  }
+ }
+});
+test('a real translation or rotation in free view still chooses the new neighbourhood',()=>{
+ for(const movement of ['translate','turn']){
+  const c=new Camera();c.x=230;c.z=315;c.switchTo('free',ground);c.update(ground);
+  if(movement==='translate')c.eye[0]+=75;else c.lookYaw+=.8;
+  const d=c.lookDirection(),x=c.eye[0]+60*d[0],z=c.eye[2]+60*d[2];
+  c.switchTo('pixel',ground);
+  assert.ok(Math.abs(c.x-x)<1e-8&&Math.abs(c.z-z)<1e-8);
+ }
+});

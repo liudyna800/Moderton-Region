@@ -47,3 +47,34 @@ fn waiting_and_reserved_residents_do_not_illuminate_other_storeys(){
     w.b_mut(home).unwrap().powered=false;
     assert!(lights(&mut w,home).0.is_empty());
 }
+
+#[test]
+fn settlement_records_keep_full_flat_floor_and_only_claim_visible_or_lit_flats() {
+    let (mut w,home,ids)=setup();
+    w.indoor_journeys.clear();
+    let (x,z)=w.center_of(moderton_engine::types::slot(home));
+    let floor_max=w.b(home).unwrap().floors as u32-1;
+    // Large custom/legacy flat numbers wrap in the 12-bit display token,
+    // but their actual destination floor must still use the full number.
+    w.flats.insert(ids[0],(home,4095));
+    let guest=moderton_engine::types::slot(ids[1]);
+    w.people[guest].home=0;w.people[guest].act=Act::Visit;
+    w.hosts.insert(ids[1],ids[0]);
+    let asleep=moderton_engine::types::slot(ids[3]);w.flats.remove(&ids[3]);
+    let mut v=View{x:x+500.,z:z+500.,dx:0.,dz:0.,near:0.,far:400.,follow:0,limit:0};
+    let mut out=Vec::new();w.snapshot(&v,&mut out);
+    let light_end=out.len()-out[26] as usize*OCCUPANT_WORDS;
+    let lights=&out[light_end-out[29] as usize*3..light_end];
+    let by_id:Vec<_>=lights.chunks_exact(3).filter(|r|r[0]==moderton_engine::types::slot(home) as u32).collect();
+    assert_eq!(by_id.iter().map(|r|r[1]).collect::<Vec<_>>(),vec![ids[0],ids[1],ids[2],ids[4]]);
+    for p in &by_id[..2]{assert_eq!(p[2]&4095,1);assert_eq!((p[2]>>12)&255,floor_max);}
+    assert!(!w.flats.contains_key(&ids[3]),"offscreen sleepers should not acquire a flat during render");
+    v.x=x;v.z=z;v.near=60.;w.b_mut(home).unwrap().powered=false;
+    w.snapshot(&v,&mut out);
+    let guests=&out[out.len()-out[26]as usize*OCCUPANT_WORDS..];
+    let room:Vec<_>=guests.chunks_exact(OCCUPANT_WORDS).filter(|r|r[3]==moderton_engine::types::slot(home) as u32+1).collect();
+    assert_eq!(room.iter().map(|r|r[0]).collect::<Vec<_>>(),ids);
+    for p in &room[..2]{assert_eq!(p[2]&4095,1);assert_eq!(p[8],floor_max);}
+    let flat=w.flats.get(&w.head(asleep)).expect("focused sleeper gets their real room");
+    assert_eq!(room[3][2]&4095,flat.1 as u32%4095+1);
+}

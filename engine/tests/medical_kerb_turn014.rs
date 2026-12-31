@@ -3,8 +3,8 @@
 use moderton_engine::{catalog::kind,services::{Duty,Phase},types::{Act,State},world::World};
 use std::collections::BTreeSet;
 
-fn run(building_kind:u8,floors:u8) {
-    let (mut w,house,clinic,family,patients,door)=fixture::setup(building_kind,floors);
+fn run(building_kind:u8,floors:u8,vertical:bool) {
+    let (mut w,house,clinic,family,patients,door)=fixture::setup_oriented(building_kind,floors,vertical);
     let watch = patients[1];
     let handle = w.ph(watch);
     let mut exited = BTreeSet::new();
@@ -63,5 +63,8 @@ fn run(building_kind:u8,floors:u8) {
     assert!(driven>300.,"a loaded ambulance must physically return to the clinic");
 }
 
-#[test] fn twelve_storey_panel_two_medical_crews_return_after_reload(){run(kind::PANEL_TWELVE,12);}
-#[test] fn sixteen_storey_complex_two_medical_crews_return_after_reload(){run(kind::COMPLEX_TOWER,16);}
+#[test] fn twelve_storey_panel_two_medical_crews_return_after_reload(){run(kind::PANEL_TWELVE,12,false);}
+#[test] fn sixteen_storey_complex_two_medical_crews_return_after_reload(){run(kind::COMPLEX_TOWER,16,false);}
+
+#[test] fn vertical_sixteen_storey_ambulances_return_after_reload(){run(kind::COMPLEX_TOWER,16,true);}
+#[test] fn vertical_eighteen_storey_ambulances_return_after_reload(){run(kind::POINT_TOWER,18,true);}

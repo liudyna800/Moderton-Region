@@ -1700,6 +1700,31 @@ impl World {
         true
     }
 
+    /// A free stopping point can still have a blocked approach: the cab
+    /// slews sideways before it reaches the stopping bay. Test the ordinary
+    /// entry curve against an already parked service body on this same kerb.
+    fn medical_bay_approach_clear(&self,t:&Trip,s:&Site,along:f32,fwd:f32)->bool{
+        if t.duty!=Medic || self.services.bays.is_empty(){return true;}
+        let goal=s.at(KERB,along);
+        let stationary:Vec<_>=self.services.cars.iter().filter(|c|c.id!=0&&c.id!=t.id
+            &&(c.x-goal.0).hypot(c.z-goal.1)<23.
+            && self.services.bays.iter().any(|&(x,z)|(c.x-x).abs()<0.03&&(c.z-z).abs()<0.03)).collect();
+        if stationary.is_empty(){return true;}
+        // Sample only the straight-lane portion entering this kerb; no
+        // change to the live driving or admission checks for pedestrians.
+        let entry=if fwd>0.{9.}else{12.};
+        let path=smooth(&[s.at(LANE*fwd,along-fwd*(entry+8.)),s.at(LANE*fwd,along-fwd*entry),
+            s.at(KERB,along-fwd*4.5),goal]);
+        for w in path.windows(2){let(a,b)=(w[0],w[1]);let (dx,dz)=(b.0-a.0,b.1-a.1);
+            let count=(dx.hypot(dz)/0.5).ceil().max(1.) as u32;
+            if (0..=count).any(|k|{let f=k as f32/count as f32;
+                let body=Self::service_body(t,(a.0+dx*f,a.1+dz*f),angle((dx,dz)));
+                stationary.iter().any(|c|rectangle_gap(&body,c)<0.05)
+            }){return false;}
+        }
+        true
+    }
+
     /// Picks a free place at the kerb and draws the way into it.
     fn park(&mut self, t: &mut Trip, s: &Site) -> bool {
         let e = t.way.last().copied().unwrap_or((t.x, t.z));
@@ -1726,6 +1751,7 @@ impl World {
             let p=place_of(b);
             !yards.iter().any(|y| (y.0-p.0).hypot(y.1-p.1)<9.0)
                 && self.kerb_free(p) && along(p)>=need && self.incident_bay_clear(t,s,p,loader)
+                && self.medical_bay_approach_clear(t,s,BAYS[b],fwd)
         };
         let Some(&bay) = (if loader { &[0usize][..] } else { order }).iter().find(fits) else { return false };
         t.bay = bay as u8;
@@ -1837,13 +1863,33 @@ impl World {
         let b=Self::service_body(t,to,after);
         let delta=(after-yaw+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
         let m=Self::service_body(t,((from.0+to.0)*0.5,(from.1+to.1)*0.5),yaw+delta*0.5);
-        self.services.cars.iter().filter(|c|c.id!=t.id&&(c.x-from.0).abs()<12.0&&(c.z-from.1).abs()<12.0).any(|c|{
+        let hits=|c:&Car|{
             let old=rectangle_gap(&a,c);
             let end=rectangle_gap(&b,c);
             let mid=rectangle_gap(&m,c);
-            let minimum=if old<0.0 {old} else {0.0};
+            let minimum=old.min(0.);
             end<minimum-0.0001||mid<minimum-0.0001
-        })
+        };
+        if self.services.cars.iter().filter(|c|c.id!=t.id&&(c.x-from.0).abs()<12.0&&(c.z-from.1).abs()<12.0).any(hits){return true;}
+        // The live road survey follows drivers. A parked or stranded
+        // private car still has a chassis but may have no driver at all.
+        // Look up only the cells intersecting the swept bounding box;
+        // keep the same extents as a private car in survey().
+        let r=a.body_half.hypot(a.width)+2.40;
+        let cell=|x:f32|(x/crate::map::CELL).floor() as i32;
+        for z in cell(from.1.min(to.1)-r)..=cell(from.1.max(to.1)+r) {
+            for x in cell(from.0.min(to.0)-r)..=cell(from.0.max(to.0)+r) {
+                if let Some(k)=self.map.idx(x,z) {
+                    if self.traffic.stationary_at(k).any(|v|{
+                        if v.x<from.0.min(to.0)-r || v.x>from.0.max(to.0)+r
+                            || v.z<from.1.min(to.1)-r || v.z>from.1.max(to.1)+r{return false;}
+                        let (sin,cos)=v.heading.sin_cos();
+                        hits(&Car{x:v.x,z:v.z,sin,cos,half:2.2,width:0.94,body_half:2.2,id:0})
+                    }){return true;}
+                }
+            }
+        }
+        false
     }
 
     fn site_turn(&self,t:&mut Trip,wanted:f32,speed:f32)->bool {
@@ -2012,10 +2058,18 @@ impl World {
         let n=(-f.1,f.0);
         let center=self.map.center(k);
         let across=|p:(f32,f32)|(p.0-center.0)*n.0+(p.1-center.1)*n.1;
-        // This is a U-turn from the opposite kerb, not a pull-out with
-        // traffic or a vehicle already following its normal return lane.
-        if (across(start)+KERB).abs()>0.12 || across(at)>-0.8 ||
-            !t.way.iter().take(24).any(|&p|across(p)>0.5){return false;}
+        // Distinguish the existing opposite-kerb manoeuvre from a
+        // shorter near-kerb turn; a straight pull-out is not a conflict.
+        let far_kerb=(across(start)+KERB).abs()<=0.12 && across(at)<=-0.8
+            && t.way.iter().take(24).any(|&p|across(p)>0.5);
+        // From the other kerb a U-turn must also merge into the oncoming
+        // lane. Give actual through traffic priority while still at the
+        // kerb, before a slow transverse turn can strand both cabs.
+        let own_kerb=(across(start)-KERB).abs()<=0.12
+            && (across(at)-KERB).abs()<0.15
+            && (at.0-start.0).hypot(at.1-start.1)<=2.05
+            && t.way.iter().take(24).any(|&p|across(p)< -0.5);
+        if !far_kerb && !own_kerb {return false;}
         let street=|p:(f32,f32)|self.map.at(p.0,p.1).is_some_and(|c|self.map.road[c]&&self.map.road_mask(c)==mask);
         if !street(at){return false;}
         let conflict=self.services.cars.iter().any(|c|{
@@ -2027,6 +2081,7 @@ impl World {
                 && (0..=(along.abs()/4.).ceil() as u32).all(|j|street((start.0+f.0*along.signum()*j as f32*4., start.1+f.1*along.signum()*j as f32*4.)))
         });
         if !conflict{return false;}
+        if own_kerb {t.v=0.;t.wait=t.wait.saturating_add(1);return true;}
         // A loaded older trip can already be partly in the lane. Follow
         // the short reverse arc tangent to the original kerb, not a lateral
         // jump or an in-place rotation. In kerb coordinates a circle
@@ -2076,8 +2131,67 @@ impl World {
         t.wait=t.wait.saturating_add(1);true
     }
 
+    /// An older ambulance can already be partway into a parking curve
+    /// obstructed by another stationary crew. Keep the cab exactly where it
+    /// is and exchange only the remaining waypoints and the receiving bay.
+    fn rebook_stalled_medical_bay(&mut self,t:&mut Trip) {
+        if t.duty!=Medic || t.phase!=Out || t.step!=1 || t.load!=0 || t.wait<60 || t.wait%10!=0 || t.v>0.02 {return;}
+        let s=self.trip_site(t);
+        let at=(t.x,t.z);
+        let Some(&old)=t.way.last() else{return;};
+        let Some(&old_b)=BAYS.get(t.bay as usize) else{return;};
+        let reserved=s.at(KERB,old_b);
+        if (old.0-reserved.0).hypot(old.1-reserved.1)>0.05{return;}
+        let (sin,cos)=t.yaw.sin_cos();
+        let facing=sin*s.d.0+cos*s.d.1;
+        if facing.abs()<0.96{return;}
+        let fwd=facing.signum();
+        let ahead=|p:(f32,f32)|((p.0-at.0)*s.d.0+(p.1-at.1)*s.d.1)*fwd;
+        let lateral=(at.0-s.r.0)*s.n.0+(at.1-s.r.1)*s.n.1;
+        if (lateral-LANE*fwd).abs()>0.8 || !(3.0..=18.).contains(&ahead(old)){return;}
+        let parked=self.services.cars.iter().filter(|c|c.id!=0 && c.id!=t.id &&
+            (c.sin*s.d.0+c.cos*s.d.1).abs()>0.99 && (c.x-at.0).hypot(c.z-at.1)<8. &&
+            self.services.bays.iter().any(|&(x,z)|(x-c.x).abs()<0.03&&(z-c.z).abs()<0.03));
+        // A pedestrian, a red light or an ordinary traffic queue is not a
+        // reason to abandon the reservation. The existing parking curve
+        // must actually lead into a stationary, parallel service body.
+        if !parked.into_iter().any(|c|{
+            let mut prev=at;
+            for &p in t.way.iter().skip(t.next as usize) {
+                let (dx,dz)=(p.0-prev.0,p.1-prev.1);
+                let blocked=dx.hypot(dz)>0.001 &&
+                   rectangle_gap(&Self::service_body(t,p,angle((dx,dz))),c)<0.;
+                if blocked{return true;} prev=p;
+            }
+            false
+        }){return;}
+        let mask=if s.d.0!=0.{0b1010}else{0b0101};
+        let road=|p:(f32,f32)|self.map.at(p.0,p.1).is_some_and(|k|self.map.road[k]&&self.map.road_mask(k)==mask);
+        let here=(at.0-s.r.0)*s.d.0+(at.1-s.r.1)*s.d.1;
+        let Some(base)=self.b(t.base)else{return;};
+        let yards=&self.cities[base.city as usize-1].buildings;
+        let candidate=BAYS.iter().enumerate().filter_map(|(bay,&b)|{
+            let p=s.at(KERB,b);let d=ahead(p);
+            if !(22.0..=54.).contains(&d) || !self.kerb_free(p) || !self.incident_bay_clear(t,&s,p,false)
+                || yards.iter().map(|&j|&self.buildings[j as usize]).any(|b|
+                    matches!(b.kind,FIRE|HOSPITAL|DUMP|WAREHOUSE|BUILDERS|FUNERAL|CEMETERY|POLICE)
+                    && b.door!=t.aim && (b.door.0-p.0).hypot(b.door.1-p.1)<9.)
+                || !self.medical_bay_approach_clear(t,&s,b,fwd)
+                || !(0..=(d+3.).ceil() as i32).all(|k|road(s.at(0.,here+fwd*k as f32))){ return None; }
+            Some((bay,b,d))
+        }).min_by(|a,b|a.2.total_cmp(&b.2));
+        if let Some((bay,b,_))=candidate {
+            let dest=s.at(KERB,b);
+            let lane=LANE*fwd;
+            let way=smooth(&[at,s.at(lane,here+fwd*4.),s.at(lane,b-fwd*(if fwd>0.{9.}else{12.})),s.at(KERB,b-fwd*4.5),dest]);
+            if let Some(i)=self.services.bays.iter().position(|&(x,z)|(x-old.0).abs()<0.03&&(z-old.1).abs()<0.03) {self.services.bays[i]=dest;}else{self.services.bays.push(dest);}
+            t.bay=bay as u8;t.way=way;t.next=1;
+        }
+    }
+
     /// Drives along the way with inertia: slower into bends, never into anything. True at its end.
     fn steer(&mut self, t: &mut Trip, most: f32) -> bool {
+        self.rebook_stalled_medical_bay(t);
         if self.yield_kerb_departure(t)||self.recover_kerb_lane(t)||self.recover_kerb_turn(t){return false;}
         let half = Self::half(t.duty);
         let reach = half + t.v * t.v / (2.0 * BRAKE) + 5.0;
@@ -2981,26 +3095,37 @@ impl World {
         Self::transfer_grid::<25>(from,ends,clear)
     }
     fn transfer_grid<const N:usize>(from:(f32,f32),ends:&[(f32,f32)],clear:impl Fn((f32,f32),(f32,f32))->bool)->Option<Vec<(f32,f32)>>{
+        Self::transfer_grid_search::<N>(from,ends,clear,0.55,None)
+    }
+    fn transfer_grid_search<const N:usize>(from:(f32,f32),ends:&[(f32,f32)],clear:impl Fn((f32,f32),(f32,f32))->bool,step:f32,progress:Option<(f32,f32)>)->Option<Vec<(f32,f32)>> {
         #[cfg(test)] medical_transfer0112_tests::PATHS.with(|n|n.set(n.get()+1));
         if let Some(&end)=ends.iter().find(|&&end|clear(from,end)){return Some(vec![end]);}
-        let half=(N/2)as i32;const STEP:f32=0.55;
+        let half=(N/2)as i32;let mut best=None::<(f32,usize)>;
         let mut parent=[[u16::MAX;N];N];let mut queue=std::collections::VecDeque::new();
         let k0=N*(N/2)+N/2;parent[k0/N][k0%N]=k0 as u16;queue.push_back(k0);
-        let point=|k:usize|(from.0+((k%N) as i32-half) as f32*STEP,
-                              from.1+((k/N) as i32-half) as f32*STEP);
+        let point=|k:usize|(from.0+((k%N) as i32-half) as f32*step,
+                              from.1+((k/N) as i32-half) as f32*step);
+        let path_to=|mut k:usize,end:Option<(f32,f32)>,parent:&[[u16;N];N]| {
+            let mut path=Vec::new();
+            if let Some(p)=end{path.push(p);}
+            while k!=k0{path.push(point(k));k=parent[k/N][k%N] as usize;}
+            path.reverse();
+            // Skip intermediate corners only on a collision-free chord.
+            let mut path2=vec![];let mut a=from;let mut start=0;
+            while start<path.len(){
+                let j=(start..path.len()).rev().find(|&j|clear(a,path[j])).unwrap_or(start);
+                a=path[j];path2.push(a);start=j+1;
+            }
+            path2
+        };
         while let Some(k)=queue.pop_front(){
             let pos=point(k);
+            if let Some(target)=progress {
+                let len=(target.0-pos.0).hypot(target.1-pos.1);
+                if len+0.5<(target.0-from.0).hypot(target.1-from.1) && best.is_none_or(|r|len<r.0){best=Some((len,k));}
+            }
             if let Some(&end)=ends.iter().find(|&&end|k!=k0&&clear(pos,end)){
-                let mut path=vec![end];let mut u=k;
-                while u!=k0{path.push(point(u));u=parent[u/N][u%N] as usize;}
-                path.reverse();
-                // Skip intermediate corners only on a collision-free chord.
-                let mut path2=vec![];let mut a=from;let mut start=0;
-                while start<path.len(){
-                    let j=(start..path.len()).rev().find(|&j|clear(a,path[j])).unwrap_or(start);
-                    a=path[j];path2.push(a);start=j+1;
-                }
-                return Some(path2);
+                return Some(path_to(k,Some(end),&parent));
             }
             for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)]{
                 let (x,z)=((k%N) as i32+dx,(k/N) as i32+dz);
@@ -3008,7 +3133,8 @@ impl World {
                 let j=z as usize*N+x as usize;
                 if parent[j/N][j%N]==u16::MAX && clear(pos,point(j)){parent[j/N][j%N]=k as u16;queue.push_back(j);}
             }
-        }None
+        }
+        best.map(|(_,k)|path_to(k,None,&parent))
     }
 
     fn medic_crowd_waypoint(&self,who:Handle,from:(f32,f32),to:(f32,f32))->Option<(f32,f32)>{
@@ -3073,6 +3199,9 @@ impl World {
                     if ends.len()>1 && dist>12. && dist+3.<=radius {
                         Self::transfer_grid::<49>(a,&ends,clear)
                     }else{None}
+                });
+                let path=path.or_else(||{
+                    if dist>12. && ends.len()==1 && near.len()>=8 {Self::transfer_grid_search::<41>(a,&ends,clear,0.14,Some(rear))}else{None}
                 });
                 if let Some(path)=path{t.way=path;t.next=0;memo.blocked=None;}
                 else {memo.blocked=Some((near.clone(),self.tick.saturating_add(120)));}
@@ -3319,7 +3448,26 @@ impl World {
                     (q.0-to.0-k*dx).hypot(q.1-to.1-k*dz)<2.4
                 }).take(3).count()==3
             }else{false};
-            if crowd {
+            // Actual contact is reached within a tolerance on either side
+            // of the patient. Centre the first lift with one legal short
+            // motion before independent walking; otherwise snapping to the
+            // bearers' new midpoint would add that initial offset to WALK.
+            let mut shared=crowd;
+            if !shared && !indoor && crew.len()==2 {
+                if let Some(p)=self.p(h) {
+                    let from=(p.x,p.z);
+                    let left=&self.people[slot(crew[0].who)];let right=&self.people[slot(crew[1].who)];
+                    let mid=((left.x+right.x)*0.5,(left.z+right.z)*0.5);
+                    if mid!=from {
+                        let near=self.medical_feet(from,2.,&[h,crew[0].who,crew[1].who]);
+                        if (mid.0-from.0).hypot(mid.1-from.1)<=WALK && self.transfer_segment(slot(h),from,mid,&near) {
+                            let p=&mut self.people[slot(h)];(p.x,p.z)=mid;
+                            if let Some(b)=self.services.bodies.get_mut(&h){b.at=mid;}
+                        }else {shared=true;}
+                    }
+                }
+            }
+            if shared {
                 t.step=CROWD_CARRY;t.way.clear();t.next=0;t.timer=29;
             }
             return false;
@@ -4040,6 +4188,27 @@ mod sidewalk_tests {
     }
 
     #[test]
+    fn near_kerb_departure_waits_for_through_traffic_in_its_receiving_lane() {
+        for (fx,fz) in [(-1.,0.),(0.,1.),(1.,0.),(0.,-1.)] {
+            let mut w=World::new(128,42);w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+            if fx==0.{w.draw_road(40,10,40,70);}else{w.draw_road(10,40,70,40);}
+            w.roads.rebuild(&w.map);
+            let k=w.map.idx(40,40).unwrap();
+            let dest=w.map.idx(40-15*fx as i32,40-15*fz as i32).unwrap();
+            let s=Site{r:w.map.center(k),d:(fx,fz),n:(-fz,fx)};
+            let start=s.at(KERB,0.);
+            let mut van=parked_scene(Medic,17,k as u32,0,0,start,angle(s.d));
+            van.way=smooth(&w.pull_out(&van,k as u32,dest as u32).unwrap());van.phase=Back;van.load=1;van.next=1;
+            let mut other=parked_scene(Medic,18,k as u32,0,0,s.at(-LANE,26.),angle((-fx,-fz)));
+            other.phase=Back;other.load=1;
+            w.survey(std::slice::from_ref(&other));
+            for _ in 0..25{assert!(!w.steer(&mut van,1.7));assert_eq!((van.x,van.z),start);}
+            (other.x,other.z)=s.at(-LANE,-15.);w.survey(std::slice::from_ref(&other));
+            assert!(!w.steer(&mut van,1.7));assert_ne!((van.x,van.z),start);
+        }
+    }
+
+    #[test]
     fn frontier_slow_crawl_still_passes_a_physically_clear_tight_lane(){
         let mut w=World::new(64,7);
         w.frontier=true;w.cfg.auto_war=false;
@@ -4132,6 +4301,107 @@ mod sidewalk_tests {
         eprintln!("{duty:?} stayed at least {closest:.4}m clear; delivered its load, {moved:.2}m farther after the crossing reopened");
     }
 
+    /// Closing both lots can leave the empty, still registered car on the
+    /// road after its driver has physically dismounted. No actor in the
+    /// mover list represents that car until a new trip is arranged.
+    fn stranded_car_service_route(reload:bool) {
+        use crate::traffic::{Owner,PARKING};
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        let city=w.add_country().unwrap();w.found_city(city,84,84,0).unwrap();
+        w.draw_road(6,20,76,20);w.roads.rebuild(&w.map);
+        let home=w.place(crate::catalog::kind::HOUSE,13,21,1,1.).unwrap();
+        let pickup=w.place(crate::catalog::kind::SHOP,28,21,1,1.).unwrap();
+        let job=w.place(crate::catalog::kind::OFFICE,55,21,1,1.).unwrap();
+        let src=w.place(PARKING,13,18,1,1.).unwrap();
+        let dst=w.place(PARKING,55,18,1,1.).unwrap();
+        let depot=w.place(DUMP,69,21,1,1.).unwrap();
+        let i=w.spawn(1,28.,true,73).unwrap();let h=w.ph(i);
+        w.people[i].has_car=false;w.people[i].home=home;w.people[i].job=job;
+        w.put_inside(i,home,Act::Home,10000);
+        let id=w.add_vehicle(Owner::Citizen(h),src).unwrap();
+        w.go(i,job,Act::Work);
+        for _ in 0..1500{
+            w.tick+=1;w.update_people();
+            if w.is_road_trip(h) && w.traffic.vehicles[id].x>24.0*crate::map::CELL{break;}
+        }
+        assert!(w.is_road_trip(h));w.remove_building(slot(src),false);w.remove_building(slot(dst),false);
+        for _ in 0..80{w.tick+=1;w.update_people();if w.traffic.vehicles[id].trip.is_none(){break;}}
+        let car=&w.traffic.vehicles[id];assert!(car.trip.is_none()&&car.bay.is_none());
+        let static_pos=(car.x,car.z,car.heading);
+        assert!(w.map.road[w.map.at(car.x,car.z).unwrap()]);
+        assert_eq!(w.traffic.rules.towed,0);
+        // Let the former driver finish their normal walk away from the cab.
+        w.go(i,pickup,Act::Shop);
+        for _ in 0..3500{if w.people[i].state==State::Inside{break}w.tick+=1;w.update_people();}
+        assert_eq!(w.people[i].place,pickup);
+        let (sn,cs)=static_pos.2.sin_cos();
+        let fixed=Car{x:static_pos.0,z:static_pos.1,sin:sn,cos:cs,width:0.94,body_half:2.2,half:2.2,id:0};
+        let road=w.map.idx(8,20).unwrap() as u32;
+        let (sx,sz)=w.map.center(road as usize);
+        let mut van=parked_scene(Haul,17,road,depot,depot,(sx,sz+KERB),std::f32::consts::FRAC_PI_2);
+        let worker=w.spawn(1,32.,true,182).unwrap();w.people[worker].state=State::Transit;
+        w.people[worker].job=depot;van.crew.push(Hand{who:w.ph(worker),..Default::default()});van.load=4;
+        w.drive_back(&mut van);assert_eq!(van.phase,Back);
+        let mut min=f32::MAX;
+        for t in 0..430{
+            w.tick+=1;w.survey(&[]);let old=(van.x,van.z,van.yaw);
+            assert!(w.advance_trip(&mut van));
+            for k in 0..=8{
+                let a=k as f32/8.;let p=(old.0+a*(van.x-old.0),old.1+a*(van.z-old.1));
+                min=min.min(rectangle_gap(&World::service_body(&van,p,old.2+a*(van.yaw-old.2)),&fixed));
+            }
+            assert!(min>=-0.0002,"registered stationary car must remain solid (gap {min}m)");
+            if reload&&t==350{w.services.fleet.push(van);w=World::load(&w.save()).unwrap();van=w.services.fleet.pop().unwrap();}
+        }
+        assert!(min<2. && van.v==0. && van.x<fixed.x);
+        assert_eq!(w.services.dumped,0);
+        // Make a lawful recovery space available to the empty car, then
+        // use the existing legacy-traffic recovery, not a fabricated
+        // opening in collision data. It must remain the same owned car.
+        let reopened=w.place(PARKING,55,18,1,1.).unwrap();
+        assert!(w.traffic.vehicles[id].trip.is_none());
+        w.repair_legacy_traffic();
+        assert_eq!(w.traffic.rules.towed,1);assert_eq!(w.parking_count(reopened),1);
+        assert_eq!(w.traffic.vehicles[id].owner,Owner::Citizen(h));
+        assert!(w.traffic.vehicles[id].bay.is_some());
+        let mut prev=(van.x,van.z);let mut truck_m=0.;
+        for _ in 0..2000 {
+            w.tick+=1;w.survey(&[]);let keep=w.advance_trip(&mut van);
+            let ds=(van.x-prev.0).hypot(van.z-prev.1);assert!(ds<=World::speed(Haul)+0.001);
+            truck_m+=ds;prev=(van.x,van.z);if !keep{break;}
+        }
+        assert_eq!(w.services.dumped,4);assert_eq!(w.services.filled.get(&depot),Some(&4));
+        assert!(truck_m>300.);
+        eprintln!("stationary private car reload={reload}: min gap {min}, resumed truck {truck_m}m");
+
+    }
+    #[test] fn garbage_truck_waits_for_stranded_private_car(){stranded_car_service_route(false)}
+    #[test] fn stranded_car_is_solid_to_returning_truck_after_reload(){stranded_car_service_route(true)}
+
+    #[test]
+    fn parked_private_stall_uses_oriented_corners_not_a_blocked_radius(){
+        use crate::traffic::{Owner,PARKING};
+        let mut w=World::new(128,42);
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(8,20,70,20);w.roads.rebuild(&w.map);
+        let lot=w.place(PARKING,36,18,1,1.).unwrap();let id=w.add_vehicle(Owner::City(1),lot).unwrap();
+        let car=&w.traffic.vehicles[id];let (x,z,yaw)=(car.x,car.z,car.heading);
+        let (s,c)=yaw.sin_cos();let point=|side:f32,f:f32|(x+side*c+f*s,z-side*s+f*c);
+        let road=w.b(lot).unwrap().access;
+        let truck=parked_scene(Supply,17,road,lot,lot,point(2.21,-2.),yaw);
+        w.survey(&[]);
+        // Half widths 1.24 + .94 = 2.18. A legal 3cm gap is not a crash.
+        assert!(!w.service_body_blocked(&truck,point(2.21,-2.),yaw,point(2.21,-1.),yaw));
+        // An angled corner would enter the car even though its centre stays put.
+        assert!(w.service_body_blocked(&truck,point(2.21,0.),yaw,point(2.21,0.),yaw+0.11));
+        assert!(w.service_body_blocked(&truck,point(2.21,-2.),yaw,point(2.13,-1.9),yaw));
+        // Legacy overlaps can decrease. Reversing deeper is not legal.
+        assert!(!w.service_body_blocked(&truck,point(2.1,0.),yaw,point(2.15,0.),yaw));
+        assert!(w.service_body_blocked(&truck,point(2.1,0.),yaw,point(2.05,0.),yaw));
+    }
     #[test]
     fn frontier_ambulance_waits_for_a_blocking_van_then_finishes_its_real_trip(){
         frontier_blocked_return(Medic,HOSPITAL);
@@ -4817,6 +5087,94 @@ mod sidewalk_tests {
         assert!(used,"no geometric bypass was selected");
         assert!(done.iter().all(|&b|b),"crowd stalled: {:?}, positions {:?}",done,ids.iter().map(|&i|(w.people[i].x-cx,w.people[i].z-cz)).collect::<Vec<_>>());
     }
+    #[test]
+    fn approaching_ambulance_can_reach_its_kerb_without_cutting_a_parked_crew() {
+        for (fx,fz) in [(-1.,0.),(1.,0.),(0.,-1.),(0.,1.)] {
+            let mut w=World::new(128,42);
+            w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+            let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+            let (cx,cz)=(40,40);
+            if fx==0.{w.draw_road(cx,10,cx,70);}else{w.draw_road(10,cz,70,cz);}
+            w.roads.rebuild(&w.map);
+            let clinic=w.place(HOSPITAL,cx-15*fx as i32+(fz!=0.)as i32,cz-15*fz as i32+(fx!=0.)as i32,1,1.).unwrap();
+            let road=w.map.idx(cx,cz).unwrap() as u32;
+            let s=Site{r:w.map.center(road as usize),d:(fx,fz),n:(-fz,fx)};
+            let (x,z)=s.at(LANE,-42.);
+            let mut van=parked_scene(Medic,17,road,clinic,0,(x,z),angle(s.d));
+            van.aim=s.at(KERB,0.);van.phase=Out;van.way=vec![(x,z),s.at(LANE,-24.)];van.next=1;
+            let at=s.at(KERB,2.);
+            let parked=parked_scene(Medic,18,road,clinic,0,at,angle(s.d));
+            w.survey(std::slice::from_ref(&parked));w.services.bays=vec![at];
+            assert!(w.park(&mut van,&s));
+            let mut arrived=false;let mut dist=0.;let mut clearance=f32::MAX;
+            for _ in 0..900{
+                let old=(van.x,van.z,van.yaw);let done=w.steer(&mut van,1.7);
+                let turn=(van.yaw-old.2).sin().atan2((van.yaw-old.2).cos());
+                let step=(van.x-old.0).hypot(van.z-old.1);
+                assert!(step<=1.701);dist+=step;
+                for f in [0.,0.25,0.5,0.75,1.]{
+                    let q=(old.0+f*(van.x-old.0),old.1+f*(van.z-old.1));
+                    let body=World::service_body(&van,q,old.2+f*turn);
+                    clearance=clearance.min(rectangle_gap(&body,&w.services.cars[0]));
+                }
+                if done {arrived=true;break;}
+            }
+            eprintln!("approach {fx},{fz} bay{} travelled {dist:.2}m min gap {clearance:.5}",van.bay);
+            assert!(arrived&&dist>25.,"choose a physically reachable bay before entering the bend");
+            assert!(clearance>=-0.0002);
+            let dest=s.at(KERB,BAYS[van.bay as usize]);
+            assert!((van.x-dest.0).hypot(van.z-dest.1)<0.02);
+        }
+    }
+
+    #[test]
+    fn stalled_old_ambulance_parking_curve_rebooks_only_along_open_street() {
+        for (fx,fz) in [(-1.,0.),(1.,0.),(0.,-1.),(0.,1.)] {
+            let mut w=World::new(128,42);
+            w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+            let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+            let (cx,cz)=(40,40);
+            if fx==0.{w.draw_road(cx,10,cx,70);}else{w.draw_road(10,cz,70,cz);}
+            w.roads.rebuild(&w.map);
+            let clinic=w.place(HOSPITAL,cx-15*fx as i32+(fz!=0.)as i32,cz-15*fz as i32+(fx!=0.)as i32,1,1.).unwrap();
+            let road=w.map.idx(cx,cz).unwrap() as u32;
+            let s=Site{r:w.map.center(road as usize),d:(fx,fz),n:(-fz,fx)};
+            let (x,z)=s.at(LANE,-42.);
+            let mut van=parked_scene(Medic,17,road,clinic,0,(x,z),angle(s.d));
+            van.aim=s.at(KERB,0.);van.phase=Out;van.way=vec![(x,z),s.at(LANE,-24.)];van.next=1;
+            let at=s.at(KERB,2.);
+            let parked=parked_scene(Medic,18,road,clinic,0,at,angle(s.d));
+            w.survey(&[]);w.services.bays.clear();assert!(w.park(&mut van,&s));
+            assert_eq!(van.bay,2);
+            w.survey(std::slice::from_ref(&parked));w.services.bays=vec![at,s.at(KERB,BAYS[2])];
+            for _ in 0..900 {assert!(!w.steer(&mut van,1.7));if van.wait>=25&&van.v==0.{break;}}
+            assert!(van.wait>=25&&van.wait<60);
+            let stuck=(van.x,van.z,van.yaw);
+            let beyond=s.at(0.,19.);let closed=w.map.at(beyond.0,beyond.1).unwrap();
+            w.map.road[closed]=false;
+            for _ in 0..101 {assert!(!w.steer(&mut van,1.7));assert_eq!((van.x,van.z,van.yaw),stuck);assert_eq!(van.bay,2);}
+            w.map.road[closed]=true;
+            let mut arrived=false;let mut dist=0.;let mut clearance=f32::MAX;
+            for _ in 0..900{
+                let old=(van.x,van.z,van.yaw);let done=w.steer(&mut van,1.7);
+                let turn=(van.yaw-old.2).sin().atan2((van.yaw-old.2).cos());
+                let step=(van.x-old.0).hypot(van.z-old.1);
+                assert!(step<=1.701);assert!((van.x-old.0)*fx+(van.z-old.1)*fz>=-0.001);dist+=step;
+                for f in [0.,0.25,0.5,0.75,1.]{
+                    let q=(old.0+f*(van.x-old.0),old.1+f*(van.z-old.1));
+                    let body=World::service_body(&van,q,old.2+f*turn);
+                    clearance=clearance.min(rectangle_gap(&body,&w.services.cars[0]));
+                }
+                if done {arrived=true;break;}
+            }
+            eprintln!("approach {fx},{fz} bay{} travelled {dist:.2}m min gap {clearance:.5}",van.bay);
+            assert!(arrived&&dist>15.,"choose a physically reachable bay before entering the bend");
+            assert!(clearance>=-0.0002);
+            let dest=s.at(KERB,BAYS[van.bay as usize]);
+            assert!((van.x-dest.0).hypot(van.z-dest.1)<0.02);
+        }
+    }
+
     #[test]
     fn incident_parking_avoids_junctions_and_pedestrians_and_reserves_actual_loader(){
         let mut w=World::new(128,42);

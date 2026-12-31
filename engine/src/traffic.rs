@@ -175,6 +175,15 @@ pub struct TrafficRules {
     pub towed: u32,
 }
 
+impl Traffic {
+    /// Physical registry, including empty cars which couldn't be recovered
+    /// to a stall. Only read the spatial cells near a service manoeuvre.
+    pub(crate) fn stationary_at(&self,cell:usize)->impl Iterator<Item=&Vehicle> {
+        self.locations.get(&cell).into_iter().flatten()
+            .filter_map(|&id|self.vehicles.get(id)).filter(|v|!v.driving())
+    }
+}
+
 impl Vehicle {
     pub fn driving(&self) -> bool {
         self.trip.as_ref().is_some_and(|t| !matches!(t.stage,Stage::Walk|Stage::Abort) && !(t.stage == Stage::Park && t.next >= t.turns.len()))

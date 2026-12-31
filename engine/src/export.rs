@@ -233,22 +233,26 @@ impl World {
         }
         // Compact, camera-independent light roster (three words per awake person).
         // No bodies, routes or furniture are streamed for distant interiors.
-        let indoor: Vec<_> = self.people.iter().enumerate().filter_map(|(i,c)|{
-            if !c.alive || c.state!=State::Inside {return None;}
-            let shown=places.contains(&c.place);
-            let walking=self.indoor_journeys.get(&handle(i,c.gen)).is_some_and(|j|j.start<j.end&&tick>=j.start&&tick<j.end);
-            let lit=(c.act!=Act::Sleep || walking)
-                && self.b(c.place).is_some_and(|b|b.floors>0 && b.powered);
-            (shown||lit).then_some((i,shown,lit))
-        }).collect();
         let light_start=out.len();
         let mut guests=Vec::new();
-        for (i,shown,lit) in indoor {
-            let c=&self.people[i]; let h=self.ph(i); let place=c.place; let act=c.act;
-            let own=if c.home==place {Some(i)} else {self.hosts.get(&h).filter(|_|act==Act::Visit).map(|&h|slot(h))};
-            let flat=own.map_or(0,|k|self.flat(k) as u32%4095+1);
+        for i in 0..self.people.len() {
+            let c=&self.people[i];
+            if !c.alive || c.state!=State::Inside {continue;}
+            let h=handle(i,c.gen); let place=c.place; let act=c.act; let seed=c.seed;
+            let shown=places.contains(&place);
             let journey=self.indoor_journeys.get(&h).copied();
-            let floor=journey.map_or_else(||self.indoor_floor(i,place),|j|j.floor);
+            let walking=journey.is_some_and(|j|j.start<=tick && tick<j.end);
+            let b=self.b(place);
+            let lit=(act!=Act::Sleep || walking) && b.is_some_and(|b|b.floors>0 && b.powered);
+            if !shown && !lit {continue;}
+            let layout=b.map(|b|(b.floors,b.w as u16*b.d as u16));
+            let own=if c.home==place {Some(i)} else if act==Act::Visit {self.hosts.get(&h).map(|&h|slot(h))} else {None};
+            // flat() may assign a previously unseen household: evaluate it
+            // exactly once, in authoritative resident order, then reuse the
+            // untruncated result for both the light and the room floor.
+            let full=own.map(|k|self.flat(k));
+            let flat=full.map_or(0,|k|k as u32%4095+1);
+            let floor=journey.map_or_else(||layout.map_or(0,|(f,p)|Self::floor_from_room(f,p,full,seed,place)),|j|j.floor);
             let (phase,start,end,from)=journey.map_or((0,0,0,1.0),|j|(j.phase as u32,j.start,j.end,j.from));
             // Only somebody actually travelling illuminates circulation on
             // other floors. A reserved future start or temporarily closed

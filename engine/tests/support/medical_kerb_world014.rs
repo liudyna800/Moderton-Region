@@ -1,6 +1,10 @@
 //! Neutral synthetic high-rise, one operational four-person clinic, one shared road.
 use moderton_engine::{catalog::kind,map::{terrain,DIRS},types::{slot,Act,Ride,State},world::World};
 pub(super) fn setup(building_kind: u8, floors: u8) -> (World,u32,u32,Vec<usize>,Vec<usize>,(f32,f32)) {
+    setup_oriented(building_kind,floors,false)
+}
+pub(super) fn setup_oriented(building_kind: u8, floors:u8, vertical:bool) -> (World,u32,u32,Vec<usize>,Vec<usize>,(f32,f32)) {
+    let orient=|x,z|if vertical{(z,x)}else{(x,z)};
     let mut w = World::new(128, 13);
     w.map.kind.fill(terrain::GRASS);
     w.map.height.fill(3.0);
@@ -11,13 +15,13 @@ pub(super) fn setup(building_kind: u8, floors: u8) -> (World,u32,u32,Vec<usize>,
     for i in (0..w.buildings.len()).filter(|&i| w.buildings[i].alive && w.buildings[i].kind == kind::HOSPITAL).collect::<Vec<_>>() {
         w.remove_building(i, false);
     }
-    w.draw_road(8, 25, 85, 25);
+    let (x0,z0)=orient(8,25);let (x1,z1)=orient(85,25);w.draw_road(x0,z0,x1,z1);
     w.roads.rebuild(&w.map);
     w.tick = 10 * w.hour_ticks();
-    let house = w.place(building_kind, 40, 26, 1, 1.0).unwrap();
+    let (x,z)=orient(40,26);let house = w.place(building_kind, x, z, 1, 1.0).unwrap();
     assert_eq!(w.b(house).unwrap().floors, floors);
-    for x in [10, 17, 26, 54, 61, 67, 80] { w.place(kind::SHOP, x, 26, 1, 1.0).unwrap(); }
-    let clinic = w.place(kind::HOSPITAL, 70, 26, 1, 1.0).unwrap();
+    for x in [10, 17, 26, 54, 61, 67, 80] { let (x,z)=orient(x,26); w.place(kind::SHOP, x, z, 1, 1.0).unwrap(); }
+    let (x,z)=orient(70,26);let clinic = w.place(kind::HOSPITAL, x, z, 1, 1.0).unwrap();
     for k in 0..4 {
         let i = w.spawn(1, 29., true, 250 + k).unwrap();
         w.people[i].job = clinic;

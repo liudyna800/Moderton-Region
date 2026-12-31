@@ -314,8 +314,14 @@ impl World {
         let (floors,per)=(b.floors.max(1), b.w as u16*b.d as u16);
         let c=&self.people[i];
         let own=if c.home==h {Some(i)} else {self.hosts.get(&self.ph(i)).filter(|_|c.act==Act::Visit).map(|&h|slot(h))};
-        if let Some(owner)=own {return (self.flat(owner)/per.max(1)).min(floors as u16-1) as u8;}
-        (hash(c.seed ^ h) % floors as u32) as u8
+        let seed=c.seed;
+        let flat=own.map(|owner|self.flat(owner));
+        Self::floor_from_room(floors,per,flat,seed,h)
+    }
+    /// Full flat index, not the packed 12-bit display token.
+    pub(crate) fn floor_from_room(floors:u8,per:u16,flat:Option<u16>,seed:u32,h:Handle)->u8 {
+        flat.map_or_else(||(hash(seed ^ h) % floors.max(1) as u32) as u8,
+            |k|(k/per.max(1)).min(floors.max(1) as u16-1) as u8)
     }
     /// Read the saved room assignment without allocating new households in
     /// a route or service query. Entry/exit journeys already carry the floor.
@@ -1332,7 +1338,7 @@ impl World {
         // queue. Reuse the individual end of class, but always finish a
         // crossing before changing destination.
         let p = &self.people[i];
-        let class_over = p.act == Act::Study && self.hour() >= self.school_end(i)
+        let class_over = p.act == Act::Study && self.school_ticks_left(i) == 0
             && !self.pedestrian_roadway((p.x, p.z));
         if class_over || self.tick%30==i as u32%30 && self.activity_closed(goal,p.act)
             && !self.pedestrian_roadway((p.x,p.z)) {
@@ -1984,6 +1990,36 @@ impl World {
         forward<=limit as f32*CELL+CELL*0.5
     }
 
+    /// For a short errand along one uninterrupted frontage, do not cross
+    /// twice just to use the default direction-relative pavement. Do not
+    /// reinterpret a route through a junction, over grass, or round a turn.
+    fn frontage_walk_anchor(&self,i:usize,cell:usize,lane:f32)->Option<(f32,f32)>{
+        let p=&self.people[i];
+        if !(2..=5).contains(&p.path.len()) || p.act==Act::Shelter{return None;}
+        let b=self.b(p.goal)?;
+        if b.floors==0 || p.path.last()!=Some(&b.access){return None;}
+        let (nx,nz)=DIRS[b.side as usize];
+        let (tx,tz)=(nz,-nx); // the sense whose default right side is opposite the door
+        let (x,z)=self.map.center(cell);
+        if (x-p.x)*nx as f32+(z-p.z)*(nz as f32)<3.6{return None;}
+        let (ax,az)=self.map.xz(p.path[0] as usize);
+        let (ex,ez)=self.map.xz(b.access as usize);
+        let span=(ex-ax)*tx+(ez-az)*tz;
+        if !(1..=4).contains(&span) || (ax+span*tx,az+span*tz)!=(ex,ez){return None;}
+        let mut prev=-1;
+        for &k in &p.path {
+            if k as usize>=self.map.road.len(){return None;}
+            let (px,pz)=self.map.xz(k as usize);let d=(px-ax)*tx+(pz-az)*tz;
+            if d<=prev || d>span || (px,pz)!=(ax+d*tx,az+d*tz){return None;}
+            prev=d;
+        }
+        let mask=if tx!=0{0b1010}else{0b0101};
+        for n in 0..=span {
+            let k=self.map.idx(ax+tx*n,az+tz*n)?;
+            if !self.map.road[k] || self.map.road_mask(k)!=mask{return None;}
+        }
+        Some((x-nx as f32*lane,z-nz as f32*lane))
+    }
     /// Point of the pavement or lawn this person aims for; everybody keeps a line of their own.
     fn footstep(&self, i: usize, leg: usize) -> (f32, f32) {
         let c = &self.people[i];
@@ -2015,6 +2051,7 @@ impl World {
                     return (x-incoming.1*lane,z+incoming.0*lane);
                 }
             }
+            if !narrow {if let Some(q)=self.frontage_walk_anchor(i,cell,lane){return q;}}
             let target=self.corner(&c.path,leg,lane);
             // Preserve the authored zebra stripe and existing private lane
             // exactly. Only tighten a genuine paved turning corner whose
@@ -2412,10 +2449,14 @@ impl World {
             // If an errand is cancelled mid-descent, reverse the same route,
             // preserving the citizen's fractional position rather than jumping.
             let me=self.ph(i);
-            if let Some(j)=self.indoor_journeys.get(&me).copied().filter(|j|j.phase==2){
+            let journey=self.indoor_journeys.get(&me).copied();
+            let bell=(act==Act::Study).then(||self.tick.saturating_add(self.school_ticks_left(i)));
+            if bell.is_some_and(|b| b<=journey.filter(|j|j.phase==1).map_or(self.tick,|j|j.end.max(self.tick))) { return; }
+            if let Some(j)=journey.filter(|j|j.phase==2){
+                let from=j.progress(self.tick);let end=self.tick+((self.indoor_time(place,j.floor) as f32*(1.0-from)).ceil() as u32).max(4);
+                if bell.is_some_and(|b|b<=end) {return;}
                 self.release_exit_slot(i);
                 if j.start!=j.end{self.change_preparation(self.people[i].goal,0);}
-                let from=j.progress(self.tick);let end=self.tick+((self.indoor_time(place,j.floor) as f32*(1.0-from)).ceil() as u32).max(4);
                 self.indoor_journeys.insert(me,IndoorJourney{phase:1,start:self.tick,end,from,floor:j.floor});
             }
             // Changing a task at home must not remove/reinsert the resident at the entrance.
@@ -2432,7 +2473,7 @@ impl World {
             }
             let end=self.indoor_journeys.get(&self.ph(i)).filter(|j|j.phase==1).map_or(self.tick,|j|j.end.max(self.tick));
             let c=&mut self.people[i]; c.act=act;c.goal=0;c.leg=0;c.since=self.tick;
-            self.schedule(i,end.saturating_add(ticks.max(1)));
+            self.schedule(i,bell.unwrap_or_else(||end.saturating_add(ticks.max(1))));
             return;
         }
         // Repeated decisions cannot bypass an in-progress exit.
@@ -2517,7 +2558,16 @@ impl World {
             }
             if !self.door_clear(to){return;}
         }
-        let ticks = self.duration(i, act);
+        let mut ticks = self.duration(i, act);
+        if act==Act::Study {
+            // Stairs consume class time, not extra time after dismissal.
+            // Do not admit a pupil who would miss the entire lesson.
+            let walk=if self.b(to).is_some_and(|b|b.floors>0) {
+                let floor=self.indoor_floor(i,to); self.indoor_time(to,floor)
+            }else{0};
+            if ticks<=walk {self.clear_destination(i);return;}
+            ticks-=walk;
+        }
         self.enter(i, to, door, act, ticks);
         if self.b(to).is_some_and(|b|b.floors>0 && b.progress>=1.0) {self.start_entry(i,to);}
         else{self.change_admission(to,0);}
@@ -2532,7 +2582,7 @@ impl World {
                 let into = (hour - self.work_start(i)).rem_euclid(24.0);
                 if into < 8.0 { 8.0 - into } else { 1.0 }
             }
-            Act::Study => (self.school_end(i) - hour).clamp(1.0 / h, 7.0),
+            Act::Study => return self.school_ticks_left(i),
             Act::Sleep => ((1.0 - c.energy) / 0.125).clamp(1.0, 10.0),
             Act::Home => self.rng.range(0.5, 1.5),
             Act::Eat => 0.6,
@@ -2901,6 +2951,14 @@ impl World {
 
     fn school_end(&self, i: usize) -> f32 {
         14.0 + self.schedule_fraction(i, 0x1863_4ab1, false) * 0.8
+    }
+
+    /// An absolute dismissal tick; an early arrival and a later one share
+    /// the same bell. Use the full day length even when not divisible by 24.
+    fn school_ticks_left(&self,i:usize)->u32 {
+        let day=self.cfg.day_ticks;
+        let bell=(self.school_end(i) as f64 * day as f64 / 24.).ceil() as u32;
+        bell.saturating_sub(self.tick%day)
     }
 
     pub fn on_shift(&self, i: usize) -> bool {

@@ -22,6 +22,9 @@ export class Camera {
   /** Metres visible vertically in the pixel view, distance in the iso view. */
   zoom = 260;
   private pixelZoomEntry: { previous: number; converted: number } | null = null;
+  // Free view stores its eye in x/z during rendering, unlike an orbit/map
+  // focus. Preserve the original map landmark only while the pose is unchanged.
+  private freeEntry: { x:number; z:number; eye:Vec3; yaw:number; pitch:number } | null = null;
   yaw = Math.PI / 4; pitch = 0.85;
   eye: Vec3 = [0, 200, 0];
   /** Free view and first person look direction. */
@@ -131,9 +134,16 @@ export class Camera {
     // Look and orbit angles can change between pointer events and rendering.
     // Switching views must use the current angles, not the previous frame's dir.
     if (from === 'free') {
-      const distance = Math.cos(this.lookPitch) * 60;
-      this.x = this.eye[0] + Math.sin(this.lookYaw) * distance;
-      this.z = this.eye[2] + Math.cos(this.lookYaw) * distance;
+      const entry=this.freeEntry;
+      this.freeEntry=null;
+      if (entry && this.eye[0]===entry.eye[0] && this.eye[1]===entry.eye[1] && this.eye[2]===entry.eye[2]
+          && this.lookYaw===entry.yaw && this.lookPitch===entry.pitch) {
+        this.x=entry.x; this.z=entry.z;
+      } else {
+        const distance = Math.cos(this.lookPitch) * 60;
+        this.x = this.eye[0] + Math.sin(this.lookYaw) * distance;
+        this.z = this.eye[2] + Math.cos(this.lookYaw) * distance;
+      }
     } else if (from === 'person') { this.x = this.eye[0]; this.z = this.eye[2]; }
     if (mode === 'free') {
       if (from === 'iso') {
@@ -143,6 +153,9 @@ export class Camera {
       const d = norm([this.x - this.eye[0], ground(this.x, this.z) - this.eye[1], this.z - this.eye[2]]);
       this.lookYaw = Math.atan2(d[0], d[2]);
       this.lookPitch = Math.asin(d[1]);
+      this.freeEntry=from==='iso'||from==='pixel'
+        ? { x:this.x,z:this.z,eye:[...this.eye],yaw:this.lookYaw,pitch:this.lookPitch }
+        : null;
     }
     if (mode === 'iso') this.zoom = clamp(this.zoom, 45, 1500);
     if (mode === 'pixel') {

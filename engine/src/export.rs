@@ -418,12 +418,13 @@ impl World {
         let k = id as usize;
         let _ = match what {
             0 => {
+                let (tracked, stalled, local_steps, reroutes) = self.watchdog_totals();
                 let list = |n: usize, f: &dyn Fn(usize) -> bool| {
                     (0..n).filter(|&i| f(i)).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
                 };
                 write!(
                     s,
-                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"towed":{},"vehicleLimit":{},"motorKinds":[{},{},{}],"housingKinds":[{}]}}"#,
+                    r#"{{"frontier":{},"tick":{},"day":{},"hour":{:.2},"population":{},"births":{},"deaths":{},"buildings":{},"companies":{},"money":{:.2},"minted":{:.2},"cities":[{}],"countries":[{}],"vehicles":{},"towed":{},"vehicleLimit":{},"motorKinds":[{},{},{}],"housingKinds":[{}],"watchdog":{{"tracked":{tracked},"stalled":{stalled},"localSteps":{local_steps},"reroutes":{reroutes}}}}}"#,
                     self.frontier,
                     self.tick,
                     self.day(),
@@ -460,9 +461,11 @@ impl World {
                 write!(s, "[{}]", list.join(","))
             }
             1 => match self.p(id) {
-                Some(c) => write!(
+                Some(c) => {
+                    let (stalled_ticks, stage, recoveries) = self.watchdog_view(slot(id));
+                    write!(
                     s,
-                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"hygiene":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{},"flat":{},"aim":"{}","shift":{},"friends":{:?},"host":{}}}"#,
+                    r#"{{"id":{id},"name":"{}","male":{},"age":{:.1},"state":"{:?}","act":"{:?}","rank":"{:?}","x":{:.2},"z":{:.2},"city":{},"home":{},"job":{},"place":{},"money":{:.2},"health":{:.3},"hunger":{:.3},"energy":{:.3},"hygiene":{:.3},"joy":{:.3},"skill":{:.3},"meals":{},"spouse":{},"mother":{},"father":{},"children":{},"car":{},"vehicle":{},"riding":{},"flat":{},"aim":"{}","shift":{},"friends":{:?},"host":{},"watchdog":{{"stalledTicks":{stalled_ticks},"stage":{stage},"recoveries":{recoveries}}}}}"#,
                     self.person_name(id),
                     c.male,
                     self.age(c),
@@ -495,7 +498,8 @@ impl World {
                     c.shift,
                     self.friends(slot(id)),
                     self.hosts.get(&id).copied().unwrap_or(0)
-                ),
+                    )
+                }
                 None => write!(s, "null"),
             },
             2 => match self.b(id) {

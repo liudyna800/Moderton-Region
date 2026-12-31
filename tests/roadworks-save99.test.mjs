@@ -25,7 +25,11 @@ for(const frontier of [false,true]) test(`0.0.98 ${frontier?'frontier':'populate
   const normalized=old.save();
   const sim=await Simulation.create(current,{...options,countries:0});
   assert.equal(sim.load(saved),true);
-  assert.deepEqual(sim.describe(0,0),old.describe(0,0));
+  // The new diagnostics are strictly additive. All original world fields
+  // and the previous normalized save bytes must still match exactly.
+  const {watchdog,...world}=sim.describe(0,0);
+  assert.deepEqual(watchdog,{tracked:0,stalled:0,localSteps:0,reroutes:0});
+  assert.deepEqual(world,old.describe(0,0));
   assert.deepEqual(sim.save(),normalized);
   assert.equal(sim.save()[4],frontier?0x1c:0x1b);
 });

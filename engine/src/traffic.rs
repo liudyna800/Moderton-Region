@@ -1426,6 +1426,268 @@ impl World {
         None
     }
 
+    /// Avoid filling a zebra behind a walker whose landing has no personal
+    /// space left. No blanket "junction occupied" lock: the first person,
+    /// the opposite stripe and every physically open landing keep flowing.
+    fn landing_full_behind_walker(&self,i:usize,from:Point,to:Point,cell:usize)->bool{
+        let (cx,cz)=self.map.center(cell);
+        let (dx,dz)=(to.0-from.0,to.1-from.1);
+        let horizontal=(from.1-cz).abs()>=(from.0-cx).abs();
+        let (forward,side,offset)=if horizontal{(dx,dz,from.1-cz)}else{(dz,dx,from.0-cx)};
+        if !(3.59..=6.65).contains(&offset.abs())||forward.abs()<side.abs()*0.72||forward.abs()<0.001{return false;}
+        let sign=forward.signum();
+        if (if horizontal{from.0-cx}else{from.1-cz})*sign>=-3.0{return false;}
+        let axis=if horizontal{(sign,0.0)}else{(0.0,sign)};
+        let land=if horizontal{(cx+4.85*sign,from.1)}else{(from.0,cz+4.85*sign)};
+        let near=self.nearby_people(i,land,3.3);
+        if near.len()<6{return false;}
+        // With nobody already committed to this exit, let a pioneer
+        // enter even if both opposite kerbs are backed up.
+        if !near.iter().any(|n|{
+            let (x,z)=(n.p.0-land.0,n.p.1-land.1);
+            n.mobile&&self.pedestrian_crossing_zone(n.p)==Some(cell)
+                &&(-3.2..0.0).contains(&(x*axis.0+z*axis.1))
+                &&(x*axis.1-z*axis.0).abs()<1.25
+                &&n.intent.0*axis.0+n.intent.1*axis.1>0.35
+        }){return false;}
+        if near.iter().filter(|n|!self.pedestrian_roadway(n.p)&&gap2(n.p,land)<2.4*2.4).count()<5{return false;}
+        for push in [0.0,0.55,1.10]{for flank in [0.0,-0.55,0.55,-1.10,1.10]{
+            let q=(land.0+axis.0*push-axis.1*flank,land.1+axis.1*push+axis.0*flank);
+            if !self.pedestrian_roadway(q)&&self.pedestrian_surface(i,q,false)
+                &&self.pedestrian_clear(q,q)&&near.iter().all(|n|gap2(n.p,q)>=0.58*0.58){return false;}
+        }}
+        true
+    }
+
+    /// A narrow gap between two blockers can be smaller than one angular
+    /// sample of a fan. Add its exact bisector and both lead-ins, then walk
+    /// the visible perimeter of the blocking bodies. Only stage 2+ and a
+    /// cluster of stationary neighbours reach this bounded local search.
+    fn foot_pocket_path(&self,i:usize,from:Point,anchor:Point,axis:Point,near:&[LocalPerson],
+        legal:&impl Fn(Point,Point)->bool)->Vec<Point>{
+        let mut fixed:Vec<_>=near.iter().filter(|n|!n.mobile&&gap2(n.p,anchor)<2.15*2.15).collect();
+        fixed.sort_by(|a,b|gap2(a.p,anchor).total_cmp(&gap2(b.p,anchor)).then(a.id.cmp(&b.id)));
+        fixed.truncate(8);
+        if fixed.len()<2{return vec![];}
+        let valid=|q:Point|!self.pedestrian_roadway(q)&&self.pedestrian_surface(i,q,false)
+            &&self.pedestrian_clear(q,q)&&near.iter().all(|n|gap2(n.p,q)>=PERSON_GAP*PERSON_GAP+0.00002);
+        let mut nodes=vec![from];let mut goals=vec![];
+        let front=fixed.iter().map(|n|(n.p.0-anchor.0)*axis.0+(n.p.1-anchor.1)*axis.1)
+            .fold(0.0f32,f32::max);
+        let advance=(front+0.94).clamp(1.45,2.6);
+        for side in [0.0,0.70,-0.70,1.35,-1.35]{
+            let q=(anchor.0+axis.0*advance-axis.1*side,anchor.1+axis.1*advance+axis.0*side);
+            if valid(q){goals.push((nodes.len(),side.abs()*0.55));nodes.push(q);}
+        }
+        if goals.is_empty(){return vec![];}
+        let mut add=|p:Point|{
+            // 1 + 5 goals + 8*8 flank samples + 28*3 possible portals.
+            // Dedupe near-coincident points before any graph work.
+            if nodes.len()<128&&valid(p)&&nodes.iter().all(|&q|gap2(p,q)>0.035*0.035){nodes.push(p);}
+        };
+        // Order narrow doors before perimeter samples. At distance 1.06m
+        // a 10cm uniform lattice alone can entirely miss the opening.
+        for (j,a) in fixed.iter().enumerate(){for b in &fixed[j+1..]{
+            let (dx,dz)=(b.p.0-a.p.0,b.p.1-a.p.1);let d=dx.hypot(dz);
+            if !(1.0005..=1.85).contains(&d){continue;}
+            let m=((a.p.0+b.p.0)*0.5,(a.p.1+b.p.1)*0.5);
+            for t in [0.0,0.68,-0.68] {add((m.0-dz/d*t,m.1+dx/d*t));}
+        }}
+        const OCT:[Point;8]=[(1.,0.),(0.70710677,0.70710677),(0.,1.),(-0.70710677,0.70710677),
+            (-1.,0.),(-0.70710677,-0.70710677),(0.,-1.),(0.70710677,-0.70710677)];
+        for b in &fixed{for &(x,z) in &OCT{add((b.p.0+x*0.566,b.p.1+z*0.566));}}
+        let n=nodes.len();let mut dist=vec![f32::INFINITY;n];dist[0]=0.;
+        let mut parent=vec![usize::MAX;n];let mut done=vec![false;n];
+        let mut best=None::<(f32,usize)>;
+        for _ in 0..n{
+            let Some(a)=(0..n).filter(|&j|!done[j]&&dist[j].is_finite())
+                .min_by(|&j,&k|dist[j].total_cmp(&dist[k]).then(j.cmp(&k)))else{break;};
+            if best.is_some_and(|(v,_)|dist[a]>=v){break;}
+            done[a]=true;
+            if let Some((_,penalty))=goals.iter().find(|&&(j,_)|j==a){
+                let cost=dist[a]+penalty;if best.is_none_or(|(v,_)|cost<v){best=Some((cost,a));}
+                continue;
+            }
+            for j in 1..n{
+                if done[j]{continue;}
+                let len=distance(nodes[a],nodes[j]);let cost=dist[a]+len+0.002;
+                if len<0.015||cost>=dist[j]||best.is_some_and(|(v,_)|cost>=v){continue;}
+                if legal(nodes[a],nodes[j]){dist[j]=cost;parent[j]=a;}
+            }
+        }
+        let Some((_,mut last))=best else{return vec![];};
+        let mut path=vec![];
+        while last!=0&&path.len()<12{path.push(nodes[last]);last=parent[last];}
+        if last!=0{return vec![];}
+        path.reverse();path
+    }
+
+    // A short diagonal can graze a wall or a shoreline corner between two
+    // samples. Exact rectangle sweeps over the few cells in this local edge
+    // close that gap. A pre-existing wall embedding may only move outward
+    // (the regular surface rule checks increasing clearance along the edge).
+    fn recovery_ground_sweep(&self,from:Point,to:Point)->bool{
+        let (Some(a),Some(b))=(self.map.at(from.0,from.1),self.map.at(to.0,to.1))else{return false;};
+        let (ax,az)=self.map.xz(a);let (bx,bz)=self.map.xz(b);
+        for z in az.min(bz)..=az.max(bz){for x in ax.min(bx)..=ax.max(bx){
+            let Some(k)=self.map.idx(x,z)else{return false;};
+            let (centre,hw,hd,water)=if self.map.is_water(k)&&!self.map.road[k]{
+                (self.map.center(k),CELL*0.5,CELL*0.5,true)
+            }else if let Some(id)=self.map.building[k].checked_sub(1){
+                let Some(lot)=self.buildings.get(id as usize)else{return false};
+                if lot.floors==0{continue;}
+                let (w,h)=(lot.w as f32*CELL*0.5,lot.d as f32*CELL*0.5);
+                ((lot.x as f32*CELL+w,lot.z as f32*CELL+h),w-2.18,h-2.18,false)
+            }else{continue;};
+            let l=(from.0-centre.0,from.1-centre.1);let r=(to.0-centre.0,to.1-centre.1);
+            if enters_car_rectangle(l,r,hw,hd)
+                &&(water||l.0.abs()>=hw||l.1.abs()>=hd){return false;}
+        }}
+        true
+    }
+
+    /// The watchdog may request a short yield, but it never owns the route.
+    /// Only commit a real swept step; no free repositioning, leg/goal changes
+    /// or discarding remaining waits. The ordinary walker handles arrival.
+    pub(crate) fn recover_stalled_foot(&mut self,i:usize,stage:u8)->bool{
+        let Some(c)=self.people.get(i) else {return false};
+        if stage==0||!c.alive||c.health<=0.0||c.state!=State::Moving||c.ride!=Ride::Foot
+            ||c.goal==0||c.path.is_empty()||self.talks.contains_key(&self.ph(i))
+            ||self.boarding_vehicle(self.ph(i)){return false;}
+        let leg=c.leg as usize;
+        if !self.adjacent_walk_nodes_valid(i,leg.min(c.path.len()-1)){return false;}
+        let from=(c.x,c.z);
+        let Some(b)=self.b(c.goal)else{return false};
+        let target=if leg<c.path.len(){self.footstep(i,leg)}
+            else if leg==c.path.len(){b.door}else{self.door_approach(b)};
+        // The door's own queue owns the launch/arrival point.
+        if leg>=c.path.len()&&distance(from,self.door_approach(b))<1.35{return false;}
+        let (dx,dz)=(target.0-from.0,target.1-from.1);
+        let d=dx.hypot(dz);
+        if !d.is_finite()||d<0.16{return false;}
+        let mut axis=(dx/d,dz/d);
+        let road=self.pedestrian_roadway(from);
+        let zone=self.pedestrian_crossing_zone(from);
+        let mut stripe=None;
+        if let Some(cell)=zone{
+            // Lock the signed travel axis to the *itinerary*. A sideways
+            // dodge or a just-passed zebra midpoint is not a U-turn.
+            let centre=self.map.center(cell);
+            let horizontal=(from.1-centre.1).abs()>=(from.0-centre.0).abs();
+            let start=leg.saturating_sub(1).min(c.path.len()-1);
+            let end=(leg+2).min(c.path.len());
+            let signed=c.path[start..end].windows(2).find_map(|q|{
+                let a=self.map.xz(q[0] as usize);let b=self.map.xz(q[1] as usize);
+                let (x,z)=(b.0-a.0,b.1-a.1);
+                if horizontal&&z==0&&x!=0{Some((x.signum() as f32,0.0))}
+                else if !horizontal&&x==0&&z!=0{Some((0.0,z.signum() as f32))}else{None}
+            });
+            if let Some(travel)=signed{axis=travel;}else{return false;}
+            // Do not search laterally into the middle of the junction or a
+            // different arm. A walker displaced just inside the stripe may
+            // slide back outwards; it cannot widen that displacement.
+            let offset=if horizontal{from.1-centre.1}else{from.0-centre.0};
+            stripe=Some((centre,horizontal,offset));
+        }
+        let pace=self.foot_recovery_pace(i).min(0.20);
+        let anchor=self.watchdog_checkpoint(i).unwrap_or(from);
+        let committed=self.watchdog_local_target(i);
+        let clustered=stage>=2&&!road&&gap2(from,anchor)<3.2*3.2;
+        let mut near=self.nearby_people(i,from,2.35);
+        if clustered&&(committed.is_some()||near.iter().filter(|p|!p.mobile).take(2).count()==2){
+            near=self.nearby_people(i,from,4.0);
+        }
+        // Sample terrain and kerb transitions too. Vehicles and pedestrian
+        // bodies already have exact swept tests; the candidate is < 20 cm.
+        let legal=|from:Point,q:Point|{
+            if !clear_people(from,q,&near)||!self.pedestrian_clear(from,q)
+                ||!self.recovery_ground_sweep(from,q)||!self.pedestrian_signal_open(from,q){return false;}
+            let count=(distance(from,q)/0.07).ceil().max(1.0) as i32;let mut previous=from;
+            for n in 1..=count{
+                let t=n as f32/count as f32;
+                let s=(from.0+(q.0-from.0)*t,from.1+(q.1-from.1)*t);
+                if !self.pedestrian_surface(i,s,false)||!self.pedestrian_signal_open(previous,s){return false;}
+                let now_road=self.pedestrian_roadway(s);
+                // New entry belongs exclusively to normal traffic steering.
+                if !road&&now_road||zone.is_some()&&now_road&&self.pedestrian_crossing_zone(s)!=zone{return false;}
+                if let Some((centre,h,old))=stripe{
+                    let offset=if h{s.1-centre.1}else{s.0-centre.0};
+                    if now_road&&offset*old.signum()<old.abs().min(3.72)-0.002{return false;}
+                }
+                previous=s;
+            }
+            true
+        };
+        let at=|side:f32,forward:f32,len:f32|{
+            (from.0+(axis.0*forward-axis.1*side)*len,from.1+(axis.1*forward+axis.0*side)*len)
+        };
+        let ahead=at(0.0,1.0,0.82f32.min(d));
+        // Follow a geometrically complete little escape, not a sequence of
+        // unrelated one-step wins. A newer collider invalidates the cached
+        // path immediately. Seeking the normal route again too early puts an
+        // agent straight back into the open mouth of a U-shaped group.
+        let pocket=clustered&&near.iter().filter(|n|!n.mobile&&gap2(n.p,anchor)<2.15*2.15).take(2).count()==2;
+        let mut planned=None;let mut drop_plan=false;let mut reached_point=false;
+        let toward=|p:Point|{let d=distance(from,p);let f=(pace/d.max(0.0001)).min(1.0);
+            (from.0+(p.0-from.0)*f,from.1+(p.1-from.1)*f)};
+        let cache=committed.filter(|&q|pocket&&distance(from,q)>0.001&&legal(from,q));
+        let q=if let Some(target)=cache{
+            let q=toward(target);reached_point=distance(q,target)<0.002;q
+        }else if pocket{
+            // A corrupted/moved cache is never executed; plan on the actual
+            // current bodies. The anchor remains fixed through the bypass.
+            let (x,z)=(target.0-anchor.0,target.1-anchor.1);let l=x.hypot(z);
+            let intent=self.straight_walk_axis(i,leg).or_else(||(l>0.001).then(||(x/l,z/l))).unwrap_or(axis);
+            let path=self.foot_pocket_path(i,from,anchor,intent,&near,&legal);
+            let Some(&target)=path.first()else{
+                if committed.is_some(){self.watchdog_set_local_plan(i,&[]);}
+                return false;
+            };
+            let q=toward(target);reached_point=distance(q,target)<0.002;
+            planned=Some(path);q
+        }else{
+            drop_plan=committed.is_some();
+            if legal(from,ahead)&&!self.crossing_exit_approaching(from,&near){return false;}
+            let slope=0.70710677;
+            // Stage 1 supplies an actual shoulder, stage 2+ will also back out
+            // into a free pocket. Never retreat once committed to a crossing.
+            let choices=[(slope,slope),(-slope,slope),(1.,0.),(-1.,0.),
+                (0.38268343,0.9238795),(-0.38268343,0.9238795),(0.,1.),
+                (slope,-slope),(-slope,-slope),(0.,-1.)];
+            let mut best=None::<(f32,Point)>;
+            for factor in [1.,0.5] {
+                for &(side,forward) in &choices{
+                    if forward<0.0&&(road||stage<2){continue;}
+                    let q=at(side,forward,pace*factor);
+                    if !legal(from,q){continue;}
+                    let sight=at(side,forward,pace*factor+0.54);
+                    let next=(q.0+axis.0*0.55,q.1+axis.1*0.55);
+                    let open=legal(q,sight);
+                    // Choose a *usable* pocket, not whichever direction permits
+                    // a 1 cm jitter. If everything is boxed in, wait and retry.
+                    if !open&&forward<0.10{continue;}
+                    let room=room_at(q,&near)/(FOLLOW_GAP*FOLLOW_GAP);
+                    let score=forward*(if road{1.8}else{0.72})+room*1.2
+                        +if open{1.30}else{0.0}+if legal(q,next){0.94}else{0.0}
+                        +if side>0.0{0.23}else{0.0}
+                        +if road&&!self.pedestrian_roadway(q){1.6}else{0.0};
+                    if best.is_none_or(|(v,_)|score>v){best=Some((score,q));}
+                }
+                if best.is_some(){break;}
+            }
+            let Some((_,q))=best else{return false;};q
+        };
+        if !legal(from,q)||distance(from,q)<0.001{return false;}
+        if let Some(path)=planned{self.watchdog_set_local_plan(i,&path);}
+        else if drop_plan{self.watchdog_set_local_plan(i,&[]);}
+        if reached_point{self.watchdog_next_local(i);}
+        let changed_cell=self.map.at(from.0,from.1)!=self.map.at(q.0,q.1);
+        let c=&mut self.people[i];c.heading=(q.0-from.0).atan2(q.1-from.1);
+        (c.x,c.z)=q;
+        if changed_cell{self.register_foot_exit(i);}
+        true
+    }
+
     /// One local steering pass for *every* foot step. Predict a head-on
     /// encounter before reaching shoulder contact, keep a consistent side
     /// through the encounter, and give a narrow passage to the lower-ID
@@ -1453,15 +1715,17 @@ impl World {
         }
         // Release the existing pedestrian flow before adding a new one,
         // including when the next group has a green signal.
-        if !self.pedestrian_roadway(from)
-            && self.pedestrian_crossing_zone(desired).is_some()
-            && self.crossing_exit_approaching(from,&near) {
+        let approach=if self.pedestrian_roadway(from){None}else{self.pedestrian_crossing_zone(desired)};
+        if approach.is_some()&&self.crossing_exit_approaching(from,&near){
             return Some(self.yield_to_crossing(i,from,len,allow_lot,&near).unwrap_or(from));
         }
 
         if !self.pedestrian_signal_open(from,desired){
             if self.pedestrian_roadway(from){return Some(self.pedestrian_retreat(i,from,len,allow_lot,&near).unwrap_or(from));}
             return Some(self.yield_to_crossing(i,from,len,allow_lot,&near).unwrap_or(from));
+        }
+        if approach.is_some_and(|cell|self.landing_full_behind_walker(i,from,desired,cell)){
+            return Some(from);
         }
         // The overlap solver sums penetration energy in the original
         // order, and the crossing exit chooses among potentially tied
@@ -3688,5 +3952,83 @@ mod steering_prune016_tests {
         println!("Exact prior-pruned body checks {}, nearest-first {}",prior_bodies,new_bodies);
         assert!(new_bodies<prior_bodies,"fewer per-body swept tests expected");
         assert!(old_queries>10000&&new_queries*4<old_queries*3,"expected >25% fewer expensive lookahead checks");
+    }
+}
+
+#[cfg(test)]
+mod pedestrian_pocket020_tests {
+    use super::*;
+    fn fixture()->(World,usize,Handle){
+        let mut w=World::new(128,24);
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        w.map.kind.fill(crate::map::terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();w.found_city(country,84,84,0).unwrap();
+        w.draw_road(10,20,60,20);w.draw_road(30,10,30,30);w.roads.rebuild(&w.map);
+        let k=w.map.idx(30,20).unwrap();let job=w.place(crate::catalog::kind::OFFICE,39,21,1,1.).unwrap();
+        (w,k,job)
+    }
+    fn person(w:&mut World,p:Point,state:State)->usize{
+        let i=w.spawn(1,25.,true,10).unwrap();let c=&mut w.people[i];
+        c.x=p.0;c.z=p.1;c.ride=Ride::Foot;c.state=state;c.has_car=false;c.heading=std::f32::consts::FRAC_PI_2;i
+    }
+    #[test]
+    fn very_short_diagonal_may_not_cut_through_a_wall_or_unbridged_water_corner(){
+        let (mut w,_,job)=fixture();
+        let b=w.b(job).unwrap();let corner=(b.x as f32*CELL+2.18,b.z as f32*CELL+2.18);
+        // Both endpoints are outside. The segment goes inside for < 2 cm.
+        let a=(corner.0-0.05,corner.1+0.061);let q=(corner.0+0.05,corner.1-0.039);
+        assert!(!w.recovery_ground_sweep(a,q));
+        let water=w.map.idx(48,48).unwrap();w.map.kind[water]=crate::map::terrain::SHALLOW;
+        let f=48.0*CELL;assert!(!w.recovery_ground_sweep((f-0.05,f+0.061),(f+0.05,f-0.039)));
+        assert!(w.recovery_ground_sweep((f-0.05,f+0.04),(f+0.05,f-0.06)));
+    }
+
+    #[test]
+    fn physically_full_landing_blocks_only_additional_entries_not_pioneers_or_other_stripes(){
+        let (mut w,k,_)=fixture();let (cx,cz)=w.map.center(k);
+        let (from,to)=(0..44).find_map(|n|{
+            let p=(cx-5.2+n as f32*0.05,cz+4.9);let q=(p.0+0.18,p.1);
+            (!w.pedestrian_roadway(p)&&w.pedestrian_crossing_zone(q)==Some(k)).then_some((p,q))
+        }).unwrap();
+        while !w.pedestrian_signal_open(from,to){w.tick+=1;}
+        let i=person(&mut w,from,State::Moving);
+        let guide=person(&mut w,(cx+2.7,cz+4.9),State::Moving);
+        let mut residents=vec![];
+        for f in [0.,0.55,1.1]{for flank in [-1.1,-0.55,0.,0.55,1.1]{
+            let p=(cx+4.85+f,cz+4.9+flank);
+            if !w.pedestrian_roadway(p){let b=person(&mut w,p,State::Duty);residents.push((b,flank));}
+        }}
+        w.index_pedestrians();
+        assert!(w.landing_full_behind_walker(i,from,to,k));assert_eq!(w.pedestrian_step(i,to,false),Some(from));
+        w.people[guide].state=State::Inside;w.index_pedestrians();
+        assert!(!w.landing_full_behind_walker(i,from,to,k),"two waiting kerbs must not lock each other out");
+        w.people[guide].state=State::Moving;
+        for &(j,flank) in &residents{if flank>=0.55{w.people[j].state=State::Inside;}}
+        w.index_pedestrians();assert!(!w.landing_full_behind_walker(i,from,to,k),"genuine shoulder of space must reopen entry");
+    }
+
+    #[test]
+    fn forced_mid_zebra_recovery_preserves_forward_direction_and_rechecks_every_body_on_red(){
+        let (mut w,k,job)=fixture();let (cx,cz)=w.map.center(k);
+        let i=person(&mut w,(cx+1.4,cz+4.8),State::Moving);
+        let blocker=person(&mut w,(cx+2.08,cz+4.80),State::Duty);
+        let path=vec![w.map.idx(29,20).unwrap() as u32,k as u32,w.map.idx(31,20).unwrap() as u32];
+        w.people[i].goal=job;w.people[i].path=path.clone();w.people[i].leg=1;
+        let (x,z)=w.map.xz(k);
+        w.tick+=(crate::signals::SIGNAL_CYCLE-crate::signals::signal_phase(w.tick,x,z))%crate::signals::SIGNAL_CYCLE;
+        let mut accepted=0;
+        for _ in 0..12{
+            w.index_pedestrians();let p=(w.people[i].x,w.people[i].z);
+            if !w.pedestrian_roadway(p){break;}
+            let moved=w.recover_stalled_foot(i,2);
+            let q=(w.people[i].x,w.people[i].z);let d=distance(p,q);
+            assert_eq!(moved,d>0.001);accepted+=moved as usize;
+            assert!(q.0>=p.0-0.0001&&d<=w.foot_recovery_pace(i)+0.001);
+            assert!(w.pedestrian_signal_open(p,q));
+            assert!(distance(q,(w.people[blocker].x,w.people[blocker].z))>=0.499);
+            assert_eq!(w.people[i].goal,job);assert_eq!(w.people[i].path,path);assert_eq!(w.people[i].leg,1);
+            w.tick+=1;
+        }
+        assert!(accepted>0,"stuck pedestrian already beyond the midpoint must have a legal lateral exit");
     }
 }

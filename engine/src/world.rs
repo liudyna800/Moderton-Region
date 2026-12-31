@@ -37,6 +37,8 @@ pub struct World {
     #[serde(skip)]
     pub(crate) admissions: crate::people::Admissions,
     #[serde(skip)]
+    pub(crate) pedestrian_watchdog: crate::pedestrian_watchdog::PedestrianWatchdog,
+    #[serde(skip)]
     pub(crate) civilian_tick: crate::civilian_tick::CivilianTick,
     #[serde(skip)]
     pub(crate) pedestrian_cells: crate::traffic::PedestrianCells,
@@ -109,6 +111,7 @@ impl World {
             indoor_journeys: BTreeMap::new(),
             routines: Vec::new(),
             admissions: Default::default(),
+            pedestrian_watchdog: Default::default(),
             civilian_tick: Default::default(),
             pedestrian_cells: Default::default(),
             service_cells: BTreeMap::new(),
@@ -524,15 +527,22 @@ impl World {
     pub fn save(&self) -> Vec<u8> {
         let active_roadworks = !self.roadworks.is_empty() || self.services.fleet.iter()
             .any(|trip| trip.duty == crate::services::Duty::RoadBuild);
-        let mut out = match (active_roadworks, self.frontier) {
+        let watch = self.watchdog_save();
+        let mut out = if watch.is_some() { match (active_roadworks, self.frontier) {
+            (true, true) => b"MDRE\x22", (true, false) => b"MDRE\x21",
+            (false, true) => b"MDRE\x20", (false, false) => b"MDRE\x1f",
+        }} else { match (active_roadworks, self.frontier) {
             (true, true) => b"MDRE\x1e", (true, false) => b"MDRE\x1d",
             (false, true) => b"MDRE\x1c", (false, false) => b"MDRE\x1b",
-        }.to_vec();
+        }}.to_vec();
         // Keep precisely the same old tuple layout for an idle world. The
         // new variant appends its queue after the last existing save field.
         out.extend(postcard::to_allocvec(&(self, &self.services, &self.services.works, &self.services.plans, &self.traffic, &self.traffic.rules, self.motion(), &self.flats, &self.hosts, &self.talks, &self.indoor_journeys, &self.routines)).expect("world is serialisable"));
         if active_roadworks {
             out.extend(postcard::to_allocvec(&self.roadworks).expect("roadworks are serialisable"));
+        }
+        if let Some(watch) = watch {
+            out.extend(postcard::to_allocvec(&watch).expect("watchdog is serialisable"));
         }
         out
     }
@@ -578,13 +588,15 @@ impl World {
             .or_else(|| bytes.strip_prefix(b"MDRE\x04").map(|b| [b, &[0]].concat()));
         let frontier = bytes.strip_prefix(b"MDRE\x06");
         // 0.0.28 forgot how fast the trucks were going.
-        let roadworks = bytes.starts_with(b"MDRE\x1d") || bytes.starts_with(b"MDRE\x1e");
-        let routines = roadworks || bytes.starts_with(b"MDRE\x1b") || bytes.starts_with(b"MDRE\x1c");
+        let watch = bytes.starts_with(b"MDRE") && matches!(bytes.get(4), Some(0x1f..=0x22));
+        let watch_roadworks = watch && matches!(bytes.get(4), Some(0x21|0x22));
+        let roadworks = watch_roadworks || bytes.starts_with(b"MDRE\x1d") || bytes.starts_with(b"MDRE\x1e");
+        let routines = watch || roadworks || bytes.starts_with(b"MDRE\x1b") || bytes.starts_with(b"MDRE\x1c");
         let indoors = routines || bytes.starts_with(b"MDRE\x19") || bytes.starts_with(b"MDRE\x1a");
         let talks = indoors || bytes.starts_with(b"MDRE\x17") || bytes.starts_with(b"MDRE\x18");
         let flats = talks || bytes.starts_with(b"MDRE\x15") || bytes.starts_with(b"MDRE\x16");
         let motion = flats || bytes.starts_with(b"MDRE\x13") || bytes.starts_with(b"MDRE\x14");
-        let rules = bytes.strip_prefix(b"MDRE\x1d").or_else(|| bytes.strip_prefix(b"MDRE\x1e")).or_else(|| bytes.strip_prefix(b"MDRE\x1b")).or_else(|| bytes.strip_prefix(b"MDRE\x1c")).or_else(|| bytes.strip_prefix(b"MDRE\x19")).or_else(|| bytes.strip_prefix(b"MDRE\x1a")).or_else(|| bytes.strip_prefix(b"MDRE\x17")).or_else(|| bytes.strip_prefix(b"MDRE\x18")).or_else(|| bytes.strip_prefix(b"MDRE\x15")).or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
+        let rules = (if watch { Some(&bytes[5..]) } else { None }).or_else(|| bytes.strip_prefix(b"MDRE\x1d")).or_else(|| bytes.strip_prefix(b"MDRE\x1e")).or_else(|| bytes.strip_prefix(b"MDRE\x1b")).or_else(|| bytes.strip_prefix(b"MDRE\x1c")).or_else(|| bytes.strip_prefix(b"MDRE\x19")).or_else(|| bytes.strip_prefix(b"MDRE\x1a")).or_else(|| bytes.strip_prefix(b"MDRE\x17")).or_else(|| bytes.strip_prefix(b"MDRE\x18")).or_else(|| bytes.strip_prefix(b"MDRE\x15")).or_else(|| bytes.strip_prefix(b"MDRE\x16")).or_else(|| bytes.strip_prefix(b"MDRE\x13")).or_else(|| bytes.strip_prefix(b"MDRE\x14")).or_else(|| bytes.strip_prefix(b"MDRE\x11")).or_else(|| bytes.strip_prefix(b"MDRE\x12"));
         let traffic = bytes.strip_prefix(b"MDRE\x0f").or_else(|| bytes.strip_prefix(b"MDRE\x10"));
         let modern = bytes.strip_prefix(b"MDRE\x0d").or_else(|| bytes.strip_prefix(b"MDRE\x0e"));
         // 0.0.18 rebuilt without a plan.
@@ -608,10 +620,12 @@ impl World {
                     if talks {
                         if roadworks {
                             let ((talks, journeys, diary, queue), trailing) = postcard::take_from_bytes(rest).map_err(|_| "damaged save")?;
-                            if !trailing.is_empty() { return Err("damaged roadworks save"); }
+                            if watch { world.watchdog_load(trailing)?; }
+                            else if !trailing.is_empty() { return Err("damaged roadworks save"); }
                             world.talks=talks; world.indoor_journeys=journeys; world.routines=diary; world.roadworks=queue;
                         } else if routines {
-                            let (talks, journeys, diary) = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
+                            let ((talks, journeys, diary), trailing) = postcard::take_from_bytes(rest).map_err(|_| "damaged save")?;
+                            if watch { world.watchdog_load(trailing)?; }
                             world.talks=talks; world.indoor_journeys=journeys; world.routines=diary;
                         } else if indoors {
                             let (talks, journeys) = postcard::from_bytes(rest).map_err(|_| "damaged save")?;
@@ -661,7 +675,7 @@ impl World {
         if rules.is_none() && traffic.is_none() && modern.is_none() && stages.is_none() && crews.is_none() {
             w.restore_sites();
         }
-        w.frontier = frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18") || bytes.starts_with(b"MDRE\x1a") || bytes.starts_with(b"MDRE\x1c") || bytes.starts_with(b"MDRE\x1e");
+        w.frontier = (watch && matches!(bytes.get(4), Some(0x20|0x22))) || frontier.is_some() || bytes.starts_with(b"MDRE\x0a") || bytes.starts_with(b"MDRE\x0c") || bytes.starts_with(b"MDRE\x0e") || bytes.starts_with(b"MDRE\x10") || bytes.starts_with(b"MDRE\x12") || bytes.starts_with(b"MDRE\x14") || bytes.starts_with(b"MDRE\x16") || bytes.starts_with(b"MDRE\x18") || bytes.starts_with(b"MDRE\x1a") || bytes.starts_with(b"MDRE\x1c") || bytes.starts_with(b"MDRE\x1e");
         w.routines.resize(w.people.len(), Default::default());
         if traffic.is_some() {
             w.repair_legacy_traffic();

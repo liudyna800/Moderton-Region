@@ -8,6 +8,7 @@ import { answer, ASK, dialogue, canHear, hearingDistance, conversationLine, TALK
 import { trips as listTrips } from './fleet';
 import { CELL } from './protocol';
 import { atlas } from './atlas';
+import { watchdogRows, citizenWatchdogRows } from './watchdog-hud';
 import { decorate } from './icons';
 import { cityMetrics, citizenMetrics, cityMarket, buildingMetrics, readDistrictReport, districtOverviewRows, districtDetailsRows, districtPage, districtPlotCenter, DISTRICT_NAMES, DISTRICT_BANDS, readRoadworkReport, roadworkRows, roadworkTarget, type Metric } from './city-hud';
 /** Moderton Region: the god game on top of Moderton Engine. */
@@ -210,9 +211,22 @@ async function dispatcher(): Promise<void> {
     card('Службы города', [
       ['Машин на выезде', num(list.length)], ['Завалов осталось', num(s.rubble)], ['Вывезено на свалку', num(s.dumped)], ['Спасено людей', num(s.rescued)],
       ['Получили помощь врачей', num(s.treated)], ['Похоронено', num(s.buried)], ['Разобрано домов', num(s.demolished)], ['Рейсов с материалами', num(s.shipments)],
-    ], [action('Обновить',dispatcher), ...list.slice(0, 40).map((t) => action(t.label,()=>followTrip(t.id)))]);
+    ], [action('Обновить',dispatcher), action('Движение NPC', pedestrianWatchdog), ...list.slice(0, 40).map((t) => action(t.label,()=>followTrip(t.id)))]);
     $('#card').dataset.list = 'true'; $('#card').scrollTop = 0;
   } catch { unavailable(); }
+}
+/** Read only when the player opens or refreshes this card, never per frame. */
+async function pedestrianWatchdog(): Promise<void> {
+  const token = beginCard();
+  const back = { label: 'Службы города', run: () => token === cardEpoch ? dispatcher() : undefined };
+  const detail = { key: 'world:watchdog', refresh: () => token === cardEpoch ? pedestrianWatchdog() : Promise.resolve() };
+  let rows: Row[] | undefined;
+  try {
+    const world = await engine.describe(Subject.World);
+    rows = watchdogRows(world?.watchdog);
+  } catch { /* allow refresh after a dropped worker reply */ }
+  if (token !== cardEpoch) return;
+  card('Движение NPC · весь мир', rows ?? [['Статус', 'Нет данных контроля движения']], [back], false, detail);
 }
 $('#tracking').onclick=stopTracking;
 $('#dispatch').onclick=()=>void dispatcher();
@@ -249,7 +263,7 @@ async function citizen(id: number): Promise<void> {
       if (token === cardEpoch && request === locationRequest) report(e);
     }
   };
-  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Опыт', percent(p.skill)], ['Цель', AIMS[p.aim] ?? '—'], ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', host?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
+  card(p.name, [['Возраст', `${Math.floor(p.age)}`], ['Город', c?.name ?? 'нет'], ['Занятие', p.state === 'Army' ? 'служит в армии' : RANKS[p.rank] ?? ACTS[p.act] ?? '—'], ['Деньги', num(p.money)], ['Опыт', percent(p.skill)], ['Цель', AIMS[p.aim] ?? '—'], ...(p.watchdog ? citizenWatchdogRows(p.watchdog) : []), ['Семья', family || 'живёт один'], ['Друзья', friends || 'нет'], ...(p.host ? [['В гостях у', host?.name ?? '—'] as Row] : []), ...(p.flat ? [['Квартира', `№${p.flat}`] as Row] : []), ...(p.job ? [['Смена', `с ${p.shift}:00 до ${(p.shift + 8) % 24}:00${p.shift >= 20 ? ', ночная' : ''}`] as Row] : []), ['Детей', `${p.children}`], ['Машина', p.vehicle ? `№${p.vehicle}` : 'нет'], ...(p.riding ? [['В машине', `№${p.riding}`] as Row] : [])],
     [{ label: 'Поговорить', run: () => talk(id) }, { label: 'Смотреть его глазами', run: () => person(id, false) }, { label: 'Управлять им', run: () => person(id, true) }, { label: 'Где находится', run: locate }, ...(p.home ? [{ label: 'Дом жителя', run: () => house(p.home, true) }] : []), ...(p.job ? [{ label: 'Место работы', run: () => house(p.job, true) }] : []), ...(p.vehicle ? [{ label: 'Машина', run: () => vehicle(p.vehicle) }] : [])], false,
     { key: 'citizen:'+id, metrics: citizenMetrics(p), refresh: () => citizen(id) });
   } catch { unavailable('Не удалось загрузить данные. Попробуй ещё раз'); }

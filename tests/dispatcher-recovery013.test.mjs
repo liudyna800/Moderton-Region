@@ -27,12 +27,12 @@ for(const failure of ['null','rejected']) {
    assert.equal(f.cards.length,2,'old data must be replaced');
    const retry=f.cards[1][2][0];
    assert.equal(retry.label,'Повторить');
-   await old[1].run();
+   await old.find(a=>a.label==='Скорая').run();
    assert.deepEqual(f.tracked,[],'outdated card may not follow a trip');
    fail=false;await retry.run();
    assert.equal(f.cards.length,3);
    await retry.run();assert.equal(f.cards.length,3,'outdated retry must not reopen');
-   await f.cards[2][2][1].run();assert.deepEqual(f.tracked,[3]);
+   await f.cards[2][2].find(a=>a.label==='Скорая').run();assert.deepEqual(f.tracked,[3]);
  });
 }
 test('late failed services request does not replace a newer card',async()=>{

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Simulation } from '../web/src/sim.ts';
+import { watchdogRows, citizenWatchdogRows } from '../web/src/watchdog-hud.ts';
 
 const wasm = await readFile(new URL('../web/wasm/engine.wasm', import.meta.url));
 const options = { size: 128, seed: 7, countries: 1, cities: 1, people: 400 };
@@ -36,7 +37,10 @@ test('every description is valid JSON and unknown ids give null', async () => {
   const sim = await Simulation.create(wasm, options);
   sim.step(700);
   const city = sim.describe(3, 0);
-  assert.equal(sim.describe(1, city.mayor).rank, 'Mayor');
+  const mayor = sim.describe(1, city.mayor);
+  assert.equal(mayor.rank, 'Mayor');
+  assert.equal(citizenWatchdogRows(mayor.watchdog).length, 2, 'resident telemetry is exported by the actual WASM core');
+  assert.equal(watchdogRows(sim.describe(0, 0).watchdog)?.length, 5, 'live world telemetry is exported by the actual WASM core');
   assert.ok(sim.describe(4, 0).presidentName.length > 3);
   assert.ok(sim.describe(5, 0).name);
   for (let what = 0; what < 10; what++) for (const id of [0, 1, 0xffffffff]) sim.describe(what, id);
@@ -116,4 +120,24 @@ test('room-light roster is independent of camera distance and contains only awak
     assert.ok(flags[r[k]]&1);
     assert.ok(((r[k+2]>>>20)&63)!==1 || r[k+2]>>>26);
   }
+});
+
+test('the published 0.1.19 WASM save opens in the actual watchdog engine without losing the world', async () => {
+  const previous = await readFile(new URL('../assets/engine-CbmM3bKX.wasm', import.meta.url));
+  const old = await Simulation.create(previous, options);
+  old.step(1100);
+  const save = old.save();
+  assert.ok(save[4] <= 0x1e, 'genuine pre-watchdog save format');
+  const before = old.describe(0, 0);
+  const mayor = old.describe(3, 0).mayor;
+  const identity = old.describe(1, mayor);
+  const next = await Simulation.create(wasm, {...options, countries:0});
+  assert.equal(next.load(save), true);
+  const after = next.describe(0, 0);
+  for (const key of ['tick','population','vehicles','births','deaths','buildings','money','cities','countries'])
+    assert.deepEqual(after[key], before[key], key);
+  assert.equal(next.describe(1, mayor).name, identity.name);
+  assert.deepEqual(after.watchdog, {tracked:0, stalled:0, localSteps:0, reroutes:0});
+  next.step(100);
+  assert.equal(next.describe(0,0).tick, before.tick+100);
 });

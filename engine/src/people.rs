@@ -58,6 +58,9 @@ pub(crate) struct Admissions {
     exit_slots: BTreeMap<Handle,BTreeSet<(u32,Handle)>>,
     nearby: BTreeMap<(usize,i32),Vec<usize>>,
     entry_turns: BTreeMap<Handle,Option<usize>>,
+    // Scratch only: these residents already took one safe porch foot step this tick.
+    nudged_at: Option<u32>,
+    nudged: BTreeSet<Handle>,
 }
 const ENTRY_GAP:u32=5;
 const EXIT_GAP:u32=9;
@@ -65,6 +68,8 @@ const EXIT_GAP:u32=9;
 // reaches the single shared launch point outside the front door.
 const EXIT_APPROACH_GUARD:u32=16;
 const DOOR_BODY_GAP:f32=0.53;
+const PORTAL_STALL_TICKS:u32=30;
+const PORTAL_RECOVERY_STEPS:usize=3;
 fn crowd_capacity(b:&Building)->u32 {
     // Conservative usable floor area, not the number of furniture anchors.
     (b.w as u32*b.d as u32*b.floors as u32*16).max(1)
@@ -610,7 +615,8 @@ impl World {
             let Some(mut j)=self.indoor_journeys.get(&id).copied()else{return true;};
             let from=j.progress(self.tick);
             let end=self.reserve_exit(i,until);
-            j.start=self.tick;j.end=end;j.from=from;
+            if j.from!=0.0||j.start==j.end {j.start=self.tick;}
+            j.end=end;j.from=from;
             self.indoor_journeys.insert(id,j);
             self.schedule(i,end);
             return false;
@@ -630,7 +636,13 @@ impl World {
                 self.release_exit_slot(i);
                 let end=self.tick.saturating_add(3);
                 self.admissions.exit_slots.entry(h).or_default().insert((end,id));
-                j.from=j.progress(self.tick);j.start=self.tick;j.end=end;
+                // A retry at the actual threshold stays at progress zero.
+                // Preserve the first moment it was blocked, instead of
+                // restarting its stall clock each time the door retries.
+                // No schema change: zero-duration journeys are still the
+                // distinct marker for a physically unavailable floor.
+                if j.from!=0.0||j.start==j.end {j.start=self.tick;}
+                j.from=0.0;j.end=end;
                 self.indoor_journeys.insert(id,j);
                 self.schedule(i,end);
                 return false;
@@ -638,6 +650,82 @@ impl World {
         }
         self.admissions.door_next.insert(h,self.tick.saturating_add(EXIT_GAP));
         true
+    }
+    /// A persistently blocked ground-floor portal may be waiting on a
+    /// through walker that ordinary goal-specific avoidance overlooks.
+    /// Recover only when a real exit has reached the threshold, and only
+    /// move actual mobile bodies with the shared swept porch foot step.
+    pub(crate) fn watchdog_portals(&mut self) {
+        if self.admissions.nudged_at==Some(self.tick){return;}
+        self.admissions.nudged_at=Some(self.tick);
+        self.admissions.nudged.clear();
+        let mut gates=BTreeMap::new();
+        for (&id,j) in &self.indoor_journeys {
+            if !matches!(j.phase,2|3)||j.from!=0.0||j.start>=j.end
+                ||self.tick.saturating_sub(j.start)<PORTAL_STALL_TICKS
+                ||j.end>self.tick.saturating_add(3){continue;}
+            let Some(p)=self.p(id).filter(|p|p.state==State::Inside&&p.place!=0)else{continue;};
+            // Spread simultaneous recoveries across cities; nearby doorway
+            // traffic shares the exact same admission and collision grid.
+            if (self.tick.wrapping_add(p.place))%3!=0{continue;}
+            gates.entry(p.place).or_insert(slot(id));
+        }
+        for (h,inside) in gates {
+            let Some(b)=self.b(h).filter(|b|b.floors>0)else{continue;};
+            let point=self.door_approach(b);
+            let (nx,nz)=DIRS[b.side as usize];
+            let n=(nx as f32,nz as f32);
+            if !self.door_body_blocked(inside,point,false)||self.door_body_blocked(inside,point,true)
+                ||!self.pedestrian_clear(point,point){continue;}
+            let Some(cell)=self.map.at(point.0,point.1)else{continue;};
+            let (cx,cz)=self.map.xz(cell);
+            let mut line=Vec::new();
+            for dz in -1..=1{for dx in -1..=1{
+                let Some(k)=self.map.idx(cx+dx,cz+dz)else{continue;};
+                for &j in self.pedestrian_cells.get(&k).into_iter().flatten() {
+                    let i=j as usize;let p=&self.people[i];
+                    if !p.alive||p.state!=State::Moving||p.ride!=Ride::Foot{continue;}
+                    let off=(p.x-point.0,p.z-point.1);
+                    let depth=off.0*n.0+off.1*n.1;
+                    let lateral=off.0*n.1-off.1*n.0;
+                    if !(-0.40..=2.6).contains(&depth)||lateral.abs()>0.95{continue;}
+                    let who=self.ph(i);
+                    if self.admissions.nudged.contains(&who)||self.boarding_vehicle(who)
+                        ||self.talks.contains_key(&who)||self.pedestrian_roadway((p.x,p.z)){continue;}
+                    line.push((depth,i));
+                }
+            }}
+            // Try the actual blocking body first. Only if packed tightly
+            // behind a second walker do we open room farther out in line.
+            line.sort_unstable_by(|&(da,a),&(db,b)|da.total_cmp(&db).then(a.cmp(&b)));
+            line.dedup_by_key(|p|p.1);
+            if !line.iter().any(|&(_,i)|{
+                let p=&self.people[i];(p.x-point.0).hypot(p.z-point.1)<DOOR_BODY_GAP
+            }){continue;}
+            let mut steps=0;
+            for (_,i) in line {
+                if !self.door_body_blocked(inside,point,false){break;}
+                let who=self.ph(i);
+                let p=&self.people[i];let from=(p.x,p.z);
+                let speed=self.look(i).speed;
+                let Some(q)=self.porch_clearance_step(i,point,n,speed,true)else{continue;};
+                if [0.25,0.5,0.75].into_iter().any(|f|{
+                    let at=(from.0+(q.0-from.0)*f,from.1+(q.1-from.1)*f);
+                    self.pedestrian_roadway(at)||!self.pedestrian_surface(i,at,false)
+                }){continue;}
+                let p=&mut self.people[i];p.x=q.0;p.z=q.1;p.heading=(q.0-from.0).atan2(q.1-from.1);
+                if let Some(old)=self.map.at(from.0,from.1).filter(|&old|self.map.at(q.0,q.1)!=Some(old)){
+                    self.pedestrian_cells.cell_mut(old).retain(|&id|id!=i as u32);
+                }
+                self.register_foot_exit(i);
+                self.admissions.nudged.insert(who);
+                steps+=1;
+                if steps>=PORTAL_RECOVERY_STEPS{break;}
+            }
+        }
+    }
+    pub(crate) fn watchdog_portal_moved(&self,i:usize)->bool {
+        self.admissions.nudged_at==Some(self.tick)&&self.admissions.nudged.contains(&self.ph(i))
     }
     fn door_body_blocked(&self,i:usize,point:(f32,f32),stationary_only:bool)->bool {
         let Some(cell)=self.map.at(point.0,point.1)else{return true;};
@@ -952,6 +1040,7 @@ impl World {
         // Before the first scheduled exit: test the actual exterior occupancy,
         // and register each new body so adjacent buildings cannot overlap it.
         self.index_pedestrians();
+        self.watchdog_portals();
         if self.tick%30==0 {
             self.settle_legacy_prone_people();
             self.leave_closed_venues();
@@ -1042,7 +1131,13 @@ impl World {
                             }
                         }
                     }
-                    if self.people[i].alive && self.people[i].state == State::Moving { self.advance(i); }
+                    if self.people[i].alive && self.people[i].state == State::Moving {
+                        if self.watchdog_portal_moved(i) {
+                            self.watchdog_portal_step(i);
+                        } else if !self.watchdog_foot(i) {
+                            self.advance(i);
+                        }
+                    }
                     matches!(self.people[i].state, State::Moving) || self.people[i].alive && self.people[i].state != State::Inside
                 }
                 (true, State::Corpse) if self.people[i].wake <= self.tick && !self.has_pending_body(i) => {
@@ -1074,6 +1169,8 @@ impl World {
         roster.prune(&mut self.movers, &self.people);
         self.civilian_tick = roster;
     }
+
+    pub(crate) fn foot_recovery_pace(&self, i: usize) -> f32 { self.look(i).speed }
 
     fn look(&self, i: usize) -> Look {
         let c = &self.people[i];
@@ -1196,7 +1293,7 @@ impl World {
         })
     }
 
-    fn adjacent_walk_nodes_valid(&self,i:usize,leg:usize)->bool {
+    pub(crate) fn adjacent_walk_nodes_valid(&self,i:usize,leg:usize)->bool {
         let route=&self.people[i].path;
         [leg.checked_sub(1),Some(leg),leg.checked_add(1)].into_iter().flatten()
             .all(|k|route.get(k).is_none_or(|&cell|(cell as usize)<self.map.road.len()))
@@ -1860,6 +1957,256 @@ impl World {
         }else{self.clear_destination(i);}
     }
 
+    /// Live, bounded occupancy penalty for a route tile. The pedestrian
+    /// index can retain a body that just left this tile in the same tick,
+    /// so use its current physical position before charging congestion.
+    fn watchdog_walk_cost(&self,i:usize,cell:usize)->u32 {
+        let density=self.pedestrian_cells.get(&cell).into_iter().flatten().take(32)
+            .filter(|&&id|{
+                let j=id as usize;
+                j!=i&&self.people.get(j).is_some_and(|p|p.alive&&p.ride==Ride::Foot
+                    &&matches!(p.state,State::Moving|State::Possessed|State::Duty|State::Hurt|State::Corpse)
+                    &&self.map.at(p.x,p.z)==Some(cell))
+            }).take(10).count() as u32;
+        let base=if self.map.road[cell]{5}else if self.map.kind[cell]==crate::map::terrain::RUBBLE{18}else{8};
+        base+density*4
+    }
+
+    /// Only reroute part of an ordinary past-the-kerb journey. Never
+    /// reinterpret the active crossing, a waiting line at a doorway, a
+    /// passenger transfer, or someone else's controlled body.
+    pub(crate) fn watchdog_replan(&mut self,i:usize,stage:u8)->bool {
+        let Some(p)=self.people.get(i)else{return false;};
+        if stage<2||!p.alive||p.state!=State::Moving||p.ride!=Ride::Foot||p.goal==0||p.place==p.goal{return false;}
+        let pos=(p.x,p.z);
+        let me=self.ph(i);
+        if self.pedestrian_roadway(pos)||!self.pedestrian_chat_safe(pos)
+            ||self.preserve_crossing_corridor(i)||self.boarding_vehicle(me)||self.talks.contains_key(&me){return false;}
+        let goal=p.goal;let act=p.act;
+        let Some(here)=self.map.at(pos.0,pos.1)else{return false;};
+        // Lot aprons are guided by the existing building/portal transfers.
+        // A replacement cannot simply start through the lot's rear wall.
+        if !self.walk_cell_open(here){return false;}
+        let target=self.b(goal).map(|b|b.access as usize);
+        let allowed=self.allowed_destination(i,goal,act)
+            && self.b(goal).is_some_and(|b|!matches!(act,Act::Shop|Act::Eat|Act::Study)
+                ||p.home==goal||self.open_now(b));
+        if allowed&&self.b(goal).is_some_and(|b|b.floors>0&&{
+            let q=self.door_approach(b);(pos.0-q.0).hypot(pos.1-q.1)<3.6
+        }) {return false;}
+        let usable_access=target.filter(|&k|self.walk_cell_open(k));
+
+        if allowed {
+            if let Some(to)=usable_access {
+                if let Some(path)=self.watchdog_quieter_prefix(i,here,to) {
+                    return self.watchdog_assign_route(i,goal,path);
+                }
+                if self.pedestrian_route_stale(i) {
+                    // The old route is invalid; use the ordinary geometrical
+                    // connector, but don't discard goals just because this
+                    // bounded search could not find a replacement yet.
+                    if let Some(path)=self.plan_walk(here,to,pos,false,None).map(|p|self.walking_path(p))
+                        .filter(|p|!p.is_empty()) {return self.watchdog_assign_route(i,goal,path);}
+                }
+            }
+        }
+        if stage<3{return false;}
+        // A capped search returning None is not proof of disconnection.
+        // Only release an erased, closed or topologically unreachable target.
+        let impossible=!allowed||usable_access.is_none()
+            ||self.pedestrian_route_stale(i)&&usable_access.is_some_and(|to|self.watchdog_closed_component(here,to));
+        if let Some((replacement,path))=self.watchdog_public_alternative(i,here,goal,act,impossible) {
+            return self.watchdog_assign_route(i,replacement,path);
+        }
+        if !impossible{return false;}
+        self.hosts.remove(&me);
+        self.release_lane(i);
+        self.clear_destination(i);
+        self.people[i].waited=0;
+        true
+    }
+
+    fn watchdog_assign_route(&mut self,i:usize,to:Handle,path:Vec<u32>)->bool {
+        let p=&self.people[i];
+        if path.is_empty()||p.goal==to&&(p.path==path||p.path.get(p.leg as usize..)==Some(path.as_slice())){return false;}
+        // Start a same-side lawn connector from the actual curb. The
+        // generic first road anchor points at the lane when the next edge is
+        // perpendicular to that street, so touching it would send the
+        // walker needlessly back into traffic. Every sample of this shortcut
+        // is exterior and off-carriageway; live body/vehicle sweeps still
+        // happen in ordinary advance().
+        let from=(p.x,p.z);
+        let leg=if let [a,b,..]=path.as_slice() {
+            let(a,b)=(*a as usize,*b as usize);
+            if self.map.at(from.0,from.1)==Some(a)&&self.map.road[a]&&!self.map.road[b] {
+                let to=self.map.center(b);
+                let n=((to.0-from.0).hypot(to.1-from.1)/0.25).ceil().max(1.) as u32;
+                u16::from((1..=n).all(|k|{
+                    let u=k as f32/n as f32;
+                    let q=(from.0+(to.0-from.0)*u,from.1+(to.1-from.1)*u);
+                    !self.pedestrian_roadway(q)&&self.pedestrian_surface(i,q,false)
+                }))
+            }else{0}
+        }else{0};
+        let old=self.inbound_goal(i);
+        self.release_lane(i);
+        let p=&mut self.people[i];
+        p.goal=to;p.path=path;p.leg=leg;p.waited=0;
+        self.change_admission(old,to);
+        true
+    }
+
+    /// Replace only an upcoming ordinary segment with a materially cheaper
+    /// physical corridor, then append the exact old untraversed tail. A
+    /// junction in that prefix must still be cleared with its original plan.
+    fn watchdog_quieter_prefix(&self,i:usize,from:usize,to:usize)->Option<Vec<u32>> {
+        let p=&self.people[i];
+        let leg=p.leg as usize;
+        if p.path.last().copied()!=Some(to as u32)||leg>=p.path.len(){return None;}
+        let mut anchor=from;
+        let mut old_cost=0u32;
+        let mut old_density=false;
+        let mut expanded=0;
+        let mut best=None::<(u32,usize,Vec<u32>)>;
+        for j in leg..(leg+4).min(p.path.len()) {
+            let next=p.path[j] as usize;
+            if anchor==next{continue;}
+            if !self.walk_segment_open(anchor,next){break;}
+            let ((ax,az),(bx,bz))=(self.map.xz(anchor),self.map.xz(next));
+            let (dx,dz)=((bx-ax).signum(),(bz-az).signum());
+            let mut crossing=false;
+            for d in 1..=(bx-ax).abs()+(bz-az).abs() {
+                let k=self.map.idx(ax+dx*d,az+dz*d)?;
+                if crate::signals::signalized(&self.map,k){crossing=true;break;}
+                let cost=self.watchdog_walk_cost(i,k);
+                old_cost+=cost;
+                old_density|=cost>=if self.map.road[k]{13}else if self.map.kind[k]==crate::map::terrain::RUBBLE{26}else{16};
+                expanded+=1;
+            }
+            if crossing||expanded>13{break;}
+            anchor=next;
+            if expanded<2||!old_density{continue;}
+            if let Some((cost,path))=self.watchdog_local_corridor(i,from,next,expanded+5,old_cost) {
+                let gain=old_cost.saturating_sub(cost);
+                if gain>=10&&best.as_ref().is_none_or(|r|gain>r.0){best=Some((gain,j,path));}
+            }
+        }
+        let (_,j,mut path)=best?;
+        path.extend_from_slice(&p.path[j+1..]);
+        let path=self.walking_path(path);
+        (!path.is_empty()).then_some(path)
+    }
+
+    /// Search a small local rectangle. Excluding signalized cells here
+    /// prevents a jam retry from inventing a new route through an intersection;
+    /// longer ordinary replans still use the game's full signal-aware routing.
+    fn watchdog_local_corridor(&self,i:usize,from:usize,to:usize,length_cap:u32,old_cost:u32)->Option<(u32,Vec<u32>)> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let ((ax,az),(bx,bz))=(self.map.xz(from),self.map.xz(to));
+        let bounds=(ax.min(bx)-3,ax.max(bx)+3,az.min(bz)-3,az.max(bz)+3);
+        let guess=|k:usize|{let (x,z)=self.map.xz(k);((x-bx).abs()+(z-bz).abs()) as u32*5};
+        let mut queue=BinaryHeap::from([Reverse((guess(from),0u32,0u32,from))]);
+        let mut previous=BTreeMap::from([(from,(0u32,0u32,from))]);
+        for _ in 0..384 {
+            let Reverse((estimate,cost,len,k))=queue.pop()?;
+            if estimate.saturating_add(10)>old_cost {return None;}
+            if previous.get(&k).is_none_or(|&(g,n,_)|g!=cost||n!=len){continue;}
+            if k==to{
+                let mut path=vec![to as u32];
+                let mut at=to;
+                while at!=from {at=previous.get(&at)?.2;path.push(at as u32);}
+                path.reverse();return Some((cost,path));
+            }
+            if len>=length_cap{continue;}
+            for n in (0..4).filter_map(|d|self.map.step(k,d)) {
+                if !self.walk_cell_open(n)||crate::signals::signalized(&self.map,n){continue;}
+                let (x,z)=self.map.xz(n);
+                if x<bounds.0||x>bounds.1||z<bounds.2||z>bounds.3{continue;}
+                let g=cost+self.watchdog_walk_cost(i,n);
+                let estimate=g+guess(n);
+                if estimate.saturating_add(10)>old_cost{continue;}
+                if previous.get(&n).is_none_or(|&(old,steps,_)|(g,len+1)<(old,steps)){
+                    previous.insert(n,(g,len+1,k));
+                    queue.push(Reverse((estimate,g,len+1,n)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Positive evidence only: if the small connected component is exhausted
+    /// without reaching the destination, its route really is disconnected.
+    fn watchdog_closed_component(&self,from:usize,to:usize)->bool {
+        let mut seen=BTreeSet::from([from]);
+        let mut todo=std::collections::VecDeque::from([from]);
+        while let Some(k)=todo.pop_front() {
+            if k==to||seen.len()>384{return false;}
+            for n in (0..4).filter_map(|d|self.map.step(k,d)) {
+                if self.walk_cell_open(n)&&seen.insert(n){todo.push_back(n);}
+            }
+        }
+        true
+    }
+
+    fn watchdog_public_alternative(&mut self,i:usize,from:usize,old:Handle,act:Act,impossible:bool)->Option<(Handle,Vec<u32>)> {
+        let want=match act {
+            Act::Shop if self.b(old).is_none_or(|b|self.def(b).style!=crate::traffic::DEALER)=>Some(Role::Shop),
+            Act::Eat=>Some(Role::Meal),
+            Act::Leisure|Act::Walk=>Some(Role::Park),
+            Act::Shelter if impossible=>None,
+            _=>return None,
+        };
+        self.prepare_crowd();
+        let p=&self.people[i];
+        let city=p.city;
+        if matches!(act,Act::Shop|Act::Eat) {
+            let market=self.cities.get(city.wrapping_sub(1) as usize)?;
+            let price=market.price[FOOD];
+            let mark_up=if act==Act::Shop{1.25}else{2.2};
+            if market.stock[FOOD]<1.0||!price.is_finite()||price<=0.0||p.money<=(price*mark_up) as f64
+                ||act==Act::Shop&&p.meals>=self.grocery_target(i){return None;}
+        }
+        let pos=(p.x,p.z);
+        let center=self.map.xz(from);
+        let load=|w:&World,h:Handle,b:&Building|b.occupants as u32
+            +w.admissions.incoming.get(&h).copied().unwrap_or(0)
+            +w.admissions.preparing.get(&h).copied().unwrap_or(0);
+        // Avoid changing a reachable public goal merely because a line
+        // appears: the alternate must have real spare capacity and a much
+        // better usable door, or the original must really be inaccessible.
+        let original=self.b(old);
+        if !impossible&&original.is_none_or(|b|load(self,old,b)<crowd_capacity(b)){return None;}
+        let score=|h:Handle,b:&Building|{
+            let q=self.door_approach(b);
+            (pos.0-q.0).hypot(pos.1-q.1)+load(self,h,b) as f32*22.0/crowd_capacity(b) as f32
+        };
+        let old_score=original.map_or(f32::INFINITY,|b|score(old,b));
+        let mut lots=BTreeSet::new();
+        for dz in -8..=8{for dx in -8..=8{
+            let Some(k)=self.map.idx(center.0+dx,center.1+dz)else{continue;};
+            if let Some(lot)=self.map.building[k].checked_sub(1){lots.insert(lot as usize);}
+        }}
+        let mut candidates=Vec::new();
+        for j in lots {
+            let Some(b)=self.buildings.get(j).filter(|b|b.alive&&b.city==city&&b.progress>=1.0&&b.integrity()>=0.55)else{continue;};
+            let h=self.bh(j);
+            if h==old||self.def(b).style==crate::traffic::DEALER||want.is_some_and(|role|self.def(b).role!=role)
+                ||!self.open_now(b)||!self.allowed_destination(i,h,act)
+                ||act==Act::Shelter&&!self.shelter_available(i,h)
+                ||load(self,h,b)>=crowd_capacity(b)||!self.walk_cell_open(b.access as usize){continue;}
+            let s=score(h,b);
+            if impossible||s+12.0<old_score {candidates.push((s,h,b.access as usize));}
+        }
+        candidates.sort_unstable_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_,goal,to) in candidates.into_iter().take(3){
+            if let Some(path)=self.plan_walk(from,to,pos,false,None).map(|p|self.walking_path(p)).filter(|p|!p.is_empty()) {
+                return Some((goal,path));
+            }
+        }
+        None
+    }
+
     /// Pick a pavement on the same access road, never a point inside the
     /// deleted lot. The retired handle can preserve its original frontage.
     /// If its slot has since been reused, use only the street geometry and
@@ -2021,7 +2368,7 @@ impl World {
         Some((x-nx as f32*lane,z-nz as f32*lane))
     }
     /// Point of the pavement or lawn this person aims for; everybody keeps a line of their own.
-    fn footstep(&self, i: usize, leg: usize) -> (f32, f32) {
+    pub(crate) fn footstep(&self, i: usize, leg: usize) -> (f32, f32) {
         let c = &self.people[i];
         let cell = c.path[leg] as usize;
         if self.map.road[cell] {
@@ -4460,5 +4807,213 @@ mod route_rework_civilian_tests {
         w.repath(i);
         assert_eq!((w.people[i].x,w.people[i].z),feet);
         corridor(&w,&w.people[i].path,a,b);
+    }
+}
+
+#[cfg(test)]
+mod portal_watchdog_tests {
+    use super::*;
+    use crate::map::terrain;
+
+    #[test]
+    fn ordinary_portal_retry_age_survives_reload_and_mobile_blocker_walks_off() {
+        let mut w=World::new(128,29);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        let c=w.add_country().unwrap();w.found_city(c,84,84,0).unwrap();
+        w.draw_road(11,20,58,20);w.roads.rebuild(&w.map);
+        let room=w.place(kind::OFFICE,34,21,1,1.).unwrap();
+        let b=w.b(room).unwrap();let door=w.door_approach(b);
+        let leaving=w.spawn(1,30.,true,101).unwrap();let id=w.ph(leaving);
+        w.people[leaving].has_car=false;
+        w.put_inside(leaving,room,Act::Work,3000);
+        let blocker=w.spawn(1,33.,true,102).unwrap();
+        let p=&mut w.people[blocker];p.has_car=false;p.state=State::Duty;p.x=door.0;p.z=door.1;
+        let first=w.tick+2;
+        w.indoor_journeys.insert(id,IndoorJourney{phase:2,start:w.tick,end:first,from:1.,floor:0});
+        w.schedule(leaving,first);
+
+        let pop=w.population;
+        for t in first..first+39{
+            w.tick=t;w.index_pedestrians();w.watchdog_portals();
+            if w.people[leaving].wake==t {
+                assert!(!w.finish_exit_slot(leaving),"must not move through a stationary worker");
+            }
+            assert!(!w.watchdog_portal_moved(blocker));
+            assert_eq!((w.people[blocker].x,w.people[blocker].z),door);
+            assert_eq!(w.people[leaving].place,room);
+            let j=w.indoor_journeys[&id];
+            assert_eq!(j.start,first,"retry must preserve initial blocked time");
+            assert_eq!(j.progress(t),0.0);
+            if t==first+25 {
+                let loaded=World::load(&w.save()).unwrap();
+                assert_eq!(loaded.indoor_journeys[&id].start,first);
+                w=loaded;
+            }
+        }
+        // The obstruction is now free to move. The watchdog gets a legal
+        // step before other residents use the gate; it cannot move twice.
+        w.people[blocker].state=State::Moving;
+        let mut forced=0;
+        for _ in 0..36{
+            w.tick+=1;w.index_pedestrians();
+            let from=(w.people[blocker].x,w.people[blocker].z);
+            w.watchdog_portals();
+            let to=(w.people[blocker].x,w.people[blocker].z);
+            w.watchdog_portals();
+            assert_eq!(to,(w.people[blocker].x,w.people[blocker].z));
+            if w.watchdog_portal_moved(blocker){
+                forced+=1;
+                let step=(to.0-from.0).hypot(to.1-from.1);
+                assert!((0.001..=0.241).contains(&step));
+                assert!(!w.pedestrian_roadway(to));
+            }else{assert_eq!(to,from);}
+            if w.people[leaving].wake==w.tick&&w.finish_exit_slot(leaving) {
+                w.exit_to_street(leaving,false);
+                assert_eq!(w.people[leaving].state,State::Moving);
+                assert_eq!(w.people[leaving].place,0);
+                assert_eq!(w.population,pop);
+                assert!((to.0-door.0).hypot(to.1-door.1)>=DOOR_BODY_GAP);
+                assert!(forced>=3,"several physical steps were required to clear the aperture");
+                return;
+            }
+        }
+        panic!("an available legal patch of porch never freed the stalled door");
+    }
+}
+
+#[cfg(test)]
+mod watchdog_route_tests {
+    use super::*;
+    use crate::map::terrain;
+
+    fn fixture()->(World,usize) {
+        let mut w=World::new(128,57);
+        w.map.kind.fill(terrain::GRASS);w.map.height.fill(4.);
+        let country=w.add_country().unwrap();
+        w.found_city(country,94,94,0).unwrap();
+        w.cfg.auto_growth=false;w.cfg.auto_war=false;
+        w.tick=10*w.hour_ticks();
+        let i=w.spawn(1,25.,true,901).unwrap();
+        w.people[i].seed=42;w.people[i].has_car=false;
+        (w,i)
+    }
+    fn foot_route(w:&mut World,i:usize,cell:usize,goal:Handle,act:Act) {
+        let pos=w.map.center(cell);
+        let to=w.b(goal).unwrap().access as usize;
+        let path=w.plan_walk(cell,to,pos,false,None).unwrap();
+        let path=w.walking_path(path);
+        let p=&mut w.people[i];
+        p.x=pos.0;p.z=pos.1+4.55;p.state=State::Moving;p.ride=Ride::Foot;
+        p.goal=goal;p.act=act;p.path=path;p.leg=0;
+    }
+
+    #[test]
+    fn watchdog_splices_real_crowd_bypass_and_uses_it_without_a_jump() {
+        let (mut w,i)=fixture();
+        w.draw_road(7,20,49,20);w.roads.rebuild(&w.map);
+        let job=w.place(kind::OFFICE,34,21,1,1.).unwrap();
+        let from=w.map.idx(12,20).unwrap();
+        foot_route(&mut w,i,from,job,Act::Work);w.people[i].job=job;
+        let old=w.people[i].path.clone();
+        w.index_pedestrians();
+        assert!(!w.watchdog_replan(i,2),"unchanged unoccupied route isn't a recovery");
+
+        // Live stationary residents occupy the narrow same-side curb
+        // across three successive cells. The other cells remain traversable.
+        for cell_x in 13..=15 {
+            let k=w.map.idx(cell_x,20).unwrap();
+            let (cx,cz)=w.map.center(k);
+            for n in 0..24 {
+                let j=w.spawn(1,25.,true,700+n).unwrap();
+                let p=&mut w.people[j];p.state=State::Duty;p.ride=Ride::Foot;p.has_car=false;
+                p.x=cx-4.2+(n%8)as f32*1.2;p.z=cz+4.0+(n/8) as f32*0.6;
+            }
+        }
+        w.index_pedestrians();
+        let feet=(w.people[i].x,w.people[i].z,w.people[i].heading);
+        assert!(w.watchdog_replan(i,2),"a real occupied corridor justifies a material detour");
+        let p=&w.people[i];
+        assert_eq!((p.x,p.z,p.heading),feet,"a changed route never offsets the body");
+        assert_eq!(p.goal,job);assert_eq!(p.job,job);
+        assert_ne!(p.path,old);
+        assert!(p.path.iter().any(|&k|w.map.xz(k as usize).1!=20));
+        assert!(p.path.windows(2).all(|s|w.walk_segment_open(s[0] as usize,s[1] as usize)));
+        let mut crossed=false;
+        let mut reached=false;
+        let mut prev=(p.x,p.z);
+        for _ in 0..5000 {
+            w.tick+=1;w.index_pedestrians();w.advance(i);
+            let p=&w.people[i];
+            if p.state==State::Inside{assert_eq!(p.place,job);reached=true;break;}
+            assert!((p.x-prev.0).hypot(p.z-prev.1)<0.301,"physical walk budget");
+            let k=w.map.at(p.x,p.z).unwrap();
+            assert!(!w.map.is_water(k)||w.map.road[k]);
+            crossed|=w.map.xz(k).1!=20&&p.x<20.*CELL;
+            prev=(p.x,p.z);
+        }
+        assert!(crossed&&reached,"the same citizen follows the bypass and actually enters their original destination");
+    }
+
+    #[test]
+    fn closed_public_goal_uses_accessible_same_role_instead_of_altering_assignments() {
+        let (mut w,i)=fixture();
+        w.draw_road(7,20,41,20);w.roads.rebuild(&w.map);
+        let old=w.place(kind::SHOP,29,21,1,1.).unwrap();
+        let alternate=w.place(kind::SHOP,22,21,1,1.).unwrap();
+        let home=w.place(kind::HOUSE,11,21,1,1.).unwrap();
+        let from=w.map.idx(16,20).unwrap();
+        foot_route(&mut w,i,from,old,Act::Shop);
+        w.people[i].home=home;w.people[i].money=100.;
+        w.cities[0].stock[FOOD]=10.;w.cities[0].price[FOOD]=4.;
+        w.b_mut(old).unwrap().fire=1.;
+        let before=(w.people[i].x,w.people[i].z,w.people[i].home,w.people[i].job);
+        assert!(!w.watchdog_replan(i,2),"not a stage-two cancellation");
+        assert!(w.watchdog_replan(i,3));
+        let p=&w.people[i];
+        assert_eq!((p.x,p.z,p.home,p.job),before);
+        assert_eq!(p.goal,alternate);assert_eq!(p.act,Act::Shop);
+        assert_eq!(p.path.last().copied(),Some(w.b(alternate).unwrap().access));
+    }
+
+    #[test]
+    fn disconnected_component_releases_route_without_reassigning_work() {
+        let (mut w,i)=fixture();
+        w.draw_road(7,20,41,20);w.roads.rebuild(&w.map);
+        let job=w.place(kind::OFFICE,30,21,1,1.).unwrap();
+        let from=w.map.idx(12,20).unwrap();
+        foot_route(&mut w,i,from,job,Act::Work);w.people[i].job=job;
+        for x in 11..=13 {for z in 19..=21 {
+            if (x,z)==(12,20){continue;}
+            let k=w.map.idx(x,z).unwrap();
+            w.set_road(k,false);w.map.kind[k]=terrain::DEEP;
+        }}
+        w.roads.rebuild(&w.map);
+        let before=(w.people[i].x,w.people[i].z);
+        assert!(!w.watchdog_replan(i,2));
+        assert_eq!(w.people[i].goal,job);
+        assert!(w.watchdog_replan(i,3));
+        assert_eq!(w.people[i].goal,0);assert_eq!(w.people[i].job,job);
+        assert_eq!((w.people[i].x,w.people[i].z),before);
+    }
+
+    #[test]
+    fn live_signal_corridor_and_valid_unblocked_work_are_not_abandoned() {
+        let (mut w,i)=fixture();
+        w.draw_road(7,20,41,20);
+        let job=w.place(kind::OFFICE,30,21,1,1.).unwrap();
+        w.draw_road(17,12,17,28);w.roads.rebuild(&w.map);
+        let from=w.map.idx(16,20).unwrap();
+        foot_route(&mut w,i,from,job,Act::Work);
+        let (x,z)=w.map.center(w.map.idx(17,20).unwrap());
+        w.people[i].x=x-4.8;w.people[i].z=z+4.5;
+        assert!(!w.pedestrian_chat_safe((w.people[i].x,w.people[i].z)));
+        let path=w.people[i].path.clone();
+        assert!(!w.watchdog_replan(i,4));
+        assert_eq!(w.people[i].path,path);assert_eq!(w.people[i].goal,job);
+        let from=w.map.idx(9,20).unwrap();
+        foot_route(&mut w,i,from,job,Act::Work);
+        assert!(!w.watchdog_replan(i,4));
+        assert_eq!(w.people[i].goal,job);
     }
 }
